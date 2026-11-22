@@ -1,26 +1,55 @@
 # Architecture
 ## Boundaries
-React renderer -> typed Tauri invoke/events -> Rust command handlers -> domain services -> native adapters and repositories. No embedded HTTP server. Commands return serializable DTOs, never raw handles or database connections. Rust owns validation, persistence, process ownership and authorization. Frontend owns presentation only.
+The React renderer uses typed Tauri invokes to call Rust handlers. Phase 0 handlers read capability state and use the SQLx settings repository. Rust owns validation, authorization, and persistence. The renderer owns presentation and the IPC client. The native app serves its bundled assets through Tauri's application protocol.
 
 ```
-src/                 # React app, features, components, IPC client
+src/                 # React app, Foundation and Settings, components, IPC client
 src-tauri/
   src/
-    commands/        # narrow IPC entry points
-    domain/          # models, policies, errors
-    services/        # orchestration
-    adapters/        # git, procfs, docker, dbus, launcher
-    repositories/    # SQLite access
-    state.rs         # shared app state
-  capabilities/     # window-scoped Tauri permissions
-  migrations/
+    main.rs          # starts the app and initializes native storage state
+    commands.rs      # command handlers, DTOs and input validation
+    webview.rs       # navigation policy and main webview setup
+    repositories/    # SQLite settings and storage path checks
+  capabilities/      # explicit grants for the local main webview
+  migrations/         # embedded SQLx migration files
+  tests/              # IPC and permission tests
 docs/
 ```
 ## Decisions
 Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Prefer Git CLI with argument arrays, sysinfo/procfs for metrics, Bollard for Docker, zbus for D-Bus. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
 ## IPC contract
-Suggested commands: `list_projects`, `register_project`, `remove_project`, `get_git_status`, `launch_editor`, `list_listeners`, `get_system_snapshot`, later `start_service`, `stop_service`, `get_service_state`. Use camelCase DTO fields, stable string IDs, explicit units and UTC timestamps. Error object: code, safe message, retryable; codes include INVALID_INPUT, NOT_FOUND, PERMISSION_DENIED, UNSUPPORTED, TIMEOUT, CONFLICT, INTERNAL. No secrets in errors. Native events carry service ID, run ID, sequence, timestamp and bounded payload. Reconcile state on reconnect; events are not authoritative storage.
+
+The build manifest declares exactly three Phase 0 commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. Read commands accept `{}`. The write command rejects unknown fields and invalid enum values. Phase 0 uses request/response IPC.
+
+- `get_capabilities({})` returns a one-element tuple containing the readiness of settings storage. Distribution and desktop session hints are outside this contract.
+- `get_settings({})` returns the effective motion preference. A fresh store returns `system` and a null `updatedAt`.
+- `update_settings({ motionPreference })` accepts `system` or `reduced`. It returns the committed `SettingsDto` after the transaction completes.
+
+```ts
+type MotionPreference = 'system' | 'reduced';
+
+type SettingsDto = {
+  motionPreference: MotionPreference;
+  updatedAt: string | null;
+};
+
+type CapabilityDto = { id: 'settingsStorage' } & (
+  | { status: 'available'; reason: null }
+  | { status: 'denied'; reason: 'permissionDenied' }
+  | { status: 'unavailable'; reason: 'initializing' | 'storageUnavailable' }
+);
+
+type IpcError = {
+  code: 'INVALID_INPUT' | 'PERMISSION_DENIED' | 'TIMEOUT' | 'UNAVAILABLE' | 'INTERNAL';
+  message: string;
+  retryable: boolean;
+};
+```
+
+`updatedAt` is a UTC ISO 8601 timestamp on saved values. The renderer normalizes unexpected transport rejections to a safe `INTERNAL` error. Production loads `tauri://localhost` and permits only the `ipc:` scheme in `connect-src`. Development uses the exact loopback Vite origin with its own CSP. The native navigation policy also rejects new windows.
+
+Later phases define DTOs for projects, listeners, metrics and owned services as they are implemented. The planned service events include service ID, run ID, sequence, timestamp and a bounded payload. Callers reconcile state after reconnecting.
 ## State
-TanStack Query caches IPC reads; invalidate after successful writes. Zustand only for UI preferences and transient selection. Rust supervisor owns live processes. Persist settings and definitions, not stale live status as truth.
+TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. A Rust supervisor will own live processes in a later phase.
 ## Testing
-Mock adapters in unit tests; temp directories and temporary SQLite for integration; fixture procfs and Git outputs; no actual package upgrades, kills or container deletion in automated tests.
+Phase 0 tests use isolated SQLite files and Tauri's mock runtime to exercise the generated capability and IPC contract. Desktop smoke tests use temporary XDG directories. See the [Foundation release gate](modules/00-foundation.md) for the verified runtime and compositor results.

@@ -1,5 +1,13 @@
 # SQLite data model
 Use app-local data directory resolved through Tauri. Database is authoritative for user configuration, not OS state. SQLx migrations; enable foreign_keys on each connection; WAL where appropriate, busy timeout, transactional writes. Never store passwords, tokens or raw .env content.
+
+## Phase 0 storage
+
+Tauri resolves the app-local directory using the application identifier. On Fedora it is under `$XDG_DATA_HOME`, or `$HOME/.local/share` by default. The database path is `io.github.phucphucc.devos/storage/settings.sqlite3` under that data directory. The development identifier is `io.github.phucphucc.devos.dev`. Tests use isolated data directories.
+
+The repository creates an owner-only `storage` directory and database with modes `0700` and `0600`. It checks ownership and rejects unsafe app-managed paths, including symlinked database files or sidecars. SQLx enables foreign keys per connection, uses a one-connection pool with a three-second acquire timeout and a two-second SQLite busy timeout, and leaves the journal mode at its SQLite default.
+
+Migration `0001_create_settings.sql` creates the `settings` table. The only application key in Phase 0 is `motionPreference`. A missing row returns `system` and a null timestamp. Native saves write `"system"` or `"reduced"` as JSON in a transaction with a UTC update timestamp. Tests verified a fresh database with zero preference rows, reopen with a saved value, a versioned upgrade, rollback of a failed migration with the existing preference intact, and denial without database creation. The Fedora release smoke test verified the file modes, SQLite's `delete` journal mode, and persistence after restarting the application.
 ## Planned entities
 | Table | Fields (logical) | Constraints |
 |---|---|---|
