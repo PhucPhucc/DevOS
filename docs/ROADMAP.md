@@ -1,0 +1,15 @@
+# Roadmap
+All items are planned. Implement in order; each gate requires tests and documentation updates.
+
+| Phase | Deliverable | Exit gate |
+|---|---|---|
+| 0 | Tauri shell, design tokens, SQLite migrations, typed IPC, capability detection | Builds on Fedora; paths and permissions verified |
+| 1 | Workspace registry, Git, launcher | Fixture and real project smoke tests |
+| 2 | Read-only ports and CPU/RAM | Missing permissions handled; v0.1 usable |
+| 3 | Owned services, logs, health checks, expanded monitor | Lifecycle/race/exit tests; v0.2 |
+| 4 | Docker inventory then lifecycle | Socket denial and confirmation tests; v0.3 |
+| 5 | Linux inventory, user services, dotfile backup | Restore verified; v0.4 |
+| 6 | Profiles and sequential automation | Preview, cancellation and partial failure tests |
+| 7 | Podman parity, Niri/Noctalia adapters, optional LifeOS/OpenDeck integration | Separate security and compatibility review |
+
+No deadline is assumed. Do not implement future-phase modules as placeholders that imply operational functionality. Begin each phase with an approved implementation plan.

@@ -1,0 +1,13 @@
+# Linux integration
+## Target
+Fedora first; test GNOME Wayland and Niri separately. Detect `/etc/os-release`, session environment and available commands; environment variables are hints, not proof. Noctalia integration is optional and version-dependent. Do not hard-code distro version or assume X11.
+## Read adapters
+sysinfo and /proc for CPU, memory, process inventory; /sys and available sensors for temperatures (optional); /proc/net or ss for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (avoid network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
+## Desktop
+Use configured editor argv and desktop-safe URL/file opener. Validate schemes (http/https only for service links); use portal/file chooser where appropriate. Avoid X11-only APIs; do not claim global shortcut compatibility on all Wayland compositors.
+## Containers
+Docker first; Unix socket access opt-in. Podman rootless socket discovery later; do not assume Docker compatibility or activate services automatically. Detect tools and versions, display unsupported features.
+## Packaging
+Start with local development and RPM/AppImage evaluation after MVP. Verify WebKitGTK and native build prerequisites against actual Fedora release. Test installed build, not just dev mode. Flatpak sandbox integration requires separate design.
+## Compatibility
+Missing binaries, unreadable procfs, absent sensors, unavailable D-Bus and sandbox restrictions are normal states, not crashes. Document tested versions and known limitations.
