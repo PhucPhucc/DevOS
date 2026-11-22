@@ -1,3 +1,5 @@
+mod workspace;
+
 use std::io::ErrorKind;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -28,6 +30,10 @@ enum ErrorCode {
     Timeout,
     Unavailable,
     Internal,
+    ProjectNotFound,
+    ProjectRootMissing,
+    ProjectRootChanged,
+    UnsupportedPath,
 }
 
 #[derive(Serialize)]
@@ -97,11 +103,16 @@ struct UpdateRequest {
 }
 
 pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
-        get_capabilities,
-        get_settings,
-        update_settings
-    ])
+    builder
+        .manage(workspace::ProjectDialogs::default())
+        .invoke_handler(tauri::generate_handler![
+            get_capabilities,
+            get_settings,
+            update_settings,
+            workspace::register_project,
+            workspace::list_projects,
+            workspace::remove_project
+        ])
 }
 
 #[tauri::command]
@@ -109,7 +120,7 @@ fn get_capabilities<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<[CapabilityDto; 1], IpcError> {
-    validate_request::<EmptyRequest, _>(&webview, request)?;
+    validate_settings_request::<EmptyRequest, _>(&webview, request)?;
     let state = webview.try_state::<Storage>();
     let (status, reason) = match state.as_deref() {
         None => (
@@ -137,7 +148,7 @@ async fn get_settings<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<SettingsDto, IpcError> {
-    validate_request::<EmptyRequest, _>(&webview, request)?;
+    validate_settings_request::<EmptyRequest, _>(&webview, request)?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?;
     repository
@@ -152,7 +163,7 @@ async fn update_settings<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<SettingsDto, IpcError> {
-    let patch = validate_request::<UpdateRequest, _>(&webview, request)?;
+    let patch = validate_settings_request::<UpdateRequest, _>(&webview, request)?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?;
     repository
@@ -162,14 +173,28 @@ async fn update_settings<R: Runtime>(
         .map_err(|error| operation_error(&error))
 }
 
+fn validate_settings_request<T: DeserializeOwned, R: Runtime>(
+    webview: &Webview<R>,
+    request: Request<'_>,
+) -> Result<T, IpcError> {
+    validate_request(
+        webview,
+        request,
+        "This window cannot access settings.",
+        "The settings request is invalid.",
+    )
+}
+
 fn validate_request<T: DeserializeOwned, R: Runtime>(
     webview: &Webview<R>,
     request: Request<'_>,
+    denied_message: &'static str,
+    invalid_message: &'static str,
 ) -> Result<T, IpcError> {
     if webview.label() != MAIN_WEBVIEW {
         return Err(IpcError::new(
             ErrorCode::PermissionDenied,
-            "This window cannot access settings.",
+            denied_message,
             false,
         ));
     }
@@ -183,7 +208,7 @@ fn validate_request<T: DeserializeOwned, R: Runtime>(
 
     Err(IpcError::new(
         ErrorCode::InvalidInput,
-        "The settings request is invalid.",
+        invalid_message,
         false,
     ))
 }

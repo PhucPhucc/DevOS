@@ -668,6 +668,7 @@ dependencies = [
 name = "devos"
 version = "0.0.0"
 dependencies = [
+ "gtk",
  "rustix",
  "serde",
  "serde_json",
@@ -676,6 +677,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

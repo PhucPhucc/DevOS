@@ -13,7 +13,10 @@ export type SettingsCapability = { id: 'settingsStorage' } & (
   | { status: 'unavailable'; reason: 'initializing' | 'storageUnavailable' }
 );
 
-const errorCodes = ['INVALID_INPUT', 'PERMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE', 'INTERNAL'] as const;
+const errorCodes = [
+  'INVALID_INPUT', 'PERMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE', 'INTERNAL',
+  'PROJECT_NOT_FOUND', 'PROJECT_ROOT_MISSING', 'PROJECT_ROOT_CHANGED', 'UNSUPPORTED_PATH',
+] as const;
 
 export type IpcError = {
   code: (typeof errorCodes)[number];
@@ -21,7 +24,7 @@ export type IpcError = {
   retryable: boolean;
 };
 
-export function normalizeIpcError(error: unknown): IpcError {
+export function normalizeIpcError(error: unknown, fallback = 'DevOS could not complete the settings request.'): IpcError {
   if (
     typeof error === 'object' && error !== null &&
     'code' in error && 'message' in error && typeof error.message === 'string' &&
@@ -31,7 +34,7 @@ export function normalizeIpcError(error: unknown): IpcError {
     if (code) return { code, message: error.message, retryable: error.retryable };
   }
 
-  return { code: 'INTERNAL', message: 'DevOS could not complete the settings request.', retryable: false };
+  return { code: 'INTERNAL', message: fallback, retryable: false };
 }
 
 type Commands = {

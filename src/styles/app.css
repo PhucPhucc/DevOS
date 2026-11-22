@@ -125,7 +125,7 @@ p { margin: 0; }
   transition: background-color var(--motion-duration), border-color var(--motion-duration);
 }
 
-.button:disabled { opacity: .55; cursor: default; }
+.button:disabled, .button[aria-disabled='true'] { opacity: .55; cursor: default; }
 .secondary-button { background: var(--color-surface); color: var(--color-foreground); }
 .secondary-button:not(:disabled):hover, .command-trigger:hover, .icon-button:hover { background: var(--color-border); }
 .primary-button { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-canvas); }
@@ -207,6 +207,20 @@ kbd {
 
 .error-message svg { flex: 0 0 auto; margin-top: 1px; }
 .error-message p { color: var(--color-foreground); }
+
+.workspace-projects { display: grid; gap: var(--space-2); }
+.workspace-project {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+.workspace-project-details { display: grid; gap: var(--space-1); overflow-wrap: anywhere; }
+.workspace-path { font-family: ui-monospace, monospace; }
+.workspace-root-state { color: var(--color-warning); }
+.workspace-empty { display: grid; gap: var(--space-1); padding: var(--space-5); }
+.workspace-feedback:not(:empty) { display: grid; gap: var(--space-2); margin-block: var(--space-3); }
 
 .command-palette {
   width: min(460px, calc(100vw - var(--space-6)));

@@ -8,10 +8,13 @@ Tauri resolves the app-local directory using the application identifier. On Fedo
 The repository creates an owner-only `storage` directory and database with modes `0700` and `0600`. It checks ownership and rejects unsafe app-managed paths, including symlinked database files or sidecars. SQLx enables foreign keys per connection, uses a one-connection pool with a three-second acquire timeout and a two-second SQLite busy timeout, and leaves the journal mode at its SQLite default.
 
 Migration `0001_create_settings.sql` creates the `settings` table. The only application key in Phase 0 is `motionPreference`. A missing row returns `system` and a null timestamp. Native saves write `"system"` or `"reduced"` as JSON in a transaction with a UTC update timestamp. Tests verified a fresh database with zero preference rows, reopen with a saved value, a versioned upgrade, rollback of a failed migration with the existing preference intact, and denial without database creation. The Fedora release smoke test verified the file modes, SQLite's `delete` journal mode, and persistence after restarting the application.
+## Phase 1 registry
+
+Migration `0002_create_projects.sql` adds the `projects` table to the existing owner-only database. Each project has a UUID, unique canonical path, device and inode identity, filesystem creation time when available, and a UTC registration timestamp. Rust derives the display name from the stored path and probes manifest filenames on request. Unregistering deletes only the registry row.
+
 ## Planned entities
 | Table | Fields (logical) | Constraints |
 |---|---|---|
-| projects | id UUID text, canonical_path, name, kind, favorite, created_at, updated_at | unique canonical_path |
 | workspace_roots | id, canonical_path, scan_depth, created_at | unique path; bounded depth |
 | editor_profiles | id, name, executable, args_json | validated argv template |
 | service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url nullable | FK project; unique project/name |

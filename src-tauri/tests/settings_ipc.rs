@@ -129,6 +129,9 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("get_capabilities", json!({})),
         ("get_settings", json!({})),
         ("update_settings", json!({"motionPreference": "reduced"})),
+        ("register_project", json!({})),
+        ("list_projects", json!({})),
+        ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -142,6 +145,56 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         }
     }
     assert!(invoke(&main, "plugin:event|listen", APP_ORIGIN, json!({})).is_err());
+    assert!(invoke(&main, "plugin:dialog|open", APP_ORIGIN, json!({})).is_err());
+}
+
+#[test]
+fn workspace_requests_reject_caller_paths_and_report_native_rows() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let folder = temporary.path().join("fixture %s & project");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("package.json"), "fixture").unwrap();
+    let repository =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    let (_, project) = block_on(repository.projects().register(folder.clone())).unwrap();
+    let project = serde_json::to_value(project).unwrap();
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    let listing = invoke(&main, "list_projects", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(listing, json!({"projects": [project]}));
+    assert_eq!(
+        listing["projects"][0]["canonicalPath"],
+        folder.to_str().unwrap()
+    );
+    assert_eq!(listing["projects"][0]["rootState"], "available");
+    assert_eq!(listing["projects"][0]["manifests"], json!(["package.json"]));
+
+    for (command, request) in [
+        ("register_project", json!({"canonicalPath": folder})),
+        ("list_projects", json!({"canonicalPath": folder})),
+        ("remove_project", json!({"projectId": 0})),
+        (
+            "remove_project",
+            json!({"projectId": uuid::Uuid::nil(), "confirmed": true}),
+        ),
+    ] {
+        let result = invoke(&main, command, APP_ORIGIN, request).unwrap_err();
+        assert_eq!(result["code"], "INVALID_INPUT");
+    }
+    let absent = invoke(
+        &main,
+        "remove_project",
+        APP_ORIGIN,
+        json!({"projectId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(absent["code"], "PROJECT_NOT_FOUND");
+    assert_eq!(
+        invoke(&main, "list_projects", APP_ORIGIN, json!({})).unwrap(),
+        listing
+    );
 }
 
 #[test]

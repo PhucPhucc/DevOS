@@ -19,7 +19,7 @@ docs/
 Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Prefer Git CLI with argument arrays, sysinfo/procfs for metrics, Bollard for Docker, zbus for D-Bus. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
 ## IPC contract
 
-The build manifest declares exactly three Phase 0 commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. Read commands accept `{}`. The write command rejects unknown fields and invalid enum values. Phase 0 uses request/response IPC.
+The build manifest declares the Settings and Workspace registry commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields. See [Workspace](modules/02-workspace.md#native-contract) for the registry commands and their additional error codes.
 
 - `get_capabilities({})` returns a one-element tuple containing the readiness of settings storage. Distribution and desktop session hints are outside this contract.
 - `get_settings({})` returns the effective motion preference. A fresh store returns `system` and a null `updatedAt`.
@@ -48,7 +48,7 @@ type IpcError = {
 
 `updatedAt` is a UTC ISO 8601 timestamp on saved values. The renderer normalizes unexpected transport rejections to a safe `INTERNAL` error. Production loads `tauri://localhost` and permits only the `ipc:` scheme in `connect-src`. Development uses the exact loopback Vite origin with its own CSP. The native navigation policy also rejects new windows.
 
-Later phases define DTOs for projects, listeners, metrics and owned services as they are implemented. The planned service events include service ID, run ID, sequence, timestamp and a bounded payload. Callers reconcile state after reconnecting.
+Later phases will define DTOs for listeners, metrics and owned services. The planned service events include service ID, run ID, sequence, timestamp and a bounded payload. Callers reconcile state after reconnecting.
 ## State
 TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. A Rust supervisor will own live processes in a later phase.
 ## Testing

@@ -1,8 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "devos-main",
-  "description": "Foundation IPC for the local main webview",
+  "description": "Settings and Workspace registry IPC for the local main webview",
   "local": true,
   "webviews": ["main"],
-  "permissions": ["allow-get-capabilities", "allow-get-settings", "allow-update-settings"]
+  "permissions": [
+    "allow-get-capabilities",
+    "allow-get-settings",
+    "allow-update-settings",
+    "allow-register-project",
+    "allow-list-projects",
+    "allow-remove-project"
+  ]
 }

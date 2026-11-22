@@ -17,13 +17,16 @@ test('development and production use separate app identifiers', () => {
   expect(developmentConfig.identifier).toBe(`${productionConfig.identifier}.dev`);
 });
 
-test('the selected capability grants only the three settings commands to the main webview', () => {
+test('the selected capability grants only settings and registry commands to the main webview', () => {
   expect(productionConfig.app.security.capabilities).toEqual([capability.identifier]);
   expect(capability.local).toBe(true);
   expect(capability.webviews).toEqual(['main']);
   expect(capability).not.toHaveProperty('windows');
   expect(capability).not.toHaveProperty('remote');
-  expect(capability.permissions).toEqual(['allow-get-capabilities', 'allow-get-settings', 'allow-update-settings']);
+  expect(capability.permissions).toEqual([
+    'allow-get-capabilities', 'allow-get-settings', 'allow-update-settings',
+    'allow-register-project', 'allow-list-projects', 'allow-remove-project',
+  ]);
 });
 
 test('the development HTTP response sends its own CSP and production excludes dev sources', () => {

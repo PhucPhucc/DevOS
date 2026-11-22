@@ -4,7 +4,7 @@ Your development environment, under control.
 DevOS is a local-first Linux desktop application for developer workspaces and local system operations. The roadmap covers project discovery, Git status, localhost services, system monitoring, containers and Linux controls.
 
 ## Status
-Phase 0 implements the Foundation and Settings screens, keyboard navigation, a `Ctrl+K` command palette, and a local SQLite preference for interface motion. The first operational milestone is v0.1, with manually registered projects, Git status, editor launch, listening ports, and CPU and memory. See the [Foundation release gate](docs/modules/00-foundation.md).
+Phase 1 has reached the Workspace registry checkpoint. Workspace supports manual folder registration, manifest detection by filename, and unregistering projects. The first operational milestone is v0.1, which also calls for Git status, editor launch, listening ports, and CPU and memory. See the [Workspace checkpoint](docs/modules/02-workspace.md) and [Foundation release gate](docs/modules/00-foundation.md).
 
 The optimized binary was smoke-tested offline on Fedora 44 x86_64 with Niri 26.04 on Wayland and WebKitGTK 2.54.2. GNOME Wayland was not tested.
 

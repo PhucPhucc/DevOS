@@ -29,6 +29,20 @@ async fn fixture_migrator(directory: &Path, next: &str) -> Migrator {
     Migrator::new(directory).await.unwrap()
 }
 
+async fn open_phase_zero(app_data: &Path, migrations: &Path) -> SettingsRepository {
+    let phase_zero = migrations.join("phase-zero");
+    fs::create_dir(&phase_zero).unwrap();
+    fs::write(
+        phase_zero.join("0001_create_settings.sql"),
+        INITIAL_MIGRATION,
+    )
+    .unwrap();
+    let migrator = Migrator::new(phase_zero).await.unwrap();
+    SettingsRepository::open_with_migrator(app_data, &migrator)
+        .await
+        .unwrap()
+}
+
 #[test]
 fn fresh_store_migrates_without_writing_a_default_row() {
     block_on(async {
@@ -100,24 +114,21 @@ fn versioned_upgrade_preserves_preference() {
     block_on(async {
         let fixture = tempdir().unwrap();
         let app_data = isolated_app_data(&fixture);
-        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let store = open_phase_zero(&app_data, fixture.path()).await;
         let saved = store
             .set_motion_preference(MotionPreference::Reduced)
             .await
             .unwrap();
         store.pool.close().await;
 
-        let migrator =
-            fixture_migrator(fixture.path(), "CREATE TABLE upgrade_probe (id INTEGER);").await;
-        let upgraded = SettingsRepository::open_with_migrator(&app_data, &migrator)
-            .await
-            .unwrap();
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
         let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
         assert_eq!(version, 2);
         assert_eq!(upgraded.get().await.unwrap(), saved);
+        assert!(upgraded.projects().list().await.unwrap().is_empty());
         upgraded.pool.close().await;
     });
 }
@@ -127,7 +138,7 @@ fn failing_migration_rolls_back_and_keeps_preference() {
     block_on(async {
         let fixture = tempdir().unwrap();
         let app_data = isolated_app_data(&fixture);
-        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let store = open_phase_zero(&app_data, fixture.path()).await;
         let saved = store
             .set_motion_preference(MotionPreference::Reduced)
             .await

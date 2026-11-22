@@ -5,6 +5,7 @@ mod tests;
 
 use std::{path::Path, time::Duration};
 
+use super::projects::ProjectRepository;
 use serde::{Deserialize, Serialize};
 use sqlx::{
     SqlitePool,
@@ -52,6 +53,10 @@ pub struct SettingsRepository {
 }
 
 impl SettingsRepository {
+    pub fn projects(&self) -> ProjectRepository<'_> {
+        ProjectRepository::new(&self.pool)
+    }
+
     pub async fn open(app_data_dir: &Path) -> Result<Self, SettingsError> {
         Self::open_with_migrator(app_data_dir, &MIGRATIONS).await
     }
