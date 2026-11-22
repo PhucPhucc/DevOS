@@ -15,6 +15,7 @@ tauri = { version = "2", features = [] }
 thiserror = "2"
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 
 [features]

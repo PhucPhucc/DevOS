@@ -14,4 +14,6 @@ Use app-local data directory resolved through Tauri. Database is authoritative f
 | config_backups | id, original_path, backup_path, checksum, created_at | later phase; verified restore |
 All IDs stable; timestamps UTC ISO 8601; JSON arrays validated by Rust. Define deletion semantics explicitly; remove registry never deletes project files. Historical runs may be removed with definition after confirmation. Index service_runs(service_id, started_at), profile_steps(profile_id, position). Do not add future tables until needed.
 ## Migration and backup
+Applied migrations are immutable. Put schema and data changes in a new versioned migration file.
+
 Version migrations; test fresh and upgrade paths. Back up via SQLite backup mechanism or closed database, not raw live WAL copy. Retention for run metadata configurable; raw logs in bounded memory by default. Fail safely on migration error; never silently reset database.

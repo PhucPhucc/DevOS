@@ -1,6 +1,10 @@
 use std::process::ExitCode;
 
-use devos::repositories::settings::{SettingsError, SettingsRepository};
+use devos::{
+    commands,
+    repositories::settings::{SettingsError, SettingsRepository},
+    webview,
+};
 use tauri::Manager;
 
 fn main() -> ExitCode {
@@ -19,7 +23,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    tauri::Builder::default()
+    commands::register(tauri::Builder::default())
         .setup(|app| {
             let app_data_dir = app.path().app_local_data_dir();
             let handle = app.handle().clone();
@@ -36,6 +40,7 @@ fn main() -> ExitCode {
                 handle.manage(storage);
             });
 
+            webview::build_main_window(app)?;
             Ok(())
         })
         .run(context)

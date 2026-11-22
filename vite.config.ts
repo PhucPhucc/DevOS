@@ -1,5 +1,6 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import developmentConfig from './src-tauri/tauri.dev.conf.json' with { type: 'json' };
 
 export default defineConfig({
   plugins: [react()],
@@ -7,6 +8,7 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 1420,
     strictPort: true,
+    headers: { 'Content-Security-Policy': developmentConfig.app.security.devCsp },
     watch: { ignored: ['**/src-tauri/**'] },
   },
 });

@@ -1,0 +1,256 @@
+use std::io::ErrorKind;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tauri::{
+    Manager, Runtime, State, Webview,
+    ipc::{InvokeBody, Request},
+};
+
+use crate::{
+    repositories::settings::{MotionPreference, Settings, SettingsError, SettingsRepository},
+    webview::MAIN_WEBVIEW,
+};
+
+type Storage = Result<SettingsRepository, SettingsError>;
+
+const SQLITE_PERM: u32 = 3;
+const SQLITE_BUSY: u32 = 5;
+const SQLITE_LOCKED: u32 = 6;
+const SQLITE_READONLY: u32 = 8;
+const SQLITE_AUTH: u32 = 23;
+const SQLITE_PRIMARY_CODE_MASK: u32 = 0xff;
+
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ErrorCode {
+    InvalidInput,
+    PermissionDenied,
+    Timeout,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Serialize)]
+struct IpcError {
+    code: ErrorCode,
+    message: &'static str,
+    retryable: bool,
+}
+
+impl IpcError {
+    fn new(code: ErrorCode, message: &'static str, retryable: bool) -> Self {
+        Self {
+            code,
+            message,
+            retryable,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum StorageStatus {
+    Available,
+    Denied,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum StorageReason {
+    Initializing,
+    PermissionDenied,
+    StorageUnavailable,
+}
+
+#[derive(Serialize)]
+struct CapabilityDto {
+    id: &'static str,
+    status: StorageStatus,
+    reason: Option<StorageReason>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsDto {
+    motion_preference: MotionPreference,
+    updated_at: Option<String>,
+}
+
+impl From<Settings> for SettingsDto {
+    fn from(settings: Settings) -> Self {
+        Self {
+            motion_preference: settings.motion_preference,
+            updated_at: settings.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyRequest {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UpdateRequest {
+    motion_preference: MotionPreference,
+}
+
+pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.invoke_handler(tauri::generate_handler![
+        get_capabilities,
+        get_settings,
+        update_settings
+    ])
+}
+
+#[tauri::command]
+fn get_capabilities<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<[CapabilityDto; 1], IpcError> {
+    validate_request::<EmptyRequest, _>(&webview, request)?;
+    let state = webview.try_state::<Storage>();
+    let (status, reason) = match state.as_deref() {
+        None => (
+            StorageStatus::Unavailable,
+            Some(StorageReason::Initializing),
+        ),
+        Some(Ok(_)) => (StorageStatus::Available, None),
+        Some(Err(error)) if permission_denied(error) => {
+            (StorageStatus::Denied, Some(StorageReason::PermissionDenied))
+        }
+        Some(Err(_)) => (
+            StorageStatus::Unavailable,
+            Some(StorageReason::StorageUnavailable),
+        ),
+    };
+    Ok([CapabilityDto {
+        id: "settingsStorage",
+        status,
+        reason,
+    }])
+}
+
+#[tauri::command]
+async fn get_settings<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<SettingsDto, IpcError> {
+    validate_request::<EmptyRequest, _>(&webview, request)?;
+    let state = storage_state(&webview)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?;
+    repository
+        .get()
+        .await
+        .map(SettingsDto::from)
+        .map_err(|error| operation_error(&error))
+}
+
+#[tauri::command]
+async fn update_settings<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<SettingsDto, IpcError> {
+    let patch = validate_request::<UpdateRequest, _>(&webview, request)?;
+    let state = storage_state(&webview)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?;
+    repository
+        .set_motion_preference(patch.motion_preference)
+        .await
+        .map(SettingsDto::from)
+        .map_err(|error| operation_error(&error))
+}
+
+fn validate_request<T: DeserializeOwned, R: Runtime>(
+    webview: &Webview<R>,
+    request: Request<'_>,
+) -> Result<T, IpcError> {
+    if webview.label() != MAIN_WEBVIEW {
+        return Err(IpcError::new(
+            ErrorCode::PermissionDenied,
+            "This window cannot access settings.",
+            false,
+        ));
+    }
+
+    if let InvokeBody::Json(value) = request.body()
+        && value.is_object()
+        && let Ok(input) = T::deserialize(value)
+    {
+        return Ok(input);
+    }
+
+    Err(IpcError::new(
+        ErrorCode::InvalidInput,
+        "The settings request is invalid.",
+        false,
+    ))
+}
+
+fn storage_state<R: Runtime>(webview: &Webview<R>) -> Result<State<'_, Storage>, IpcError> {
+    webview.try_state().ok_or_else(|| {
+        IpcError::new(
+            ErrorCode::Unavailable,
+            "Settings storage is starting.",
+            true,
+        )
+    })
+}
+
+fn startup_error(error: &SettingsError) -> IpcError {
+    if permission_denied(error) {
+        return permission_error();
+    }
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "Settings storage could not open. Restart DevOS to try again.",
+        false,
+    )
+}
+
+fn operation_error(error: &SettingsError) -> IpcError {
+    if permission_denied(error) {
+        return permission_error();
+    }
+    if matches!(error, SettingsError::Database(sqlx::Error::PoolTimedOut))
+        || matches!(
+            sqlite_primary_code(error),
+            Some(SQLITE_BUSY | SQLITE_LOCKED)
+        )
+    {
+        return IpcError::new(
+            ErrorCode::Timeout,
+            "Settings storage is busy. Try again.",
+            true,
+        );
+    }
+    IpcError::new(ErrorCode::Internal, "The settings operation failed.", false)
+}
+
+fn permission_error() -> IpcError {
+    IpcError::new(
+        ErrorCode::PermissionDenied,
+        "DevOS cannot access its settings storage. Check the permissions on your app data directory.",
+        false,
+    )
+}
+
+fn permission_denied(error: &SettingsError) -> bool {
+    matches!(error, SettingsError::StoragePath(source) if source.kind() == ErrorKind::PermissionDenied)
+        || matches!(
+            sqlite_primary_code(error),
+            Some(SQLITE_PERM | SQLITE_READONLY | SQLITE_AUTH)
+        )
+}
+
+fn sqlite_primary_code(error: &SettingsError) -> Option<u32> {
+    let SettingsError::Database(sqlx::Error::Database(error)) = error else {
+        return None;
+    };
+    error
+        .code()?
+        .parse::<u32>()
+        .ok()
+        .map(|code| code & SQLITE_PRIMARY_CODE_MASK)
+}

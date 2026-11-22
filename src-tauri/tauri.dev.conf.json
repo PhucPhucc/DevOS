@@ -4,5 +4,10 @@
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://127.0.0.1:1420"
+  },
+  "app": {
+    "security": {
+      "devCsp": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self' ipc: ws://127.0.0.1:1420; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'"
+    }
   }
 }

@@ -8,9 +8,14 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "security": {
+      "capabilities": ["devos-main"],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src ipc:; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'"
+    },
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "DevOS",
         "width": 900,
         "height": 600
