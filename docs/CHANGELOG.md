@@ -7,7 +7,10 @@
 - Three typed foundation IPC commands scoped to the local main webview, with separate development and production content security policies and native navigation checks.
 - Workspace registry with native folder selection, restart persistence, manifest-name detection, and target-specific unregister confirmation.
 - On-demand Workspace Git status through a read-only, Landlock-confined Gitoxide worker.
+- Saved editor profiles with native selection, launch confirmation, and detached execution from the verified project directory.
+- Visible Git status exclusions for tracked environment paths, with explicit unavailable reasons for gitfiles, indexed submodules, and alternate object stores.
 ### Status
+- Phase 1 checkpoint 3 passed 37 Rust tests, 14 Bun tests, and a Fedora Niri Wayland smoke test for confirmed editor launch, restart persistence, cancellation, and project replacement. See [Checkpoint 3 verification](modules/02-workspace.md#checkpoint-3-verification).
 - Phase 1 checkpoint 2 passed 28 Rust tests, 14 Bun tests, and an optimized Fedora Niri Wayland smoke test. See the [Git status verification](modules/02-workspace.md#checkpoint-2-verification).
 - Phase 1 checkpoint 1 passed the automated checks and a Fedora Niri Wayland smoke test for registry persistence, denied access, and unregistering without deleting project files. See the [Workspace verification](modules/02-workspace.md#checkpoint-1-verification).
 - Phase 0 quality checks passed with 13 Rust tests and eight frontend tests. `bun run tauri build --no-bundle` produced the optimized Fedora x86_64 binary. See the [Foundation release gate](modules/00-foundation.md) for desktop verification.

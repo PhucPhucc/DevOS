@@ -37,10 +37,15 @@ pub(super) fn sample() -> Result<Status, Unavailable> {
     let index = repo.index_or_empty().map_err(git_error)?;
     let mut conflicts = HashSet::new();
     let mut intent_to_add = HashSet::new();
+    let mut excluded = HashSet::new();
     for entry in index.entries() {
         let path = entry.path(&index);
+        if entry.mode.is_submodule() {
+            return Err(Unavailable::SubmodulesUnsupported);
+        }
         if has_env_component(path) {
-            return Err(Unavailable::TrackedEnvFile);
+            excluded.insert(path);
+            continue;
         }
         if entry.stage() != gix::index::entry::Stage::Unconflicted {
             conflicts.insert(path);
@@ -53,6 +58,12 @@ pub(super) fn sample() -> Result<Status, Unavailable> {
         }
     }
 
+    // Gitoxide applies its pathspec before opening an indexed worktree entry.
+    let patterns = excluded.iter().map(|path| {
+        let mut pattern = b":(exclude,literal)".to_vec();
+        pattern.extend_from_slice(path);
+        gix::bstr::BString::from(pattern)
+    });
     let iter = repo
         .status(gix::progress::Discard)
         .map_err(git_error)?
@@ -61,13 +72,13 @@ pub(super) fn sample() -> Result<Status, Unavailable> {
         .tree_index_track_renames(TrackRenames::Disabled)
         .index_worktree_rewrites(None)
         .untracked_files(UntrackedFiles::Files)
-        .into_iter(Vec::<gix::bstr::BString>::new())
+        .into_iter(patterns)
         .map_err(git_error)?;
 
     let (mut staged, mut unstaged, mut untracked) = (0, 0, 0);
     for item in iter {
         let item = item.map_err(git_error)?;
-        if conflicts.contains(item.location()) {
+        if conflicts.contains(item.location()) || excluded.contains(item.location()) {
             continue;
         }
         match &item {
@@ -98,12 +109,14 @@ pub(super) fn sample() -> Result<Status, Unavailable> {
         unstaged,
         untracked,
         conflicted: conflicts.len() as u64,
+        excluded_paths: excluded.len() as u64,
     })
 }
 
 fn check_layout() -> Result<(), Unavailable> {
     match symlink_metadata(".git")? {
         Some(metadata) if metadata.is_dir() => {}
+        Some(metadata) if metadata.is_file() => return Err(Unavailable::GitFile),
         Some(_) => return Err(Unavailable::UnsupportedRepository),
         None => return Err(Unavailable::NotRepository),
     }
@@ -118,14 +131,17 @@ fn check_layout() -> Result<(), Unavailable> {
             return Err(Unavailable::UnsupportedRepository);
         }
     }
+    for path in [".git/commondir", ".git/gitdir"] {
+        if symlink_metadata(path)?.is_some() {
+            return Err(Unavailable::UnsupportedRepository);
+        }
+    }
     for path in [
-        ".git/commondir",
-        ".git/gitdir",
         ".git/objects/info/alternates",
         ".git/objects/info/http-alternates",
     ] {
         if symlink_metadata(path)?.is_some() {
-            return Err(Unavailable::UnsupportedRepository);
+            return Err(Unavailable::ExternalObjectStore);
         }
     }
     for path in [

@@ -16,6 +16,7 @@ export type SettingsCapability = { id: 'settingsStorage' } & (
 const errorCodes = [
   'INVALID_INPUT', 'PERMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE', 'INTERNAL',
   'PROJECT_NOT_FOUND', 'PROJECT_ROOT_MISSING', 'PROJECT_ROOT_CHANGED', 'UNSUPPORTED_PATH',
+  'EDITOR_NOT_FOUND', 'EDITOR_INVALID', 'EDITOR_CHANGED', 'EDITOR_LAUNCH_FAILED',
 ] as const;
 
 export type IpcError = {

@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, FolderPlus } from 'lucide-react';
 import { ProjectGitStatus } from './project-git-status';
+import { ProjectEditor } from './project-editor';
 import { workspaceMutationOptions, workspaceProjects } from './workspace-data';
 
 const rootLabels = {
@@ -85,7 +86,10 @@ export function WorkspacePage() {
                     : project.manifests.length > 0 && <p className="muted">{project.manifests.join(' · ')}</p>
                   : <p className="workspace-root-state">{rootLabels[project.rootState]}</p>}
                 {project.rootState === 'available' && (
-                  <ProjectGitStatus projectId={project.id} projectName={displayPath(project.name)} />
+                  <>
+                    <ProjectEditor projectId={project.id} projectName={displayPath(project.name)} />
+                    <ProjectGitStatus projectId={project.id} projectName={displayPath(project.name)} />
+                  </>
                 )}
               </div>
               <button type="button" className="button secondary-button"

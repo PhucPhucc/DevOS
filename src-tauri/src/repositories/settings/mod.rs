@@ -5,7 +5,7 @@ mod tests;
 
 use std::{path::Path, time::Duration};
 
-use super::projects::ProjectRepository;
+use super::{editors::EditorRepository, projects::ProjectRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::{
     SqlitePool,
@@ -53,6 +53,10 @@ pub struct SettingsRepository {
 }
 
 impl SettingsRepository {
+    pub(crate) fn editors(&self) -> EditorRepository<'_> {
+        EditorRepository(&self.pool)
+    }
+
     pub fn projects(&self) -> ProjectRepository<'_> {
         ProjectRepository::new(&self.pool)
     }

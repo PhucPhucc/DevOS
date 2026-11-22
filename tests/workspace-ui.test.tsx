@@ -51,6 +51,7 @@ test('registered projects render their folder, manifests, and individually named
   expect(markup).toContain('Cargo.toml');
   expect(markup).toContain('aria-label="Remove example"');
   expect(markup).toContain('aria-label="Check Git status for example"');
+  expect(markup).toContain('aria-label="Open example in editor"');
   expect(markup).not.toContain('Sampled');
   expect(markup).toContain('Access denied');
   expect(markup).not.toContain('No registered projects');
@@ -60,10 +61,11 @@ test('Git renders measured zero and unknown divergence distinctly', () => {
   const sampledAt = '2026-11-23T00:00:00Z';
   const markup = renderToStaticMarkup(<GitSample sample={{
     state: 'available', sampledAt, branch: 'main', detached: false, unborn: false,
-    ahead: null, behind: 0, staged: 0, unstaged: 1, untracked: 2, conflicted: 0,
+    ahead: null, behind: 0, staged: 0, unstaged: 1, untracked: 2, conflicted: 0, excludedPaths: 1,
   }} />);
   expect(markup).toContain('<dt>Ahead</dt><dd>Unknown</dd>');
   expect(markup).toContain('<dt>Behind</dt><dd>0</dd>');
+  expect(markup).toContain('1 tracked environment path excluded');
   expect(markup).toContain(`dateTime="${sampledAt}"`);
 });
 

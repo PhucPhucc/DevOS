@@ -8,6 +8,7 @@ fn main() {
         "list_projects",
         "remove_project",
         "get_git_status",
+        "launch_editor",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

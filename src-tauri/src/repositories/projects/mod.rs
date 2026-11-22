@@ -160,7 +160,7 @@ impl<'a> ProjectRepository<'a> {
         .map_err(|_| ProjectError::Task)?
     }
 
-    pub async fn removal_target(&self, id: Uuid) -> Result<String, ProjectError> {
+    pub async fn registered_path(&self, id: Uuid) -> Result<String, ProjectError> {
         sqlx::query_scalar("SELECT canonical_path FROM projects WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(self.pool)

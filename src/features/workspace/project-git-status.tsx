@@ -8,7 +8,9 @@ const unavailable: Record<GitUnavailableReason, string> = {
   accessDenied: 'DevOS cannot read this Git repository. Check the folder permissions.',
   engineUnavailable: 'The Git status worker or its Linux sandbox is unavailable.',
   unsupportedRepository: 'This Git repository layout is unsupported.',
-  trackedEnvFile: 'Git status is unavailable because the index tracks an environment file.',
+  gitFile: 'This folder uses a Git file, as linked worktrees and submodule checkouts do.',
+  externalObjectStore: 'This repository uses an alternate Git object store.',
+  submodulesUnsupported: 'This repository tracks submodules. Git status for submodules is unavailable.',
   timedOut: 'Git status timed out. Try again.',
   outputLimit: 'The Git status response exceeded its size limit.',
   readFailed: 'DevOS could not read this Git repository.',
@@ -30,6 +32,11 @@ export function GitSample({ sample }: { sample: GitStatus }) {
             <div><dt>Ahead</dt><dd>{sample.ahead ?? 'Unknown'}</dd></div>
             <div><dt>Behind</dt><dd>{sample.behind ?? 'Unknown'}</dd></div>
           </dl>
+          {sample.excludedPaths > 0 && (
+            <p className="muted">
+              {sample.excludedPaths === 1 ? '1 tracked environment path excluded' : `${sample.excludedPaths} tracked environment paths excluded`} from these counts.
+            </p>
+          )}
         </>
       )}
       <p className="muted">Sampled <time dateTime={sample.sampledAt} title={sample.sampledAt}>

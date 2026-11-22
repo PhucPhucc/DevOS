@@ -54,7 +54,7 @@ fn concurrent_registration_deduplicates_and_removal_preserves_files_after_reopen
 
         let id = Uuid::parse_str(&first.id).unwrap();
         assert_eq!(
-            repository.removal_target(id).await.unwrap(),
+            repository.registered_path(id).await.unwrap(),
             project.to_str().unwrap()
         );
         repository.remove(id).await.unwrap();
@@ -105,6 +105,11 @@ fn missing_symlinked_and_replaced_roots_never_inherit_the_grant() {
         let changed = repository.list().await.unwrap().pop().unwrap();
         assert_eq!(changed.root_state, RootState::Changed);
         assert_eq!(changed.manifests, None);
+        let saved_id = Uuid::parse_str(&saved.id).unwrap();
+        assert!(matches!(
+            repository.open_registered_root(saved_id).await,
+            Err(ProjectError::Root(RootState::Changed))
+        ));
         assert!(matches!(
             repository.register(original).await,
             Err(ProjectError::Root(RootState::Changed))

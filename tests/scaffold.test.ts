@@ -17,7 +17,7 @@ test('development and production use separate app identifiers', () => {
   expect(developmentConfig.identifier).toBe(`${productionConfig.identifier}.dev`);
 });
 
-test('the selected capability grants only settings, registry, and Git status commands to the main webview', () => {
+test('the selected capability grants only Settings and Workspace commands to the main webview', () => {
   expect(productionConfig.app.security.capabilities).toEqual([capability.identifier]);
   expect(capability.local).toBe(true);
   expect(capability.webviews).toEqual(['main']);
@@ -27,6 +27,7 @@ test('the selected capability grants only settings, registry, and Git status com
     'allow-get-capabilities', 'allow-get-settings', 'allow-update-settings',
     'allow-register-project', 'allow-list-projects', 'allow-remove-project',
     'allow-get-git-status',
+    'allow-launch-editor',
   ]);
 });
 

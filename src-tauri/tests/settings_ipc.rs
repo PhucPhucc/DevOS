@@ -133,6 +133,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("list_projects", json!({})),
         ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
         ("get_git_status", json!({"projectId": uuid::Uuid::nil()})),
+        ("launch_editor", json!({"projectId": uuid::Uuid::nil()})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -179,6 +180,10 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
             "get_git_status",
             json!({"projectId": project["id"], "path": folder}),
         ),
+        (
+            "launch_editor",
+            json!({"projectId": project["id"], "executable": "/usr/bin/true"}),
+        ),
         ("remove_project", json!({"projectId": 0})),
         (
             "remove_project",
@@ -204,6 +209,14 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
     )
     .unwrap_err();
     assert_eq!(absent_git["code"], "PROJECT_NOT_FOUND");
+    let absent_editor = invoke(
+        &main,
+        "launch_editor",
+        APP_ORIGIN,
+        json!({"projectId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(absent_editor["code"], "PROJECT_NOT_FOUND");
     assert_eq!(
         invoke(&main, "list_projects", APP_ORIGIN, json!({})).unwrap(),
         listing

@@ -10,4 +10,5 @@ Docker first; Unix socket access opt-in. Podman rootless socket discovery later;
 ## Packaging
 Start with local development and RPM/AppImage evaluation after MVP. Verify WebKitGTK and native build prerequisites against actual Fedora release. Test installed build, not just dev mode. Flatpak sandbox integration requires separate design.
 ## Compatibility
+Workspace Git status requires Landlock ABI 3 or later. If the kernel or session cannot enforce it, Git status reports `engineUnavailable` and the Workspace registry remains usable.
 Missing binaries, unreadable procfs, absent sensors, unavailable D-Bus and sandbox restrictions are normal states, not crashes. Document tested versions and known limitations.

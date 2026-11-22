@@ -34,6 +34,10 @@ enum ErrorCode {
     ProjectRootMissing,
     ProjectRootChanged,
     UnsupportedPath,
+    EditorNotFound,
+    EditorInvalid,
+    EditorChanged,
+    EditorLaunchFailed,
 }
 
 #[derive(Serialize)]
@@ -112,7 +116,8 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             workspace::register_project,
             workspace::list_projects,
             workspace::remove_project,
-            workspace::get_git_status
+            workspace::get_git_status,
+            editor::launch_editor
         ])
 }
 
@@ -280,3 +285,4 @@ fn sqlite_primary_code(error: &SettingsError) -> Option<u32> {
         .ok()
         .map(|code| code & SQLITE_PRIMARY_CODE_MASK)
 }
+mod editor;

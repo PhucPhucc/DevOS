@@ -159,13 +159,74 @@ fn unavailable_status_distinguishes_nonrepos_denial_and_redirected_metadata() {
 
     symlink(&git_dir, empty.path().join(".git")).unwrap();
     assert_eq!(sample(empty.path())["reason"], "unsupportedRepository");
+}
+
+#[test]
+fn outside_alternate_object_store_is_unavailable() {
+    let root = fixture();
+    let outside = fixture();
+    commit(outside.path(), "outside", "fixture\n");
+    let git_dir = root.path().join(".git");
     fs::create_dir(git_dir.join("objects/info")).ok();
     fs::write(
         git_dir.join("objects/info/alternates"),
-        "/outside/project\n",
+        format!("{}\n", outside.path().join(".git/objects").display()),
     )
     .unwrap();
-    assert_eq!(sample(fixture.path())["reason"], "unsupportedRepository");
+    let status = sample(root.path());
+    assert_eq!(status["reason"], "externalObjectStore");
+    assert!(status.get("staged").is_none());
+}
+
+#[test]
+fn linked_worktree_is_unavailable() {
+    let root = fixture();
+    let outside = tempdir().unwrap();
+    let linked = outside.path().join("linked");
+    commit(root.path(), "seed", "fixture\n");
+    git(
+        root.path(),
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let status = sample(&linked);
+    assert_eq!(status["reason"], "gitFile");
+    assert!(status.get("staged").is_none());
+}
+
+#[test]
+fn a_gitfile_pointing_outside_the_root_is_unavailable() {
+    let root = tempdir().unwrap();
+    let outside = fixture();
+    fs::write(
+        root.path().join(".git"),
+        format!("gitdir: {}\n", outside.path().join(".git").display()),
+    )
+    .unwrap();
+    let status = sample(root.path());
+    assert_eq!(status["reason"], "gitFile");
+    assert!(status.get("staged").is_none());
+}
+
+#[test]
+fn superproject_and_submodule_roots_report_unavailable() {
+    let parent = fixture();
+    let remote = fixture();
+    commit(remote.path(), "file", "fixture\n");
+    git(
+        parent.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            remote.path().to_str().unwrap(),
+            "module",
+        ],
+    );
+    let status = sample(parent.path());
+    assert_eq!(status["reason"], "submodulesUnsupported");
+    assert!(status.get("staged").is_none());
+    assert_eq!(sample(&parent.path().join("module"))["reason"], "gitFile");
 }
 
 #[test]
@@ -174,9 +235,17 @@ fn tracked_env_files_are_excluded_before_worktree_status() {
     let root = fixture.path();
     fs::create_dir(root.join("nested")).unwrap();
     commit(root, "nested/.env.local", "fixture\n");
+    commit(root, "ordinary", "tracked fixture\n");
+    let secret = root.join("nested/.env.local");
+    fs::write(&secret, "different and longer fixture\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(root.join("ordinary"), "different tracked fixture\n").unwrap();
+    fs::write(root.join("visible"), "untracked").unwrap();
     let status = sample(root);
-    assert_eq!(status["reason"], "trackedEnvFile");
-    assert!(status.get("unstaged").is_none());
+    assert_eq!(status["state"], "available", "{status}");
+    assert_eq!(status["excludedPaths"], 1);
+    assert_eq!(status["unstaged"], 1);
+    assert_eq!(status["untracked"], 1);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Workspace Manager
 
-Phase 1 implements the Workspace registry and Git status through checkpoint 2. Editor launch is the next checkpoint.
+Phase 1 implements the Workspace registry, Git status, and editor launch.
 
 ## Scope
 Phase 1 covers manual registration, manifest detection, Git status, and editor launch. Bounded discovery and favorites are deferred.
@@ -13,7 +13,8 @@ Provide clear primary action, keyboard navigation, loading/empty/error/unsupport
 - `register_project({})` opens a native local folder chooser. It returns `registered` or `alreadyRegistered` with the project, or `cancelled`.
 - `list_projects({})` returns `{ projects }` in registration order, with UUID as the tie-breaker. The project DTO includes `id`, `canonicalPath`, `name`, `createdAt`, `rootState` and `manifests`. A null `manifests` means inspection was unavailable.
 - `remove_project({ projectId })` takes a UUID. It opens a native confirmation for the exact registered path and returns `removed` or `cancelled`.
-- `get_git_status({ projectId })` takes a registered UUID and samples only when the user selects **Check Git status** or **Refresh Git status**. The response includes UTC `sampledAt`. An available sample contains `branch`, `detached`, `unborn`, local `ahead` and `behind`, and the `staged`, `unstaged`, `untracked`, and `conflicted` counts. Conflicts count once per path. Unknown divergence is null. An unavailable sample has a reason and omits counters.
+- `get_git_status({ projectId })` takes a registered UUID and samples only when the user selects **Check Git status** or **Refresh Git status**. The response includes UTC `sampledAt`. An available sample contains `branch`, `detached`, `unborn`, local `ahead` and `behind`, and the `staged`, `unstaged`, `untracked`, and `conflicted` counts. Conflicts count once per path. `excludedPaths` counts unique paths in the current index excluded from those counters. Unknown divergence is null. An unavailable sample has a reason and omits counters.
+- `launch_editor({ projectId })` takes only the registered UUID. A native chooser creates a profile or selects one already saved. A separate native preview confirms each launch and shows the executable, cwd, and literal argv. The response is `spawned` or `cancelled`. The IPC error codes include `EDITOR_NOT_FOUND`, `EDITOR_INVALID`, `EDITOR_CHANGED`, and `EDITOR_LAUNCH_FAILED`. It reuses the registry's errors for a missing or changed project and `PERMISSION_DENIED` for denied execution.
 
 The registry extends the shared error envelope with `PROJECT_NOT_FOUND`, `PROJECT_ROOT_MISSING`, `PROJECT_ROOT_CHANGED`, and `UNSUPPORTED_PATH`. Rust opens the local root with a no-symlink policy and checks persisted directory identity before probing direct regular-file entries named `Cargo.toml`, `package.json`, `pyproject.toml`, or `go.mod`. It rejects the filesystem root. The app uses GTK for both native dialogs through the existing desktop runtime.
 
@@ -21,7 +22,15 @@ The registry extends the shared error envelope with `PROJECT_NOT_FOUND`, `PROJEC
 
 DevOS launches a worker mode of its own executable with a fixed argument and an empty environment. The worker closes extra inherited descriptors, applies confinement, and changes into the verified project directory by handle before reading the repository through Gitoxide. The Linux Landlock policy requires ABI 3 or later and grants read access to the selected root while denying filesystem writes and execution. The parent accepts at most 4 KiB of JSON, discards stderr, and ends the worker on timeout or overflow. The worker has a five-second deadline and a 512 MiB address-space limit. If the worker or confinement cannot start, the sample reports `engineUnavailable`. Git status works without the Git CLI.
 
-Gitoxide opens the selected folder directly with isolated config. It disables includes, system and user configuration, environment configuration, and Git binary lookup. Repository sections are excluded from the filter pipeline. The adapter does not call hooks, fsmonitor, credential, external diff, or transport APIs. It checks repository ownership without a `safe.directory` override. For divergence it reads only the branch's local tracking configuration and walks local refs, with a limit of 8,192 commits per side. Shallow history, unresolved tracking refs, and history exceeding that limit yield null divergence. The worker rejects detected Git metadata redirection and an index that tracks a `.env` or `.env.*` path before comparing file contents.
+Gitoxide opens the selected folder directly with isolated config. It disables includes, system and user configuration, environment configuration, and Git binary lookup. Repository sections are excluded from the filter pipeline. The adapter does not call hooks, fsmonitor, credential, external diff, or transport APIs. It checks repository ownership without a `safe.directory` override. For divergence it reads only the branch's local tracking configuration and walks local refs, with a limit of 8,192 commits per side. Shallow history, unresolved tracking refs, and history exceeding that limit yield null divergence.
+
+Git status supports an in-root `.git` directory. A linked worktree, submodule checkout, or other root with a `.git` file reports `gitFile` without following the file. A superproject with a submodule in its index reports `submodulesUnsupported`. A configured alternate object store reports `externalObjectStore`. Indexed paths with a `.env` or `.env.*` component are excluded by literal pathspec before worktree comparison, and the UI shows the exclusion count.
+
+## Editor launch
+
+The native chooser resolves the selected executable to a canonical UTF-8 path. The launcher requires a regular executable without set-ID bits or group/world write bits. After confirmation it verifies the saved device, inode, and change time, and launches by descriptor. A changed binary requires reapproval. New profiles persist after confirmation, so a profile can be selected again even if the launch itself fails.
+
+Optional profile arguments are literal, one per line, with a maximum of 16. Every stored template ends with `["--", "{projectPath}"]`. DevOS expands the whole project token to `.` after changing into the verified directory by handle. The editor must accept that folder operand. DevOS starts a new process session with standard streams connected to `/dev/null`. It reports successful OS execution and does not wait for the editor to exit. See [Process management](../PROCESS_MANAGEMENT.md#editor-launch) for the environment policy.
 
 ## Data and dependencies
 Foundation required. Persist configuration only using DATABASE.md; obtain live status from native adapters. Overview depends on actual workspace and metrics implementations. Service and container modules follow PROCESS_MANAGEMENT.md and PERMISSIONS.md. No new dependency without justification.
@@ -40,6 +49,12 @@ No execution during discovery; path deduplication; non-Git and missing editor ha
 
 - Rust formatting, Clippy with warnings denied, and 28 Rust tests passed. Fixtures covered clean, dirty, detached, unborn, conflicted and non-Git folders, local divergence, denied access, an empty `PATH`, the fsmonitor marker, filters and config includes, malicious filenames, tracked environment files, and high-volume status output. The supervisor tests cover timeout, a missing worker, output overflow, and Landlock denial of outside reads, in-root writes, and execution.
 - Bun lint, type checking, 14 tests, and the frontend build passed. The optimized build passed an end-to-end smoke test on Fedora 44 in nested Niri 26.04 Wayland with the default renderer. The test registered a Git and non-Git folder, checked clean counts and UTC sample time, refreshed after a change, and confirmed the non-Git unavailable state.
+
+## Checkpoint 3 verification
+
+- Rust formatting, Clippy with warnings denied, and 37 Rust tests passed. Fixtures covered linked worktrees, submodules, external gitfiles and alternates, tracked environment exclusions, project replacement, missing and non-executable editors, literal arguments, and rejected executable formats. Bun lint, type checking, 14 tests, and the frontend build passed.
+- The optimized build passed a Fedora 44 smoke test in nested Niri 26.04 Wayland with the default renderer. A GTK fixture verified native profile creation and confirmation, its own process session, the exact working directory and arguments, and the scrubbed environment. The test also verified profile persistence after restart and that cancellation and project replacement during confirmation prevent a launch.
+- One clean offline optimized build per revision on the same Fedora 44 host used `bun run tauri build --no-bundle` and separate Cargo target directories with cached dependencies. Phase 0 took 79.393 seconds and produced a 15,182,472-byte binary. Checkpoint 2 took 88.884 seconds and produced a 21,674,064-byte binary. Checkpoint 3 took 87.477 seconds and produced a 21,936,552-byte binary. These are single build measurements.
 
 ## Out of scope
 Git writes, secret editor. Do not implement later-phase behavior without approval.

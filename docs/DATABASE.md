@@ -12,11 +12,12 @@ Migration `0001_create_settings.sql` creates the `settings` table. The only appl
 
 Migration `0002_create_projects.sql` adds the `projects` table to the existing owner-only database. Each project has a UUID, unique canonical path, device and inode identity, filesystem creation time when available, and a UTC registration timestamp. Rust derives the display name from the stored path and probes manifest filenames on request. Unregistering deletes only the registry row.
 
+Migration `0003_create_editor_profiles.sql` adds `editor_profiles` with a name, canonical executable path, JSON array argv template, and the approved executable identity. The name and path together identify the profile. Approving the same pair again updates the template and executable identity.
+
 ## Planned entities
 | Table | Fields (logical) | Constraints |
 |---|---|---|
 | workspace_roots | id, canonical_path, scan_depth, created_at | unique path; bounded depth |
-| editor_profiles | id, name, executable, args_json | validated argv template |
 | service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url nullable | FK project; unique project/name |
 | service_runs | id, service_id, started_at, ended_at nullable, exit_code nullable, outcome | FK service; never trust persisted PID |
 | settings | key, value_json, updated_at | key PK; typed validation |

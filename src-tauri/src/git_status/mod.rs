@@ -47,6 +47,7 @@ enum Status {
         unstaged: u64,
         untracked: u64,
         conflicted: u64,
+        excluded_paths: u64,
     },
     Unavailable {
         reason: Unavailable,
@@ -60,7 +61,9 @@ pub enum Unavailable {
     AccessDenied,
     EngineUnavailable,
     UnsupportedRepository,
-    TrackedEnvFile,
+    GitFile,
+    ExternalObjectStore,
+    SubmodulesUnsupported,
     TimedOut,
     OutputLimit,
     ReadFailed,
@@ -130,13 +133,14 @@ pub fn is_worker_request(mut arguments: impl Iterator<Item = OsString>) -> bool 
     arguments.next().is_some_and(|arg| arg == WORKER_ARGUMENT) && arguments.next().is_none()
 }
 
-pub fn run_worker() -> ExitCode {
+pub fn run_worker(descriptors_closed: bool) -> ExitCode {
     let root = io::stdin();
-    let status = match confine(&root) {
-        Ok(()) => fchdir(&root)
+    let status = if descriptors_closed && confine(&root).is_ok() {
+        fchdir(&root)
             .map_err(|_| Unavailable::AccessDenied)
-            .and_then(|()| repository::sample()),
-        Err(()) => Err(Unavailable::EngineUnavailable),
+            .and_then(|()| repository::sample())
+    } else {
+        Err(Unavailable::EngineUnavailable)
     }
     .unwrap_or_else(|reason| Status::Unavailable { reason });
 
@@ -150,10 +154,6 @@ pub fn run_worker() -> ExitCode {
 }
 
 fn confine(root: &io::Stdin) -> Result<(), ()> {
-    // The worker runs before GTK and before spawning any Rust threads. Keep only stdio.
-    if unsafe { libc::close_range(3, u32::MAX, 0) } != 0 {
-        return Err(());
-    }
     setrlimit(
         Resource::As,
         Rlimit {

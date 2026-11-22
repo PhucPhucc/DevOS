@@ -9,7 +9,10 @@ use tauri::Manager;
 
 fn main() -> ExitCode {
     if git_status::is_worker_request(std::env::args_os()) {
-        return git_status::run_worker();
+        // SAFETY: This is the first action of a fresh worker, before GTK or
+        // any runtime threads. No Rust objects own inherited descriptors > 2.
+        let descriptors_closed = unsafe { libc::close_range(3, u32::MAX, 0) } == 0;
+        return git_status::run_worker(descriptors_closed);
     }
 
     let context = tauri::generate_context!();

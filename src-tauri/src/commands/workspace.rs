@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(super) struct ProjectDialogs(Mutex<()>);
+pub(super) struct ProjectDialogs(pub(super) Mutex<()>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,8 +27,8 @@ struct EmptyRequest {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ProjectRequest {
-    project_id: Uuid,
+pub(super) struct ProjectRequest {
+    pub(super) project_id: Uuid,
 }
 
 #[derive(Serialize)]
@@ -138,7 +138,7 @@ pub(super) async fn remove_project<R: Runtime>(
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
 
     let target = repository
-        .removal_target(input.project_id)
+        .registered_path(input.project_id)
         .await
         .map_err(project_error)?;
     let description = format!(
@@ -174,7 +174,7 @@ pub(super) async fn remove_project<R: Runtime>(
     Ok(RemoveResult::Removed)
 }
 
-fn validate<T: serde::de::DeserializeOwned, R: Runtime>(
+pub(super) fn validate<T: serde::de::DeserializeOwned, R: Runtime>(
     webview: &Webview<R>,
     request: Request<'_>,
 ) -> Result<T, IpcError> {
@@ -186,7 +186,7 @@ fn validate<T: serde::de::DeserializeOwned, R: Runtime>(
     )
 }
 
-async fn native_dialog<T: Send + 'static, R: Runtime>(
+pub(super) async fn native_dialog<T: Send + 'static, R: Runtime>(
     webview: &Webview<R>,
     show: impl FnOnce(&gtk::ApplicationWindow) -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
@@ -204,7 +204,7 @@ async fn native_dialog<T: Send + 'static, R: Runtime>(
     receiver.recv().await.ok_or_else(dialog_unavailable)?
 }
 
-fn display_path(path: &str) -> String {
+pub(super) fn display_path(path: &str) -> String {
     let mut display = String::new();
     for character in path.chars() {
         match character {
@@ -222,7 +222,7 @@ fn display_path(path: &str) -> String {
     display
 }
 
-fn dialog_busy() -> IpcError {
+pub(super) fn dialog_busy() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
         "Wait for the current Workspace action and try again.",
@@ -246,7 +246,7 @@ fn unsupported_path() -> IpcError {
     )
 }
 
-fn project_error(error: ProjectError) -> IpcError {
+pub(super) fn project_error(error: ProjectError) -> IpcError {
     match error {
         ProjectError::NotFound => IpcError::new(
             ErrorCode::ProjectNotFound,
