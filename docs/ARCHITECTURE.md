@@ -16,10 +16,10 @@ src-tauri/
 docs/
 ```
 ## Decisions
-Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Prefer Git CLI with argument arrays, sysinfo/procfs for metrics, Bollard for Docker, zbus for D-Bus. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
+Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Workspace Git status uses Gitoxide in a Landlock-confined worker. Prefer sysinfo/procfs for metrics, Bollard for Docker, and zbus for D-Bus. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
 ## IPC contract
 
-The build manifest declares the Settings and Workspace registry commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields. See [Workspace](modules/02-workspace.md#native-contract) for the registry commands and their additional error codes.
+The build manifest declares the Settings and Workspace commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields. See [Workspace](modules/02-workspace.md#native-contract) for the registry and Git status contracts.
 
 - `get_capabilities({})` returns a one-element tuple containing the readiness of settings storage. Distribution and desktop session hints are outside this contract.
 - `get_settings({})` returns the effective motion preference. A fresh store returns `system` and a null `updatedAt`.

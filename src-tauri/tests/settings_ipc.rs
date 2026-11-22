@@ -132,6 +132,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("register_project", json!({})),
         ("list_projects", json!({})),
         ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
+        ("get_git_status", json!({"projectId": uuid::Uuid::nil()})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -174,6 +175,10 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
     for (command, request) in [
         ("register_project", json!({"canonicalPath": folder})),
         ("list_projects", json!({"canonicalPath": folder})),
+        (
+            "get_git_status",
+            json!({"projectId": project["id"], "path": folder}),
+        ),
         ("remove_project", json!({"projectId": 0})),
         (
             "remove_project",
@@ -191,6 +196,14 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
     )
     .unwrap_err();
     assert_eq!(absent["code"], "PROJECT_NOT_FOUND");
+    let absent_git = invoke(
+        &main,
+        "get_git_status",
+        APP_ORIGIN,
+        json!({"projectId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(absent_git["code"], "PROJECT_NOT_FOUND");
     assert_eq!(
         invoke(&main, "list_projects", APP_ORIGIN, json!({})).unwrap(),
         listing

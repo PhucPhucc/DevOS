@@ -18,10 +18,31 @@ export type RegisterResult =
 
 export type RemoveResult = { outcome: 'removed' | 'cancelled' };
 
+export type GitUnavailableReason =
+  | 'notRepository' | 'accessDenied' | 'engineUnavailable' | 'unsupportedRepository'
+  | 'trackedEnvFile' | 'timedOut' | 'outputLimit' | 'readFailed';
+
+export type GitStatus = { sampledAt: string } & (
+  | { state: 'unavailable'; reason: GitUnavailableReason }
+  | {
+    state: 'available';
+    branch: string | null;
+    detached: boolean;
+    unborn: boolean;
+    ahead: number | null;
+    behind: number | null;
+    staged: number;
+    unstaged: number;
+    untracked: number;
+    conflicted: number;
+  }
+);
+
 type Commands = {
   register_project: { args: Record<string, never>; result: RegisterResult };
   list_projects: { args: Record<string, never>; result: { projects: Project[] } };
   remove_project: { args: { projectId: string }; result: RemoveResult };
+  get_git_status: { args: { projectId: string }; result: GitStatus };
 };
 
 async function invokeWorkspace<T extends keyof Commands>(command: T, args: Commands[T]['args']): Promise<Commands[T]['result']> {
@@ -42,4 +63,8 @@ export function registerProject() {
 
 export function removeProject(projectId: string) {
   return invokeWorkspace('remove_project', { projectId });
+}
+
+export function getGitStatus(projectId: string) {
+  return invokeWorkspace('get_git_status', { projectId });
 }

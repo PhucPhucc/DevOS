@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MutationObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { GitSample } from '../src/features/workspace/project-git-status';
 import { workspaceMutationOptions, workspaceProjects } from '../src/features/workspace/workspace-data';
 import { WorkspacePage } from '../src/features/workspace/workspace-page';
 import type { IpcError } from '../src/ipc/settings';
@@ -49,8 +50,29 @@ test('registered projects render their folder, manifests, and individually named
   expect(markup).toContain(project.canonicalPath);
   expect(markup).toContain('Cargo.toml');
   expect(markup).toContain('aria-label="Remove example"');
+  expect(markup).toContain('aria-label="Check Git status for example"');
+  expect(markup).not.toContain('Sampled');
   expect(markup).toContain('Access denied');
   expect(markup).not.toContain('No registered projects');
+});
+
+test('Git renders measured zero and unknown divergence distinctly', () => {
+  const sampledAt = '2026-11-23T00:00:00Z';
+  const markup = renderToStaticMarkup(<GitSample sample={{
+    state: 'available', sampledAt, branch: 'main', detached: false, unborn: false,
+    ahead: null, behind: 0, staged: 0, unstaged: 1, untracked: 2, conflicted: 0,
+  }} />);
+  expect(markup).toContain('<dt>Ahead</dt><dd>Unknown</dd>');
+  expect(markup).toContain('<dt>Behind</dt><dd>0</dd>');
+  expect(markup).toContain(`dateTime="${sampledAt}"`);
+});
+
+test('Git unavailability renders a reason without displaying zero counts', () => {
+  const markup = renderToStaticMarkup(<GitSample sample={{
+    state: 'unavailable', reason: 'notRepository', sampledAt: '2026-11-23T00:00:00Z',
+  }} />);
+  expect(markup).toContain('This folder is not a Git repository.');
+  expect(markup).not.toContain('<dt>');
 });
 
 test('a failed list shows an alert and retry instead of the empty state', async () => {

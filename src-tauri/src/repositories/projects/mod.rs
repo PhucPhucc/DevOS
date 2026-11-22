@@ -1,6 +1,9 @@
 mod root;
 
-use std::path::{Path, PathBuf};
+use std::{
+    os::fd::OwnedFd,
+    path::{Path, PathBuf},
+};
 
 use root::{RootIdentity, VerifiedRoot, selected_path};
 use serde::Serialize;
@@ -163,6 +166,23 @@ impl<'a> ProjectRepository<'a> {
             .fetch_optional(self.pool)
             .await?
             .ok_or(ProjectError::NotFound)
+    }
+
+    pub(crate) async fn open_registered_root(&self, id: Uuid) -> Result<OwnedFd, ProjectError> {
+        let row: StoredProject = sqlx::query_as("SELECT * FROM projects WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(self.pool)
+            .await?
+            .ok_or(ProjectError::NotFound)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let root = VerifiedRoot::open(&row.canonical_path)?;
+            if !row.matches(&root.identity) {
+                return Err(ProjectError::Root(RootState::Changed));
+            }
+            Ok(root.into_fd())
+        })
+        .await
+        .map_err(|_| ProjectError::Task)?
     }
 
     pub async fn remove(&self, id: Uuid) -> Result<(), ProjectError> {

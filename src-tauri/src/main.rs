@@ -1,13 +1,17 @@
 use std::process::ExitCode;
 
 use devos::{
-    commands,
+    commands, git_status,
     repositories::settings::{SettingsError, SettingsRepository},
     webview,
 };
 use tauri::Manager;
 
 fn main() -> ExitCode {
+    if git_status::is_worker_request(std::env::args_os()) {
+        return git_status::run_worker();
+    }
+
     let context = tauri::generate_context!();
 
     if context.config().identifier.ends_with(".dev") != cfg!(dev) {

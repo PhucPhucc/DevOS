@@ -44,6 +44,10 @@ pub(super) fn selected_path(path: &Path) -> Result<String, ProjectError> {
 }
 
 impl VerifiedRoot {
+    pub(super) fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+
     pub(super) fn open(path: &str) -> Result<Self, ProjectError> {
         let relative = Path::new(path)
             .strip_prefix("/")

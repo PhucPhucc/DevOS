@@ -13,7 +13,10 @@ use tauri::{
 use uuid::Uuid;
 
 use super::{ErrorCode, IpcError, SettingsError, operation_error, startup_error, storage_state};
-use crate::repositories::projects::{Project, ProjectError, RootState};
+use crate::{
+    git_status::{self, GitStatus, Unavailable},
+    repositories::projects::{Project, ProjectError, RootState},
+};
 
 #[derive(Default)]
 pub(super) struct ProjectDialogs(Mutex<()>);
@@ -102,6 +105,25 @@ pub(super) async fn list_projects<R: Runtime>(
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
     let projects = repository.list().await.map_err(project_error)?;
     Ok(ProjectList { projects })
+}
+
+#[tauri::command]
+pub(super) async fn get_git_status<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+    dialogs: State<'_, ProjectDialogs>,
+) -> Result<GitStatus, IpcError> {
+    let input = validate::<ProjectRequest, _>(&webview, request)?;
+    let _action = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let state = storage_state(&webview)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?.projects();
+    match repository.open_registered_root(input.project_id).await {
+        Ok(root) => Ok(git_status::sample(root).await),
+        Err(ProjectError::Root(RootState::Denied)) => {
+            Ok(GitStatus::unavailable(Unavailable::AccessDenied))
+        }
+        Err(error) => Err(project_error(error)),
+    }
 }
 
 #[tauri::command]
@@ -203,7 +225,7 @@ fn display_path(path: &str) -> String {
 fn dialog_busy() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
-        "Close the open Workspace dialog and try again.",
+        "Wait for the current Workspace action and try again.",
         true,
     )
 }

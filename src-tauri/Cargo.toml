@@ -7,13 +7,18 @@ edition = "2024"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+gix = { version = "=0.88.0", default-features = false, features = ["sha1", "sha256", "status"] }
 gtk = "0.18"
+landlock = "0.4"
+libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 tauri = { version = "2", features = [] }
 thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["io-util", "process", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]

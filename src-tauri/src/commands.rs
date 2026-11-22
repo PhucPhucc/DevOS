@@ -111,7 +111,8 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             update_settings,
             workspace::register_project,
             workspace::list_projects,
-            workspace::remove_project
+            workspace::remove_project,
+            workspace::get_git_status
         ])
 }
 
