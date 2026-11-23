@@ -11,10 +11,14 @@
 - Visible Git status exclusions for tracked environment paths, with explicit unavailable reasons for gitfiles, indexed submodules, and alternate object stores.
 - A read-only System screen with CPU and RAM samples, bounded SVG history, and typed unavailable and stale states. The local `main` webview receives one new application command, `get_system_snapshot`.
 - A read-only Services screen with TCP listeners, bound UDP sockets, network-namespace scope, and separately sampled process attribution. The Overview counts IPC reads socket tables without scanning process descriptors.
+- Services leads with registered project dev servers and adds exact-port search, collapsed ownership groups, and expandable technical details.
 ### Fixed
 - Opening a project in its saved editor keeps the project row in place while GIO handles the launch.
 - Starting DevOS with the window hidden and both backgrounds set to the canvas color removes the white startup frame observed on the active Niri session. A 2.5-second fallback reveals the window if the page load never finishes.
 ### Status
+- One focused System profiling pass kept the two-second cadence. Across three real Niri repeats, focused CPU was 1.05% of one core at median including WebKit, with a 1.00–1.45% range. See [the System profiling results](modules/04-system.md#focused-webkit-profiling-pass).
+- Phase 2 checkpoint 2b-2 verified live project-port grouping, exact-port search, and project-root removal on the active Fedora Niri session. See [Services redesign verification](modules/03-services.md#checkpoint-2b-2-verification).
+- Phase 2 checkpoint 2b-1 verified the two- and five-second System cadences and zero reads while WebKit was hidden. The focused idle run used 1.65% of one core including WebKit, so the checkpoint stopped at the performance gate. See [System cadence measurements](modules/04-system.md#checkpoint-2b-1-verification).
 - Phase 2 checkpoint 2 matched 63 sockets against `ss -ltnup` on the Fedora reference machine. Descriptor scans measured 14.35 ms wall and 14.19 ms CPU at p95. See [Services verification](modules/03-services.md#checkpoint-2-verification).
 - Phase 2 checkpoint 1 passed 43 Rust tests, 23 Bun tests, and an optimized smoke test on the active Fedora Niri session. Sampling paused off-screen and the System card slots stayed fixed through a simulated RAM denial. See [System verification](modules/04-system.md#checkpoint-1-verification).
 - Verified the GIO picker on the active Fedora Niri session with the VS Code RPM, IntelliJ IDEA, and Android Studio. See [GIO editor verification](modules/02-workspace.md#gio-editor-verification).

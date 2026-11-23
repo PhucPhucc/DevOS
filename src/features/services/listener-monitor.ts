@@ -1,5 +1,6 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import { AttentionPoll, type PollClock, pollClock } from '../../app/attention-poll';
+import type { WindowAttention } from '../../app/window-attention';
 import { getListenerProcesses, listListeners, type ListenerSnapshot, type ProcessSnapshot } from '../../ipc/listeners';
 import { normalizeIpcError, type IpcError } from '../../ipc/settings';
 
@@ -46,6 +47,10 @@ class ListenerPoll<T extends { sampledAt: string }> {
 
   setActive(active: boolean) {
     this.poll.setActive(active);
+  }
+
+  setInterval(interval: number) {
+    this.poll.setInterval(interval);
   }
 
   refresh = () => this.poll.refresh();
@@ -95,10 +100,11 @@ export class ListenerMonitor {
     }, time);
   }
 
-  setActive(active: boolean) {
-    this.endpoints.setActive(active);
-    this.owners.setActive(active);
-  }
+  setAttention = (mode: WindowAttention) => {
+    if (mode !== 'hidden') this.endpoints.setInterval(mode === 'focused' ? 2_000 : 5_000);
+    this.endpoints.setActive(mode !== 'hidden');
+    this.owners.setActive(mode === 'focused');
+  };
 
   refreshPorts = () => this.endpoints.refresh();
 }

@@ -1,6 +1,6 @@
 # Localhost & Services
 
-Status: Phase 2 checkpoint 2 implemented. Owned service lifecycle is planned.
+Status: Phase 2 checkpoint 2b-2 implemented for review. Owned service lifecycle is planned.
 
 ## Scope
 Read-only listener list first; later approved service definitions, owned runs, logs and loopback health checks.
@@ -9,18 +9,20 @@ Read-only listener list first; later approved service definitions, owned runs, l
 
 Rust reads `/proc/net/tcp`, `tcp6`, `udp`, and `udp6` as a regular user. The table adapter returns TCP listeners and bound, unconnected UDP sockets separately by address family. It preserves distinct sockets that share an endpoint. Numeric addresses retain their family, with `0.0.0.0` and `::` displayed as family-specific wildcards. The proc tables do not include interface zones.
 
-The Services screen uses the same visibility-and-focus gate as System. Endpoints refresh about every two seconds and process attribution about every ten. Process attribution checks the active route and window state before starting. It matches socket inodes against accessible same-user descriptors and reads only a matched process’s `comm` label. The UI joins attribution by socket identity. Results from an earlier foreground interval are discarded. The count path is available for checkpoint 3 and uses the shared socket-table reader without scanning descriptors.
+Endpoints refresh about every two seconds while focused and every five seconds while WebKit reports visible without focus. Process and project attribution refreshes about every ten seconds while Services is visible and focused. The native handler checks the active route and focus before starting. The UI joins attribution by socket identity and timestamps the last verified result. The count path for checkpoint 3 uses the shared socket-table reader without reading the registry, descriptors, or working directories.
+
+For a socket owned by the current user, Rust checks the matching process’s working directory through its pinned `/proc/PID` directory. It bounds the `readlinkat` read, verifies the registered root, and compares the working directory’s identity with a directory opened beneath that root. Rust picks the deepest matching registered project and rechecks the socket descriptor. The renderer receives the project ID or a typed reason. Process command lines, environments, and working-directory paths are outside the response.
 
 ## UX
-The Listening ports panel shows protocol, numeric address, port, socket UID, and process label/PID. It reserves space for coverage and attribution status, UTC timestamps, and the scrollable table. Missing ownership is shown as unknown. Partial coverage and stale results are labeled, and an empty result is shown only after all four tables were read successfully.
+**Project dev servers** leads with project name, port, and a plain-language bind label. Loopback displays **This computer only**. Wildcards display **Reachable on the network**, subject to firewall and routing rules. **My other ports** and **System / other users** start collapsed. A verified outside match shows **Not inside a registered project**. Exact port search exposes matches across groups. Numeric addresses, socket inodes, UIDs, and process details are available in expandable rows. Coverage, attribution status, and UTC timestamps have reserved space.
 
 > This list shows sockets visible in DevOS’s network namespace. A Docker-published port may appear as `docker-proxy` or may have no host listener here. Sockets in separate container or Flatpak network namespaces are outside this list.
 
 ## Native contract
 
-- `list_listeners({})` returns UTC `sampledAt`, per-table coverage and observed counts, typed issues, and up to 1,024 endpoint rows.
+- `list_listeners({})` returns UTC `sampledAt`, per-table coverage and observed counts, typed issues, and up to 1,024 endpoint rows. Rows include `ownerScope` and a nullable decimal-string `inode`.
 - `get_listener_counts({})` returns the same timestamp and table coverage with counts and typed issues.
-- `get_listener_processes({})` returns its own UTC timestamp, nullable PID and process label keyed by socket identity, and typed reasons for unavailable attribution.
+- `get_listener_processes({})` returns its own UTC timestamp, nullable PID and process label keyed by socket identity, a nullable `projectId`, and a typed `projectMatchReason` when a match cannot be verified.
 
 The local `main` webview is granted these three commands. Each request accepts only an empty object. Table and descriptor scans have byte or entry limits and deadlines. Incomplete tables distinguish an observed count from an exact count.
 
@@ -36,6 +38,12 @@ Unknown ownership accepted; port conflicts never auto-killed; lifecycle and outp
 - `ss -ltnup` (iproute2 6.17.0) and DevOS both found 63 sockets. The endpoint multisets matched across all four protocol and address-family combinations. `ss` printed interface suffixes on ten addresses and an asterisk for six wildcards. The proc tables omit the interface zone, and DevOS uses the numeric wildcard address. Comparing by socket inode confirmed 41 identical PIDs and process labels. Both tools had unknown process attribution for 22 sockets with a different socket UID.
 - The optimized app was tested on the real Fedora 44 Niri 26.04 session with an isolated XDG profile. It showed and attributed temporary loopback TCP and UDP sockets. The process interval measured 10.006 seconds. No table reads occurred before first reveal, while on another workspace, or after leaving Services until the test explicitly requested counts. The count response contained only coverage, counts, issues, and a timestamp. The native handler declined attribution outside Services. An injected TCP-table denial left the UDP row visible, and the panel slots retained their bounds across 14 recorded states. Restarting with the same test profile produced fresh endpoint and process snapshots.
 - Cargo formatting, Clippy, and 49 automated Rust tests passed. The host benchmark ran separately in release mode. Bun lint, type checking, 28 tests, and the frontend build passed. The optimized Tauri executable was built with `--no-bundle`.
+
+## Checkpoint 2b-2 verification
+
+- The optimized host benchmark alternated plain and project-aware attribution over 26 pairs with an isolated registry and a real loopback listener. The median paired addition was **0.53 ms wall time** and **0.51 ms CPU time**. The complete project-aware pass measured **12.48 ms wall** and **12.37 ms CPU** at p95. The registry query alone measured **0.35 ms wall** and **0.27 ms CPU** at median.
+- An optimized smoke test on the real Fedora Niri session used an isolated XDG profile and DevOS's normal Rust registration path with a temporary folder-picker substitute. A loopback server launched through a symlink into the registered root appeared under **Project dev servers**. A second server launched through a link out of the root appeared under **My other ports** with the outside-project reason. Exact port search opened its group, the raw details started closed, and moving the registered root cleared the project match on the next scan.
+- Tests verified cwd inside and outside a project, symlink entry paths, a missing or replaced root, a disappearing working directory, and a cwd change between reads. Renderer tests verified group defaults, exact port search, bind labels, the outside-project reason, and the slower endpoint cadence without an unfocused attribution scan. Cargo formatting, Clippy, 51 automated Rust tests, Bun lint, type checking, 29 Bun tests, and both builds passed.
 
 ## Out of scope
 Arbitrary process kill, remote services. Do not implement later-phase behavior without approval.

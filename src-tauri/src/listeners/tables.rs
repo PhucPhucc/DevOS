@@ -73,11 +73,19 @@ pub(super) enum AddressFamily {
     Ipv6,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum OwnerScope {
+    Mine,
+    Other,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Listener {
     pub(super) id: String,
-    #[serde(skip)]
+    #[serde(serialize_with = "serialize_inode")]
     pub(super) inode: Option<u64>,
     pub(super) protocol: Protocol,
     pub(super) address_family: AddressFamily,
@@ -85,8 +93,16 @@ pub(super) struct Listener {
     pub(super) local_port: u16,
     pub(super) is_wildcard: bool,
     pub(super) owner_uid: Option<u32>,
+    pub(super) owner_scope: OwnerScope,
     pub(super) owner_issue: Option<IssueCode>,
     pub(super) socket_identity_issue: Option<IssueCode>,
+}
+
+fn serialize_inode<S: serde::Serializer>(
+    inode: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    inode.map(|value| value.to_string()).serialize(serializer)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -253,6 +269,11 @@ fn parse_row(raw: &[u8], source: Source, ordinal: usize) -> Result<Option<Listen
         .filter(|(_, port)| *port != 0)
         .ok_or(IssueCode::MalformedData)?;
     let owner_uid = fields.nth(3).and_then(|field| decimal(field.as_bytes()));
+    let owner_scope = match owner_uid {
+        Some(uid) if uid == rustix::process::geteuid().as_raw() => OwnerScope::Mine,
+        Some(_) => OwnerScope::Other,
+        None => OwnerScope::Unknown,
+    };
     let inode: Option<u64> = fields
         .nth(1)
         .and_then(|field| decimal(field.as_bytes()))
@@ -283,6 +304,7 @@ fn parse_row(raw: &[u8], source: Source, ordinal: usize) -> Result<Option<Listen
         local_port,
         is_wildcard: local_address.is_unspecified(),
         owner_uid,
+        owner_scope,
         owner_issue: owner_uid.is_none().then_some(IssueCode::MalformedData),
         socket_identity_issue: inode
             .is_none()

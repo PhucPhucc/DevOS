@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
-import { bindWindowAttention } from '../../app/window-attention';
+import { observeWindowAttention } from '../../app/window-attention';
 import type { ListenerSnapshot, ProcessSnapshot } from '../../ipc/listeners';
 import { emptyFeed, type Feed, listenerKey, ListenerMonitor, processKey } from './listener-monitor';
 
@@ -11,7 +11,7 @@ export function ListenerProvider({ requested, children }: { requested: boolean; 
   const [monitor] = useState(() => new ListenerMonitor(client));
 
   useEffect(() => {
-    if (requested) return bindWindowAttention(monitor);
+    if (requested) return observeWindowAttention(monitor.setAttention);
   }, [monitor, requested]);
 
   return <ListenerContext.Provider value={monitor}>{children}</ListenerContext.Provider>;

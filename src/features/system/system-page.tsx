@@ -1,10 +1,10 @@
 import { Activity, MemoryStick, RefreshCw } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import type { SystemIssueCode } from '../../ipc/system';
 import type { HistoryPoint, MonitorData } from './system-monitor';
 import { useSystemMonitor } from './system-provider';
 
-const STALE_AFTER_MS = 5_000;
+const STALE_AFTER_MS = 12_000;
 const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 const issueText: Record<SystemIssueCode, string> = {
   SOURCE_MISSING: 'Kernel data is missing.',
@@ -44,7 +44,7 @@ function feedback(data: MonitorData, metric: 'cpu' | 'memory') {
   return { status, stale, sampledAt };
 }
 
-function HistoryChart({
+const HistoryChart = memo(function HistoryChart({
   history, field, label,
 }: {
   history: HistoryPoint[];
@@ -84,7 +84,7 @@ function HistoryChart({
       </svg>
     </div>
   );
-}
+});
 
 function MetricCard({
   title, icon, value, detail, status, stale, sampledAt, children,
@@ -130,7 +130,7 @@ export function SystemScreen({ data, refresh }: { data: MonitorData; refresh: ()
       <div className="page-heading">
         <div>
           <h1 tabIndex={-1}>System</h1>
-          <p className="muted">Monitoring pauses when DevOS loses focus.</p>
+          <p className="muted">Samples every 2 seconds when focused and every 5 seconds when unfocused.</p>
         </div>
         <button
           type="button" className="button secondary-button"

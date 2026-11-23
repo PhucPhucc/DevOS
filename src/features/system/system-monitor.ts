@@ -1,9 +1,11 @@
 import { type QueryClient } from '@tanstack/react-query';
 import { AttentionPoll, type PollClock, pollClock } from '../../app/attention-poll';
+import type { WindowAttention } from '../../app/window-attention';
 import { normalizeIpcError, type IpcError } from '../../ipc/settings';
 import { getSystemSnapshot, type SystemSnapshot } from '../../ipc/system';
 
-const INTERVAL_MS = 2_000;
+const FOCUSED_INTERVAL_MS = 2_000;
+const UNFOCUSED_INTERVAL_MS = 5_000;
 const HISTORY_LIMIT = 60;
 
 export const systemMonitorKey = ['system', 'monitor'] as const;
@@ -49,21 +51,29 @@ export class SystemMonitor {
     private readonly time = clock,
   ) {
     this.poll = new AttentionPoll({
-      interval: INTERVAL_MS,
+      interval: FOCUSED_INTERVAL_MS,
       sample: (isCurrent) => this.sample(isCurrent),
       onAttention: (active) => {
         if (!active) this.gapBefore = true;
         this.update((data) => ({ ...data, active, fetching: false, awaitingFresh: data.snapshot !== null }));
       },
-      onStart: () => this.update((data) => ({ ...data, fetching: true })),
     }, time);
   }
 
-  setActive(active: boolean) {
-    this.poll.setActive(active);
-  }
+  setAttention = (mode: WindowAttention) => {
+    if (mode === 'hidden') {
+      this.poll.setActive(false);
+      return;
+    }
+    this.poll.setInterval(mode === 'focused' ? FOCUSED_INTERVAL_MS : UNFOCUSED_INTERVAL_MS);
+    this.poll.setActive(true);
+  };
 
-  refresh = () => this.poll.refresh();
+  refresh = () => {
+    const data = this.client.getQueryData<MonitorData>(systemMonitorKey);
+    if (data?.active && !data.fetching) this.update((current) => ({ ...current, fetching: true }));
+    return this.poll.refresh();
+  };
 
   private async sample(isCurrent: () => boolean) {
     try {

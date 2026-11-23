@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { bindWindowAttention } from '../src/app/window-attention';
+import { observeWindowAttention } from '../src/app/window-attention';
 import { SystemScreen } from '../src/features/system/system-page';
 import {
   emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
@@ -55,14 +55,17 @@ test('navigation and manual refresh share the sample and keep one two-second sch
     return new Promise((done) => { resolve = done; });
   }, time);
 
-  monitor.setActive(true);
+  monitor.setAttention('focused');
   time.advance(0);
+  expect(client.getQueryData<MonitorData>(systemMonitorKey)?.fetching).toBe(false);
   const first = monitor.refresh();
+  expect(client.getQueryData<MonitorData>(systemMonitorKey)?.fetching).toBe(true);
   expect(monitor.refresh()).toBe(first);
   expect(calls).toBe(1);
   time.advance(150);
   resolve({ sampledAt: new Date(start).toISOString(), cpu: warming, memory });
   await first;
+  expect(client.getQueryData<MonitorData>(systemMonitorKey)?.fetching).toBe(false);
 
   expect(time.pending()).toBe(1);
   time.advance(1_849);
@@ -74,10 +77,10 @@ test('navigation and manual refresh share the sample and keep one two-second sch
   await second;
   const data = client.getQueryData<MonitorData>(systemMonitorKey)!;
   expect(data.history.map((point) => point.cpuPercent)).toEqual([null, 0]);
-  monitor.setActive(false);
+  monitor.setAttention('hidden');
 });
 
-test('startup hidden, blur and route exit perform no new reads and discard an in-flight result', async () => {
+test('startup hidden, WebKit hidden and route exit perform no new reads and discard an in-flight result', async () => {
   const time = timer();
   const client = new QueryClient();
   let calls = 0;
@@ -92,7 +95,7 @@ test('startup hidden, blur and route exit perform no new reads and discard an in
     visibilityState: 'hidden',
     hasFocus: () => true,
   }) as Document;
-  const unbind = bindWindowAttention(monitor, page, windowEvents);
+  const unbind = observeWindowAttention(monitor.setAttention, page, windowEvents);
   time.advance(5_000);
   expect(calls).toBe(0);
 
@@ -102,8 +105,8 @@ test('startup hidden, blur and route exit perform no new reads and discard an in
   const beforePause = monitor.refresh();
   expect(calls).toBe(1);
 
-  // Niri kept the page "visible" after focus moved to another workspace.
-  windowEvents.dispatchEvent(new Event('blur'));
+  Object.assign(page, { visibilityState: 'hidden' });
+  page.dispatchEvent(new Event('visibilitychange'));
   time.advance(8_000);
   await monitor.refresh();
   expect(calls).toBe(1);
@@ -112,7 +115,8 @@ test('startup hidden, blur and route exit perform no new reads and discard an in
   expect(client.getQueryData<MonitorData>(systemMonitorKey)?.snapshot).toBeNull();
   expect(time.pending()).toBe(0);
 
-  windowEvents.dispatchEvent(new Event('focus'));
+  Object.assign(page, { visibilityState: 'visible' });
+  page.dispatchEvent(new Event('visibilitychange'));
   time.advance(0);
   const resumed = monitor.refresh();
   resolve({ sampledAt: new Date(time.now()).toISOString(), cpu: warming, memory });
@@ -126,6 +130,51 @@ test('startup hidden, blur and route exit perform no new reads and discard an in
   expect(time.pending()).toBe(0);
 });
 
+test('blur while visible stretches the cadence without dropping an in-flight snapshot', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  const starts: number[] = [];
+  let complete!: (snapshot: SystemSnapshot) => void;
+  const monitor = new SystemMonitor(client, () => {
+    starts.push(time.elapsed());
+    return new Promise((resolve) => { complete = resolve; });
+  }, time);
+  let focused = true;
+  const windowEvents = new EventTarget() as Window;
+  const page = Object.assign(new EventTarget(), {
+    visibilityState: 'visible',
+    hasFocus: () => focused,
+  }) as Document;
+  const unbind = observeWindowAttention(monitor.setAttention, page, windowEvents);
+  time.advance(0);
+  const initial = monitor.refresh();
+  time.advance(300);
+  focused = false;
+  windowEvents.dispatchEvent(new Event('blur'));
+  complete({ sampledAt: new Date(start).toISOString(), cpu, memory });
+  await initial;
+
+  time.advance(4_699);
+  expect(starts).toEqual([0]);
+  expect(client.getQueryData<MonitorData>(systemMonitorKey)?.cpu?.reading.usagePercent).toBe(0);
+  time.advance(1);
+  const unfocused = monitor.refresh();
+  complete({ sampledAt: new Date(time.now()).toISOString(), cpu, memory });
+  await unfocused;
+  time.advance(1_000);
+  focused = true;
+  windowEvents.dispatchEvent(new Event('focus'));
+  time.advance(999);
+  expect(starts).toEqual([0, 5_000]);
+  time.advance(1);
+  expect(starts).toEqual([0, 5_000, 7_000]);
+  const focusedRead = monitor.refresh();
+  complete({ sampledAt: new Date(time.now()).toISOString(), cpu, memory });
+  await focusedRead;
+  unbind();
+  expect(time.pending()).toBe(0);
+});
+
 test('a manual refresh served by the native cache leaves the automatic sample on schedule', async () => {
   const time = timer();
   const client = new QueryClient();
@@ -135,7 +184,7 @@ test('a manual refresh served by the native cache leaves the automatic sample on
     return { sampledAt: new Date(start).toISOString(), cpu, memory };
   }, time);
 
-  monitor.setActive(true);
+  monitor.setAttention('focused');
   await monitor.refresh();
   time.advance(500);
   await monitor.refresh();
@@ -144,7 +193,7 @@ test('a manual refresh served by the native cache leaves the automatic sample on
 
   expect(calls).toEqual([0, 500, 2_000]);
   expect(client.getQueryData<MonitorData>(systemMonitorKey)?.history).toHaveLength(1);
-  monitor.setActive(false);
+  monitor.setAttention('hidden');
 });
 
 test('failed reads leave independent last verified values and history is bounded', async () => {
@@ -155,7 +204,7 @@ test('failed reads leave independent last verified values and history is bounded
     cpu,
     memory: time.elapsed() === 0 ? memory : denied,
   }), time);
-  monitor.setActive(true);
+  monitor.setAttention('focused');
   await monitor.refresh();
   for (let index = 0; index < 65; index++) {
     time.advance(2_000);
@@ -172,7 +221,7 @@ test('failed reads leave independent last verified values and history is bounded
   expect(rendered).toContain('0.0%');
   expect(rendered).toContain('1.0 GiB');
   expect(rendered).toContain(`dateTime="${data.memory?.sampledAt}"`);
-  monitor.setActive(false);
+  monitor.setAttention('hidden');
 });
 
 test('the same chart, value and status slots exist for loading, sampling and unavailable states', () => {

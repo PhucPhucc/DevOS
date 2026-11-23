@@ -15,7 +15,7 @@ type PollOptions = {
   interval: number;
   sample: (isCurrent: () => boolean) => Promise<boolean>;
   onAttention: (active: boolean) => void;
-  onStart: () => void;
+  onStart?: () => void;
 };
 
 export class AttentionPoll {
@@ -23,9 +23,12 @@ export class AttentionPoll {
   private generation = 0;
   private timer: (() => void) | null = null;
   private flight: Promise<void> | null = null;
-  private nextDue: number | null = null;
+  private lastSampleStartedAt: number | null = null;
+  private interval: number;
 
-  constructor(private readonly options: PollOptions, private readonly clock = pollClock) {}
+  constructor(private readonly options: PollOptions, private readonly clock = pollClock) {
+    this.interval = options.interval;
+  }
 
   setActive(active: boolean) {
     if (this.active === active) return;
@@ -33,9 +36,15 @@ export class AttentionPoll {
     this.generation++;
     this.timer?.();
     this.timer = null;
-    this.nextDue = null;
+    this.lastSampleStartedAt = null;
     this.options.onAttention(active);
     if (active && !this.flight) this.schedule(0);
+  }
+
+  setInterval(interval: number) {
+    if (this.interval === interval) return;
+    this.interval = interval;
+    if (this.active && !this.flight && this.lastSampleStartedAt !== null) this.scheduleNext();
   }
 
   refresh = () => {
@@ -47,18 +56,29 @@ export class AttentionPoll {
     const started = this.clock.elapsed();
     const generation = this.generation;
     const isCurrent = () => this.generation === generation;
-    this.options.onStart();
+    this.options.onStart?.();
 
     this.flight = this.options.sample(isCurrent).then((newSample) => {
       this.flight = null;
       if (!this.active) return;
       const now = this.clock.elapsed();
-      if (!isCurrent()) this.nextDue = now;
-      else if (newSample || this.nextDue === null || this.nextDue <= now) this.nextDue = started + this.options.interval;
-      this.schedule(Math.max(0, this.nextDue - now));
+      if (!isCurrent()) {
+        this.schedule(0);
+        return;
+      }
+      const previous = this.lastSampleStartedAt;
+      if (newSample || previous === null || previous + this.interval <= now) {
+        this.lastSampleStartedAt = started;
+      }
+      this.scheduleNext();
     });
     return this.flight;
   };
+
+  private scheduleNext() {
+    const now = this.clock.elapsed();
+    this.schedule(Math.max(0, (this.lastSampleStartedAt ?? now) + this.interval - now));
+  }
 
   private schedule(delay: number) {
     this.timer?.();

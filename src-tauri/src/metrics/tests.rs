@@ -103,13 +103,13 @@ fn regressions_zero_delta_and_long_gaps_never_look_like_idle_cpu() {
     assert_eq!(read(SECOND).issue.unwrap().code, IssueCode::NoCpuDelta);
     assert_eq!(read(FIRST).issue.unwrap().code, IssueCode::CountersReset);
     assert_eq!(read(SECOND).usage_percent, Some(30.0));
-    let snapshot = sampler.record(source.read(), now + Duration::from_secs(8), String::new());
+    let snapshot = sampler.record(source.read(), now + Duration::from_secs(13), String::new());
     assert_eq!(snapshot.cpu.status, Status::Initializing);
     assert_eq!(snapshot.cpu.usage_percent, None);
 }
 
 #[test]
-fn concurrent_requests_reuse_one_in_flight_sample_and_focus_loss_resets_it() {
+fn concurrent_requests_share_a_sample_and_unmap_resets_the_baseline() {
     async_runtime::block_on(async {
         let dir = Arc::new(fixture());
         let metrics = Metrics::default();
@@ -161,8 +161,8 @@ fn concurrent_requests_reuse_one_in_flight_sample_and_focus_loss_resets_it() {
 
         {
             let mut state = metrics.state.lock().await;
-            state.last.as_mut().unwrap().0 -= Duration::from_secs(2);
-            state.baseline.as_mut().unwrap().0 -= Duration::from_secs(2);
+            state.last.as_mut().unwrap().0 -= Duration::from_millis(5_250);
+            state.baseline.as_mut().unwrap().0 -= Duration::from_millis(5_250);
         }
         fs::write(dir.path().join("stat"), SECOND).unwrap();
         let next = metrics
@@ -173,8 +173,16 @@ fn concurrent_requests_reuse_one_in_flight_sample_and_focus_loss_resets_it() {
             .await
             .unwrap();
         assert_eq!(next.cpu.usage_percent, Some(30.0));
+        assert!(next.cpu.interval_ms.unwrap() >= 5_250);
 
-        metrics.mark_inactive();
+        metrics.mark_unmapped();
+        assert!(matches!(
+            metrics
+                .snapshot_with(Instant::now(), || panic!("hidden procfs read"))
+                .await,
+            Err(SampleError::Paused)
+        ));
+        metrics.mark_mapped();
         let resumed = metrics
             .snapshot_with(Instant::now(), move || Procfs::fixture(dir.path()).read())
             .await

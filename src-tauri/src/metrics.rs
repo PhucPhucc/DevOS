@@ -5,7 +5,7 @@ mod tests;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use self::procfs::{CpuCounters, Procfs, ProcfsSample};
 
 const COALESCE_FOR: Duration = Duration::from_secs(1);
-const BASELINE_MAX_AGE: Duration = Duration::from_secs(5);
+const BASELINE_MAX_AGE: Duration = Duration::from_secs(12);
 const COMMAND_DEADLINE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -102,6 +102,7 @@ pub(crate) enum SampleError {
 #[derive(Clone, Default)]
 pub(crate) struct Metrics {
     state: Arc<Mutex<SamplingState>>,
+    hidden: Arc<AtomicBool>,
     visibility_generation: Arc<AtomicU64>,
 }
 
@@ -113,7 +114,12 @@ struct SamplingState {
 }
 
 impl Metrics {
-    pub(crate) fn mark_inactive(&self) {
+    pub(crate) fn mark_mapped(&self) {
+        self.hidden.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_unmapped(&self) {
+        self.hidden.store(true, Ordering::SeqCst);
         self.visibility_generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -129,13 +135,17 @@ impl Metrics {
     ) -> Result<SystemSnapshot, SampleError> {
         let visibility = Arc::clone(&self.visibility_generation);
         let generation = visibility.load(Ordering::SeqCst);
+        let hidden = Arc::clone(&self.hidden);
+        let paused = move || {
+            hidden.load(Ordering::SeqCst) || visibility.load(Ordering::SeqCst) != generation
+        };
         let deadline = tokio::time::Instant::from_std(requested_at + COMMAND_DEADLINE);
         let lock = Arc::clone(&self.state).lock_owned();
         let mut state = tokio::time::timeout_at(deadline, lock)
             .await
             .map_err(|_| SampleError::Timeout)?;
 
-        if visibility.load(Ordering::SeqCst) != generation {
+        if paused() {
             return Err(SampleError::Paused);
         }
         if state.visibility_generation != generation {
@@ -153,11 +163,11 @@ impl Metrics {
         // The blocking job owns the guard until it finishes, even if an
         // awaiting command times out. Only that job can advance the baseline.
         let job = async_runtime::spawn_blocking(move || {
-            if visibility.load(Ordering::SeqCst) != generation {
+            if paused() {
                 return Err(SampleError::Paused);
             }
             let raw = read();
-            if visibility.load(Ordering::SeqCst) != generation {
+            if paused() {
                 return Err(SampleError::Paused);
             }
             let now = Instant::now();

@@ -2,7 +2,7 @@ use tauri::{Manager, Runtime, State, Webview, ipc::Request};
 
 use crate::listeners::{ListenerCounts, ListenerSnapshot, Listeners, ProcessSnapshot, ReadError};
 
-use super::{EmptyRequest, ErrorCode, IpcError, validate_request};
+use super::{EmptyRequest, ErrorCode, IpcError, Storage, validate_request};
 
 #[tauri::command]
 pub(super) async fn list_listeners<R: Runtime>(
@@ -41,7 +41,11 @@ pub(super) async fn get_listener_processes<R: Runtime>(
     {
         return Err(read_error(ReadError::Paused));
     }
-    listeners.processes().await.map_err(read_error)
+    let storage = webview.try_state::<Storage>();
+    let storage = storage
+        .as_ref()
+        .and_then(|state| state.inner().as_ref().ok());
+    listeners.processes(storage).await.map_err(read_error)
 }
 
 fn validate<'a, R: Runtime>(

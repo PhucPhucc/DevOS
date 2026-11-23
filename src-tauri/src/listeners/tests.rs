@@ -57,6 +57,7 @@ fn scan(root: &Path, inventory: &ListenerSnapshot) -> ProcessSnapshot {
     processes::read(
         root,
         &inventory.listeners,
+        &Err(IssueCode::RegistryUnavailable),
         Instant::now() + Duration::from_secs(3),
         &|| false,
     )
@@ -318,8 +319,14 @@ fn table_byte_and_row_limits_and_scan_deadlines_are_typed() {
     );
 
     for (cancelled, issue) in [(false, IssueCode::Timeout), (true, IssueCode::Paused)] {
-        let attribution =
-            processes::read(root, &inventory.listeners, Instant::now(), &|| cancelled).unwrap();
+        let attribution = processes::read(
+            root,
+            &inventory.listeners,
+            &Err(IssueCode::RegistryUnavailable),
+            Instant::now(),
+            &|| cancelled,
+        )
+        .unwrap();
         assert_eq!(attribution.processes.len(), 1_024);
         assert_eq!(attribution.issues[0].code, issue);
         assert!(
@@ -345,6 +352,7 @@ fn reference_machine_listener_cost() {
             processes::read(
                 root,
                 &inventory.listeners,
+                &Err(IssueCode::RegistryUnavailable),
                 Instant::now() + SCAN_BUDGET,
                 &|| false,
             )
@@ -402,17 +410,228 @@ fn cost<T>(read: impl FnOnce() -> T) -> ((f64, f64), T) {
 }
 
 fn thread_cpu() -> Duration {
+    cpu_time(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+fn cpu_time(clock: libc::clockid_t) -> Duration {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: clock_gettime writes to the local timespec and does not retain it.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
-        0
-    );
+    assert_eq!(unsafe { libc::clock_gettime(clock, &mut time) }, 0);
     Duration::new(
         time.tv_sec.try_into().unwrap(),
         time.tv_nsec.try_into().unwrap(),
+    )
+}
+
+fn project_registry(root: &Path, project: &Path) -> SettingsRepository {
+    async_runtime::block_on(async {
+        let storage = SettingsRepository::open(root).await.unwrap();
+        storage
+            .projects()
+            .register(project.to_owned())
+            .await
+            .unwrap();
+        storage
+    })
+}
+
+#[test]
+fn project_attribution_distinguishes_inside_outside_and_a_replaced_root() {
+    let dir = fixture();
+    let root = dir.path();
+    let project = root.join("registered-project");
+    let child = project.join("inside");
+    let outside = root.join("registered-project-sibling");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let storage = project_registry(&root.join("registry"), &project);
+    let projects = async_runtime::block_on(load_projects(Some(&storage)));
+    let project_id = projects.as_ref().unwrap()[0].id();
+
+    let uid = rustix::process::geteuid().as_raw();
+    write_table(
+        root,
+        "tcp",
+        &[
+            row(Ipv4Addr::LOCALHOST.into(), 3_000, 0x0a, uid, 50),
+            row(Ipv4Addr::LOCALHOST.into(), 8_000, 0x0a, uid, 51),
+        ],
+    );
+    let inside_alias = root.join("inside-alias");
+    let outside_alias = project.join("outside-alias");
+    symlink(&child, &inside_alias).unwrap();
+    symlink(&outside, &outside_alias).unwrap();
+    for (pid, alias, inode) in [(100, inside_alias, 50), (101, outside_alias, 51)] {
+        process(root, pid, Some("listener"), &[inode]);
+        // The kernel reports the actual destination when a process entered via a symlink.
+        symlink(
+            fs::canonicalize(alias).unwrap(),
+            root.join(pid.to_string()).join("cwd"),
+        )
+        .unwrap();
+    }
+
+    let inventory = snapshot(root);
+    let read = || {
+        processes::read(
+            root,
+            &inventory.listeners,
+            &projects,
+            Instant::now() + Duration::from_secs(3),
+            &|| false,
+        )
+        .unwrap()
+    };
+    let values = read();
+    assert_eq!(values.processes[0].project_id.as_deref(), Some(project_id));
+    assert_eq!(values.processes[0].project_match_reason, None);
+    assert_eq!(values.processes[1].project_id, None);
+    assert_eq!(
+        values.processes[1].project_match_reason,
+        Some(IssueCode::OutsideRegisteredProjects)
+    );
+    assert!(
+        !serde_json::to_string(&values)
+            .unwrap()
+            .contains("registered-project")
+    );
+    let dto = serde_json::to_value(&inventory).unwrap();
+    assert_eq!(dto["listeners"][0]["inode"], "50");
+    assert_eq!(dto["listeners"][0]["ownerScope"], "mine");
+
+    fs::rename(&project, root.join("former-project")).unwrap();
+    assert_eq!(
+        read().processes[0].project_match_reason,
+        Some(IssueCode::ProjectRootUnavailable)
+    );
+    fs::create_dir_all(&child).unwrap();
+    let replaced = read();
+    assert_eq!(replaced.processes[0].project_id, None);
+    assert_eq!(
+        replaced.processes[0].project_match_reason,
+        Some(IssueCode::ProjectRootUnavailable)
+    );
+}
+
+#[test]
+fn cwd_disappearance_and_chdir_between_reads_do_not_assign_a_project() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = fixture();
+    let root = dir.path();
+    let project = root.join("project");
+    let other = root.join("elsewhere");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other).unwrap();
+    let storage = project_registry(&root.join("registry"), &project);
+    let projects = async_runtime::block_on(load_projects(Some(&storage))).unwrap();
+    process(root, 200, None, &[]);
+    let process = fs::File::open(root.join("200")).unwrap();
+    let link = root.join("200/cwd");
+    symlink(&project, &link).unwrap();
+    let sampled_target = fs::read_link(&link).unwrap();
+    let target = sampled_target.as_os_str().as_bytes();
+    assert_eq!(
+        projects::match_project(&process, target, &projects).unwrap(),
+        projects[0].id()
+    );
+
+    fs::remove_file(&link).unwrap();
+    assert_eq!(
+        projects::match_project(&process, target, &projects),
+        Err(IssueCode::ProcessExited)
+    );
+    symlink(&other, &link).unwrap();
+    assert_eq!(
+        projects::match_project(&process, target, &projects),
+        Err(IssueCode::CwdUnavailable)
+    );
+}
+
+#[test]
+#[ignore = "Run explicitly as a regular user on the host to sample the real process tree."]
+fn reference_machine_project_attribution_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::env::current_dir().unwrap();
+    let storage = project_registry(dir.path(), &workspace);
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = Path::new("/proc");
+    let mut results = Vec::new();
+    for index in 0..26 {
+        let inventory = snapshot(root);
+        let baseline = || process_cost(|| scan(root, &inventory));
+        let enriched = || {
+            process_cost(|| {
+                let (registry_wall, registry_cpu, projects) =
+                    process_cost(|| async_runtime::block_on(load_projects(Some(&storage))));
+                let lookup = processes::read(
+                    root,
+                    &inventory.listeners,
+                    &projects,
+                    Instant::now() + SCAN_BUDGET,
+                    &|| false,
+                )
+                .unwrap();
+                (lookup, projects, registry_wall, registry_cpu)
+            })
+        };
+        // Alternate order so the same path does not always get warmer procfs caches.
+        let (plain, with_project) = if index % 2 == 0 {
+            (baseline(), enriched())
+        } else {
+            let with_project = enriched();
+            (baseline(), with_project)
+        };
+        let (baseline_ms, baseline_cpu_ms, baseline) = plain;
+        let (complete_ms, complete_cpu_ms, (lookup, projects, registry_wall, registry_cpu)) =
+            with_project;
+
+        let fixture = inventory
+            .listeners
+            .iter()
+            .find(|row| row.local_port == port)
+            .unwrap();
+        let before = baseline
+            .processes
+            .iter()
+            .find(|process| process.id == fixture.id)
+            .unwrap();
+        let after = lookup
+            .processes
+            .iter()
+            .find(|process| process.id == fixture.id)
+            .unwrap();
+        assert_eq!(before.pid, Some(std::process::id()));
+        assert_eq!(
+            after.project_id.as_deref(),
+            Some(projects.as_ref().unwrap()[0].id())
+        );
+        results.push([
+            baseline_ms,
+            complete_ms,
+            baseline_cpu_ms,
+            complete_cpu_ms,
+            registry_wall,
+            registry_cpu,
+        ]);
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    println!(
+        "PROJECT_ATTRIBUTION_TIMES {}",
+        serde_json::to_string(&results).unwrap()
+    );
+}
+
+fn process_cost<T>(work: impl FnOnce() -> T) -> (f64, f64, T) {
+    let wall = Instant::now();
+    let cpu = cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID);
+    let result = work();
+    (
+        wall.elapsed().as_secs_f64() * 1_000.0,
+        (cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID) - cpu).as_secs_f64() * 1_000.0,
+        result,
     )
 }

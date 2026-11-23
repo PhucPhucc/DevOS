@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use gtk::prelude::WidgetExt;
 use tauri::{
     App, Manager, Runtime, Url, WebviewWindowBuilder, WindowEvent, async_runtime,
     webview::{NewWindowResponse, PageLoadEvent},
@@ -30,20 +31,26 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         })
         .build()?;
 
-    let metrics = app
-        .try_state::<Metrics>()
-        .map(|state| state.inner().clone());
+    if let Some(metrics) = app.try_state::<Metrics>() {
+        let metrics = metrics.inner().clone();
+        window.with_webview(move |platform| {
+            let widget = platform.inner();
+            if !widget.is_mapped() {
+                metrics.mark_unmapped();
+            }
+            let on_map = metrics.clone();
+            widget.connect_map(move |_| on_map.mark_mapped());
+            widget.connect_unmap(move |_| metrics.mark_unmapped());
+        })?;
+    }
     let listeners = app
         .try_state::<Listeners>()
         .map(|state| state.inner().clone());
     window.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Focused(false)) {
-            if let Some(metrics) = &metrics {
-                metrics.mark_inactive();
-            }
-            if let Some(listeners) = &listeners {
-                listeners.mark_inactive();
-            }
+        if matches!(event, WindowEvent::Focused(false))
+            && let Some(listeners) = &listeners
+        {
+            listeners.mark_inactive();
         }
     });
 

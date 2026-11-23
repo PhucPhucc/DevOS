@@ -1,4 +1,5 @@
 mod processes;
+mod projects;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,8 @@ use serde::Serialize;
 use tauri::async_runtime::{self, Mutex};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::repositories::{projects::StoredProject, settings::SettingsRepository};
+
 pub(crate) use self::{
     processes::ProcessSnapshot,
     tables::{ListenerCounts, ListenerSnapshot},
@@ -28,6 +31,7 @@ const TABLE_CACHE_AGE: Duration = Duration::from_millis(750);
 const TABLE_BUDGET: Duration = Duration::from_millis(200);
 const SCAN_BUDGET: Duration = Duration::from_millis(250);
 const IPC_DEADLINE: Duration = Duration::from_millis(650);
+const PROJECT_LIMIT: i64 = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -43,6 +47,10 @@ enum IssueCode {
     ProcessNotVisible,
     ProcessExited,
     MultipleProcesses,
+    OutsideRegisteredProjects,
+    RegistryUnavailable,
+    ProjectRootUnavailable,
+    CwdUnavailable,
 }
 
 impl IssueCode {
@@ -143,7 +151,10 @@ impl Listeners {
             .map_err(|_| ReadError::Internal)?
     }
 
-    pub(crate) async fn processes(&self) -> Result<ProcessSnapshot, ReadError> {
+    pub(crate) async fn processes(
+        &self,
+        storage: Option<&SettingsRepository>,
+    ) -> Result<ProcessSnapshot, ReadError> {
         let guard = Arc::clone(&self.process_scan)
             .try_lock_owned()
             .map_err(|_| ReadError::Busy)?;
@@ -151,6 +162,12 @@ impl Listeners {
         let start_generation = generation.load(Ordering::Relaxed);
         let deadline = Instant::now() + IPC_DEADLINE;
         let snapshot = self.snapshot().await?;
+        let projects = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            load_projects(storage),
+        )
+        .await
+        .map_err(|_| ReadError::Timeout)?;
         let work = async_runtime::spawn_blocking(move || {
             let _guard = guard;
             let cancelled = || generation.load(Ordering::Relaxed) != start_generation;
@@ -163,6 +180,7 @@ impl Listeners {
             let scan = processes::read(
                 Path::new("/proc"),
                 &snapshot.listeners,
+                &projects,
                 (Instant::now() + SCAN_BUDGET).min(deadline),
                 &cancelled,
             )
@@ -177,6 +195,23 @@ impl Listeners {
             .map_err(|_| ReadError::Timeout)?
             .map_err(|_| ReadError::Internal)?
     }
+}
+
+async fn load_projects(
+    storage: Option<&SettingsRepository>,
+) -> Result<Vec<StoredProject>, IssueCode> {
+    let repository = storage.ok_or(IssueCode::RegistryUnavailable)?.projects();
+    let projects = tokio::time::timeout(
+        Duration::from_millis(100),
+        repository.attribution_projects(PROJECT_LIMIT + 1),
+    )
+    .await
+    .map_err(|_| IssueCode::Timeout)?
+    .map_err(|_| IssueCode::RegistryUnavailable)?;
+    if projects.len() as i64 > PROJECT_LIMIT {
+        return Err(IssueCode::LimitReached);
+    }
+    Ok(projects)
 }
 
 fn utc_now() -> Result<String, time::error::Format> {

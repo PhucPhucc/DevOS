@@ -59,7 +59,7 @@ pub enum ProjectError {
 }
 
 #[derive(sqlx::FromRow)]
-struct StoredProject {
+pub(crate) struct StoredProject {
     id: String,
     canonical_path: String,
     created_at: String,
@@ -69,6 +69,14 @@ struct StoredProject {
 }
 
 impl StoredProject {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        Path::new(&self.canonical_path)
+    }
+
     fn inspect(self) -> Result<Project, ProjectError> {
         let (state, manifests) = match VerifiedRoot::open(&self.canonical_path) {
             Ok(root) if self.matches(&root.identity) => (RootState::Available, root.manifests()),
@@ -85,7 +93,7 @@ impl StoredProject {
             && self.birth_time == identity.birth_time
     }
 
-    fn verified_root(&self) -> Result<OwnedFd, ProjectError> {
+    pub(crate) fn verified_root(&self) -> Result<OwnedFd, ProjectError> {
         let root = VerifiedRoot::open(&self.canonical_path)?;
         if !self.matches(&root.identity) {
             return Err(ProjectError::Root(RootState::Changed));
@@ -183,6 +191,16 @@ impl<'a> ProjectRepository<'a> {
         })
         .await
         .map_err(|_| ProjectError::Task)?
+    }
+
+    pub(crate) async fn attribution_projects(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<StoredProject>, ProjectError> {
+        Ok(sqlx::query_as("SELECT * FROM projects ORDER BY id LIMIT ?")
+            .bind(limit)
+            .fetch_all(self.pool)
+            .await?)
     }
 
     pub async fn registered_path(&self, id: Uuid) -> Result<String, ProjectError> {

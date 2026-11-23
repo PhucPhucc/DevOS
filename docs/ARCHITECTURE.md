@@ -25,7 +25,7 @@ The build manifest declares the Settings, Workspace, System, and Services comman
 - `get_settings({})` returns the effective motion preference. A fresh store returns `system` and a null `updatedAt`.
 - `update_settings({ motionPreference })` accepts `system` or `reduced`. It returns the committed `SettingsDto` after the transaction completes.
 - `get_system_snapshot({})` returns independently typed CPU and RAM readings with a UTC sample timestamp. See [System Monitor](modules/04-system.md#native-contract).
-- `list_listeners({})` and `get_listener_counts({})` share bounded socket-table reads. `get_listener_processes({})` samples process attribution separately while Services is active. See [Localhost & Services](modules/03-services.md#native-contract).
+- `list_listeners({})` and `get_listener_counts({})` share bounded socket-table reads. `get_listener_processes({})` resolves process and registered-project attribution separately while Services is visible and focused. See [Localhost & Services](modules/03-services.md#native-contract).
 
 ```ts
 type MotionPreference = 'system' | 'reduced';

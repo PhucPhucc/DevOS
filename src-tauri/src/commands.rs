@@ -148,6 +148,13 @@ async fn get_system_snapshot<R: Runtime>(
             false,
         )
     })?;
+    if !matches!(webview.window().is_visible(), Ok(true)) {
+        return Err(IpcError::new(
+            ErrorCode::Unavailable,
+            "System monitoring paused.",
+            true,
+        ));
+    }
     metrics.snapshot().await.map_err(|error| match error {
         SampleError::Timeout => {
             IpcError::new(ErrorCode::Timeout, "The system sample took too long.", true)

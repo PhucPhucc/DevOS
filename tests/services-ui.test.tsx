@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { bindWindowAttention } from '../src/app/window-attention';
+import { observeWindowAttention } from '../src/app/window-attention';
 import {
   emptyFeed, listenerKey, ListenerMonitor, processKey, type Feed,
 } from '../src/features/services/listener-monitor';
@@ -11,8 +11,8 @@ import type { ListenerRow, ListenerSnapshot, ProcessSnapshot } from '../src/ipc/
 const stamp = '2026-11-23T00:00:00.000Z';
 const sources = ['tcp4', 'tcp6', 'udp4', 'udp6'] as const;
 const socket: ListenerRow = {
-  id: 'tcp6:41::::8443', protocol: 'tcp', addressFamily: 'ipv6', localAddress: '::',
-  localPort: 8443, isWildcard: true, ownerUid: 1000, ownerIssue: null, socketIdentityIssue: null,
+  id: 'tcp6:41::::8443', inode: '41', protocol: 'tcp', addressFamily: 'ipv6', localAddress: '::',
+  localPort: 8443, isWildcard: true, ownerUid: 1000, ownerScope: 'mine', ownerIssue: null, socketIdentityIssue: null,
 };
 
 function inventory(listeners: ListenerRow[] = [socket], sampledAt = stamp): ListenerSnapshot {
@@ -70,7 +70,7 @@ test('visible and focused Services schedules endpoints and process attribution i
   }, time);
   const webview = new EventTarget() as Window;
   const document = Object.assign(new EventTarget(), { visibilityState: 'hidden', hasFocus: () => true }) as Document;
-  const unbind = bindWindowAttention(monitor, document, webview);
+  const unbind = observeWindowAttention(monitor.setAttention, document, webview);
 
   time.step(8_000);
   expect(calls).toEqual({ endpoints: [], owners: [] });
@@ -88,11 +88,13 @@ test('visible and focused Services schedules endpoints and process attribution i
   expect(calls).toEqual({ endpoints: [8_000, 10_000, 12_000, 14_000, 16_000, 18_000], owners: [8_000, 18_000] });
 
   webview.dispatchEvent(new Event('blur'));
-  time.step(20_000);
-  await monitor.refreshPorts();
-  expect(calls.owners).toHaveLength(2);
+  time.step(4_999);
   expect(calls.endpoints).toHaveLength(6);
-  expect(time.pending()).toBe(0);
+  time.step(1);
+  await settle();
+  expect(calls.owners).toHaveLength(2);
+  expect(calls.endpoints).toHaveLength(7);
+  expect(time.pending()).toBe(1);
   webview.dispatchEvent(new Event('focus'));
   time.step(0);
   await settle();
@@ -112,41 +114,58 @@ test('a process result arriving after Services loses attention is discarded', as
     endpoints: async () => inventory(),
     owners: () => new Promise((resolve) => { complete = resolve; }),
   }, time);
-  monitor.setActive(true);
+  monitor.setAttention('focused');
   time.step(0);
   await settle();
-  monitor.setActive(false);
+  monitor.setAttention('hidden');
   complete({ sampledAt: stamp, processes: [], issues: [] });
   await settle();
   expect(client.getQueryData<Feed<ProcessSnapshot>>(processKey)?.latest).toBeNull();
   expect(time.pending()).toBe(0);
 });
 
-test('the Services screen shows namespace scope, wildcard family and current-socket-only attribution', () => {
-  const snapshot = inventory([socket, {
-    ...socket, id: 'udp4:52:0.0.0.0:5353', protocol: 'udp', addressFamily: 'ipv4',
-    localAddress: '0.0.0.0', localPort: 5353, ownerUid: null, ownerIssue: 'PERMISSION_DENIED',
-  }]);
-  const endpoints = ready(snapshot);
-  // TanStack's structural sharing can supply equal samples with different object references.
-  endpoints.latest = { ...snapshot, listeners: [...snapshot.listeners] };
+test('projects lead the list and exact-port search exposes collapsed matches with a reason', () => {
+  const outside: ListenerRow = {
+    ...socket, id: 'tcp4:52:127.0.0.1:3000', inode: '52', addressFamily: 'ipv4',
+    localAddress: '127.0.0.1', localPort: 3000, isWildcard: false,
+  };
+  const unknown: ListenerRow = {
+    ...socket, id: 'udp4:53:0.0.0.0:5353', inode: '53', protocol: 'udp', addressFamily: 'ipv4',
+    localAddress: '0.0.0.0', localPort: 5353, ownerUid: null, ownerScope: 'unknown', ownerIssue: 'PERMISSION_DENIED',
+  };
+  const endpoints = ready(inventory([socket, outside, unknown]));
   const owners = ready<ProcessSnapshot>({
     sampledAt: stamp, issues: [],
     processes: [
-      { id: socket.id, pid: 990, processName: 'now-listening', issue: null },
-      { id: 'udp4:51:0.0.0.0:5353', pid: 991, processName: 'old-port-process', issue: null },
+      { id: socket.id, pid: 990, processName: 'now-listening', issue: null, projectId: 'p1', projectMatchReason: null },
+      { id: outside.id, pid: 991, processName: 'outside', issue: null, projectId: null, projectMatchReason: 'OUTSIDE_REGISTERED_PROJECTS' },
+      { id: 'udp4:42:0.0.0.0:5353', pid: 992, processName: 'old-port-process', issue: null, projectId: 'p1', projectMatchReason: null },
     ],
   });
-  const markup = renderToStaticMarkup(<ServicesScreen endpoints={endpoints} owners={owners} refresh={async () => {}} />);
-  expect(markup).toContain('2 listening sockets');
-  expect(markup).toContain('All IPv6 interfaces');
-  expect(markup).toContain('All IPv4 interfaces');
-  expect(markup).toContain('Bound');
-  expect(markup).toContain('now-listening');
+  const render = (search = '') => renderToStaticMarkup(<ServicesScreen
+    endpoints={endpoints} owners={owners} projects={new Map([['p1', 'My workspace']])}
+    search={search} refresh={async () => {}} />);
+  const markup = render();
+  expect(markup).toContain('3 listening sockets');
+  expect(markup).toContain('Project dev servers');
+  expect(markup).toContain('My workspace');
+  expect(markup).toContain('Reachable on the network');
+  expect(markup).toContain('This computer only');
+  expect(markup).toContain('Not inside a registered project');
+  expect(markup).toContain('Socket UID unavailable');
+  expect(markup).toContain('Technical details');
+  expect(markup).toContain('Socket inode');
   expect(markup).not.toContain('old-port-process');
-  expect(markup).toContain('Permission denied');
+  expect(markup.match(/<details class="services-group">/g)).toHaveLength(2);
   expect(markup).toContain('docker-proxy');
   expect(markup).toContain('Flatpak');
+
+  const matching = render('3000');
+  expect(matching).toContain('<details class="services-group" open="">');
+  expect(matching).toContain('1 matching socket');
+  expect(matching).toContain('Port 3000');
+  expect(matching).not.toContain('Port 8443');
+  expect(render('300')).toContain('No listening sockets on that port');
 });
 
 test('empty, partial and unavailable reads stay distinct and failed samples preserve the old timestamp', () => {
@@ -179,7 +198,7 @@ test('the endpoint cache preserves its last usable sample through a typed read f
     },
     owners: async () => ({ sampledAt: stamp, processes: [], issues: [] }),
   }, time);
-  monitor.setActive(true);
+  monitor.setAttention('focused');
   time.step(0);
   await monitor.refreshPorts();
   time.step(2_000);
@@ -187,5 +206,5 @@ test('the endpoint cache preserves its last usable sample through a typed read f
   const data = client.getQueryData<Feed<ListenerSnapshot>>(listenerKey);
   expect(data?.failure?.code).toBe('TIMEOUT');
   expect(data?.lastUsable?.sampledAt).toBe(stamp);
-  monitor.setActive(false);
+  monitor.setAttention('hidden');
 });

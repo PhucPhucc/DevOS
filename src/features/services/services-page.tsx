@@ -1,9 +1,12 @@
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
 import type {
   ListenerIssueCode, ListenerRow, ListenerSnapshot, ProcessAttribution, ProcessSnapshot,
 } from '../../ipc/listeners';
 import type { Feed } from './listener-monitor';
 import { useListenerMonitor } from './listener-provider';
+import { workspaceProjects } from '../workspace/workspace-data';
 
 const issueText: Record<ListenerIssueCode, string> = {
   SOURCE_MISSING: 'Kernel data is missing',
@@ -17,6 +20,10 @@ const issueText: Record<ListenerIssueCode, string> = {
   PROCESS_NOT_VISIBLE: 'No accessible process match',
   PROCESS_EXITED: 'A process or descriptor changed',
   MULTIPLE_PROCESSES: 'Shared by multiple processes',
+  OUTSIDE_REGISTERED_PROJECTS: 'Not inside a registered project',
+  REGISTRY_UNAVAILABLE: 'Project registry unavailable',
+  PROJECT_ROOT_UNAVAILABLE: 'Registered project folder is unavailable',
+  CWD_UNAVAILABLE: 'Could not verify the process working folder',
 };
 
 const tableName = { tcp4: 'TCP IPv4', tcp6: 'TCP IPv6', udp4: 'UDP IPv4', udp6: 'UDP IPv6', processes: 'Processes' };
@@ -38,39 +45,90 @@ function listenerStatus(feed: Feed<ListenerSnapshot>) {
   return count === 1 ? '1 listening socket' : `${count} listening sockets`;
 }
 
-function ProcessCell({ process, listener, sampled }: {
-  process?: ProcessAttribution;
-  listener: ListenerRow;
-  sampled: boolean;
-}) {
-  const reason = listener.socketIdentityIssue ?? process?.issue;
+function reach(row: ListenerRow) {
+  if (row.localAddress === '::1' || row.localAddress.startsWith('127.') ||
+      row.localAddress.startsWith('::ffff:127.')) return 'This computer only';
+  if (row.isWildcard) return 'Reachable on the network';
+  return 'Bound to a network interface';
+}
+
+type PortEntry = { row: ListenerRow; process?: ProcessAttribution; projectName?: string; reason?: string };
+
+function PortList({ entries }: { entries: PortEntry[] }) {
   return (
-    <td>
-      <span>{process?.processName ?? (process?.pid == null ? 'Unknown' : `PID ${process.pid}`)}</span>
-      <small className="muted">
-        {reason ? issueText[reason] : process?.pid != null
-          ? `PID ${process.pid}` : sampled ? 'Awaiting next scan' : 'Awaiting scan'}
-      </small>
-    </td>
+    <ul className="service-port-list">
+      {entries.map(({ row, process, projectName, reason }) => (
+        <li key={row.id} className="service-port">
+          <div className="service-port-summary">
+            <strong>{projectName ?? process?.processName ?? `${row.protocol.toUpperCase()} socket`}</strong>
+            <span className="service-port-number">Port {row.localPort}</span>
+            <span className="muted">{reach(row)}</span>
+          </div>
+          {reason && <p className="muted service-port-reason">{reason}</p>}
+          <details className="service-port-details">
+            <summary>Technical details</summary>
+            <dl>
+              <dt>Protocol</dt><dd>{row.protocol.toUpperCase()} {row.protocol === 'tcp' ? 'listener' : 'bound socket'}</dd>
+              <dt>Address</dt><dd className="socket-address">{row.localAddress} ({row.addressFamily === 'ipv4' ? 'IPv4' : 'IPv6'})</dd>
+              <dt>Socket inode</dt><dd>{row.inode ?? 'Unavailable'}</dd>
+              <dt>Socket UID</dt><dd>{row.ownerUid ?? 'Unavailable'}</dd>
+              <dt>Process</dt><dd>{process?.processName ?? 'Unavailable'}{process?.pid != null ? ` · PID ${process.pid}` : ''}</dd>
+              {process?.issue && <><dt>Process status</dt><dd>{issueText[process.issue]}</dd></>}
+            </dl>
+          </details>
+        </li>
+      ))}
+    </ul>
   );
 }
 
-export function ServicesScreen({ endpoints, owners, refresh }: {
+export function ServicesScreen({ endpoints, owners, refresh, projects, registryFailed, search = '', onSearch }: {
   endpoints: Feed<ListenerSnapshot>;
   owners: Feed<ProcessSnapshot>;
   refresh: () => Promise<void>;
+  projects?: ReadonlyMap<string, string>;
+  registryFailed?: boolean;
+  search?: string;
+  onSearch?: (value: string) => void;
 }) {
   const shown = endpoints.lastUsable;
   const listenerIssues = endpoints.latest?.issues ?? [];
-  const freshOwners = owners.active && !owners.awaitingFresh && !owners.failure &&
-    shown && endpoints.latest?.sampledAt === shown.sampledAt &&
-    !endpoints.failure && !endpoints.awaitingFresh ? owners.latest : null;
-  const attribution = new Map(freshOwners?.processes.map((process) => [process.id, process]));
+  const attribution = new Map(owners.latest?.processes.map((process) => [process.id, process]));
   const processIssues = owners.latest?.issues ?? [];
   const processStatus = !owners.active ? 'Process attribution paused'
-    : owners.failure?.message ?? (owners.awaitingFresh || !owners.latest ? 'Sampling processes'
-      : processIssues.length > 0 ? 'Process scan has gaps' : 'Process scan complete');
-  const rows = shown?.listeners ?? [];
+    : owners.failure ? `${owners.latest ? 'Stale · ' : ''}${owners.failure.message}`
+      : owners.awaitingFresh || !owners.latest ? 'Sampling processes'
+        : processIssues.length > 0 ? 'Process scan has gaps' : 'Process scan complete';
+
+  const query = search.trim();
+  const port = Number(query);
+  const valid = /^\d+$/.test(query) && port >= 1 && port <= 65_535;
+  const rows = (shown?.listeners ?? []).filter((row) => !query || (valid && row.localPort === port));
+  const projectPorts: PortEntry[] = [];
+  const myOther: PortEntry[] = [];
+  const system: PortEntry[] = [];
+  for (const row of rows) {
+    const process = attribution.get(row.id);
+    if (row.ownerScope !== 'mine') {
+      system.push({ row, process, reason: row.ownerScope === 'unknown' ? 'Socket UID unavailable'
+        : !process?.pid ? 'Process belongs to another user or is inaccessible' : undefined });
+      continue;
+    }
+    const projectName = process?.projectId ? projects?.get(process.projectId) : undefined;
+    if (projectName) {
+      projectPorts.push({ row, process, projectName });
+      continue;
+    }
+    const issue = process?.projectMatchReason ?? row.socketIdentityIssue ?? process?.issue;
+    const reason = issue ? issueText[issue] : registryFailed ? 'Project registry unavailable'
+      : process?.projectId ? (projects ? 'Registered project unavailable' : 'Loading project name')
+        : owners.active ? 'Waiting for process attribution' : 'Process attribution paused';
+    myOther.push({ row, process, reason });
+  }
+  const complete = shown?.tables.every(({ status }) => status === 'complete') &&
+    endpoints.latest?.sampledAt === shown.sampledAt && !endpoints.failure;
+  const searchMessage = query && !valid ? 'Enter a port from 1 to 65535.'
+    : query ? (rows.length === 1 ? '1 matching socket' : `${rows.length} confirmed matches`) : 'Search by exact port number.';
 
   return (
     <>
@@ -109,7 +167,7 @@ export function ServicesScreen({ endpoints, owners, refresh }: {
         </div>
 
         <div className="services-issues" role="group" aria-label="Sampling details" tabIndex={0}>
-          <p className="muted">Refresh pauses when DevOS loses focus. Process matches are limited to accessible processes for your user.</p>
+          <p className="muted">Port reads slow while unfocused. Process and project matches refresh only while focused. Network labels describe bind scope. Firewalls and routing still apply.</p>
           {listenerIssues.map(({ source, code, affectedCount }) =>
             <p key={`${source}:${code}`}>{tableName[source]} · {issueText[code]} ({affectedCount})</p>,
           )}
@@ -118,43 +176,36 @@ export function ServicesScreen({ endpoints, owners, refresh }: {
           )}
         </div>
 
-        <div className="services-table-scroll" role="region" aria-label="Listening sockets" tabIndex={0}>
-          <table className="services-table">
-            <colgroup><col /><col /><col /><col /><col /></colgroup>
-            <thead><tr>
-              <th scope="col">Protocol</th>
-              <th scope="col">Address</th>
-              <th scope="col">Port</th>
-              <th scope="col">Socket UID</th>
-              <th scope="col">Process</th>
-            </tr></thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={row.id}>
-                  <td>{row.protocol.toUpperCase()}<small className="muted">{row.protocol === 'tcp' ? 'Listening' : 'Bound'}</small></td>
-                  <td>
-                    <span className="socket-address">{row.localAddress}</span>
-                    <small className="muted">{row.isWildcard
-                      ? `All ${row.addressFamily === 'ipv4' ? 'IPv4' : 'IPv6'} interfaces`
-                      : row.addressFamily === 'ipv4' ? 'IPv4' : 'IPv6'}</small>
-                  </td>
-                  <td className="socket-address">{row.localPort}</td>
-                  <td>
-                    {row.ownerUid ?? 'Unknown'}
-                    {row.ownerIssue && <small className="muted">{issueText[row.ownerIssue]}</small>}
-                  </td>
-                  <ProcessCell listener={row} process={attribution.get(row.id)} sampled={Boolean(freshOwners)} />
-                </tr>
-              ))}
-              {rows.length === 0 && (
-                <tr><td colSpan={5} className="services-empty muted">
-                  {shown?.tables.every(({ status }) => status === 'complete')
-                    ? 'No listening ports in the last sample'
-                    : 'No verified sockets to display'}
-                </td></tr>
-              )}
-            </tbody>
-          </table>
+        <div className="services-search">
+          <label htmlFor="port-search">Find a port</label>
+          <input id="port-search" type="search" inputMode="numeric" placeholder="e.g. 3000"
+            aria-describedby="port-search-status" value={search} onChange={(event) => onSearch?.(event.currentTarget.value)} />
+          <p id="port-search-status" className="muted" role="status">{searchMessage}</p>
+        </div>
+
+        <div className="services-table-scroll services-groups" role="region" aria-label="Listening socket groups" tabIndex={0}>
+          {query && rows.length === 0 ? (
+            <p className="muted">{valid && complete ? 'No listening sockets on that port' : 'No verified matches to display'}</p>
+          ) : (
+            <>
+              <section aria-labelledby="dev-servers-heading">
+                <h3 id="dev-servers-heading">Project dev servers</h3>
+                {projectPorts.length ? <PortList entries={projectPorts} /> : <p className="muted">
+                  {complete && !shown?.listeners.length ? 'No listening ports in the last sample'
+                    : owners.latest ? 'No listening ports matched to registered projects'
+                      : 'Waiting for process attribution'}
+                </p>}
+              </section>
+              <details className="services-group" open={query && myOther.length ? true : undefined}>
+                <summary>My other ports <span className="muted">({myOther.length})</span></summary>
+                {myOther.length ? <PortList entries={myOther} /> : <p className="muted">No other matching ports</p>}
+              </details>
+              <details className="services-group" open={query && system.length ? true : undefined}>
+                <summary>System / other users <span className="muted">({system.length})</span></summary>
+                {system.length ? <PortList entries={system} /> : <p className="muted">No matching system or other-user ports</p>}
+              </details>
+            </>
+          )}
         </div>
       </section>
     </>
@@ -162,5 +213,11 @@ export function ServicesScreen({ endpoints, owners, refresh }: {
 }
 
 export function ServicesPage() {
-  return <ServicesScreen {...useListenerMonitor()} />;
+  const [search, setSearch] = useState('');
+  const registry = useQuery(workspaceProjects);
+  const projects = registry.data && new Map(registry.data.projects
+    .filter((project) => project.rootState === 'available')
+    .map(({ id, name }) => [id, name]));
+  return <ServicesScreen {...useListenerMonitor()} projects={projects}
+    registryFailed={registry.isError} search={search} onSearch={setSearch} />;
 }

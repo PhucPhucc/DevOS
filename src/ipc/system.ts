@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { normalizeIpcError } from './settings';
+import { normalizeIpcError, type IpcError } from './settings';
 
 export type SystemIssueCode =
   | 'SOURCE_MISSING' | 'PERMISSION_DENIED' | 'READ_FAILED' | 'MALFORMED_DATA'
@@ -18,6 +18,9 @@ type Memory = {
 export type SystemSnapshot = { sampledAt: string; cpu: Cpu; memory: Memory };
 
 export async function getSystemSnapshot(): Promise<SystemSnapshot> {
+  if (document.visibilityState !== 'visible') {
+    throw { code: 'UNAVAILABLE', message: 'System monitoring paused.', retryable: true } satisfies IpcError;
+  }
   try {
     return await invoke<SystemSnapshot>('get_system_snapshot', {});
   } catch (error) {

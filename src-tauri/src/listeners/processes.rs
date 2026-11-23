@@ -16,9 +16,11 @@ use rustix::{
 };
 use serde::Serialize;
 
+use crate::repositories::projects::StoredProject;
+
 use super::{
-    Issue, IssueCode, IssueTally,
-    tables::{Listener, Source, decimal, open_error},
+    Issue, IssueCode, IssueTally, projects,
+    tables::{Listener, OwnerScope, Source, decimal, open_error},
     utc_now,
 };
 
@@ -49,40 +51,52 @@ pub(super) struct ProcessAttribution {
     pub(super) pid: Option<u32>,
     pub(super) process_name: Option<String>,
     pub(super) issue: Option<IssueCode>,
+    pub(super) project_id: Option<String>,
+    pub(super) project_match_reason: Option<IssueCode>,
 }
 
 enum Match {
     Single {
         pid: u32,
         name: Result<String, IssueCode>,
+        project: Option<Result<String, IssueCode>>,
     },
     Multiple,
 }
 
 struct Scan<'a> {
-    interested: HashSet<u64>,
+    interested: HashMap<u64, bool>,
     matches: HashMap<u64, Match>,
     vanished: HashSet<u64>,
     issues: IssueTally,
     descriptors: usize,
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
+    projects: &'a Result<Vec<StoredProject>, IssueCode>,
 }
 
 pub(super) fn read(
     root: &Path,
     listeners: &[Listener],
+    projects: &Result<Vec<StoredProject>, IssueCode>,
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ProcessSnapshot, time::error::Format> {
     let mut scan = Scan {
-        interested: listeners.iter().filter_map(|row| row.inode).collect(),
+        interested: listeners
+            .iter()
+            .filter_map(|row| {
+                row.inode
+                    .map(|inode| (inode, row.owner_scope == OwnerScope::Mine))
+            })
+            .collect(),
         matches: HashMap::new(),
         vanished: HashSet::new(),
         issues: IssueTally::default(),
         descriptors: 0,
         deadline,
         cancelled,
+        projects,
     };
     let abort = if scan.interested.is_empty() {
         None
@@ -95,17 +109,15 @@ pub(super) fn read(
     let processes = listeners
         .iter()
         .map(|row| {
-            let (pid, process_name, issue) =
+            let (pid, process_name, issue, project) =
                 match row.inode.and_then(|inode| scan.matches.get(&inode)) {
-                    Some(Match::Single {
-                        pid,
-                        name: Ok(name),
-                    }) => (Some(*pid), Some(name.clone()), None),
-                    Some(Match::Single {
-                        pid,
-                        name: Err(code),
-                    }) => (Some(*pid), None, Some(*code)),
-                    Some(Match::Multiple) => (None, None, Some(IssueCode::MultipleProcesses)),
+                    Some(Match::Single { pid, name, project }) => (
+                        Some(*pid),
+                        name.as_ref().ok().cloned(),
+                        name.as_ref().err().copied(),
+                        project.as_ref(),
+                    ),
+                    Some(Match::Multiple) => (None, None, Some(IssueCode::MultipleProcesses), None),
                     None => {
                         let issue = row.socket_identity_issue.or(abort).unwrap_or_else(|| {
                             if row
@@ -117,14 +129,25 @@ pub(super) fn read(
                                 IssueCode::ProcessNotVisible
                             }
                         });
-                        (None, None, Some(issue))
+                        (None, None, Some(issue), None)
                     }
                 };
+            let (project_id, project_match_reason) = if row.owner_scope == OwnerScope::Mine {
+                match project {
+                    Some(Ok(project_id)) => (Some(project_id.clone()), None),
+                    Some(Err(reason)) => (None, Some(*reason)),
+                    None => (None, issue),
+                }
+            } else {
+                (None, None)
+            };
             ProcessAttribution {
                 id: row.id.clone(),
                 pid,
                 process_name,
                 issue,
+                project_id,
+                project_match_reason,
             }
         })
         .collect();
@@ -193,6 +216,7 @@ impl Scan<'_> {
         let mut buffer = [MaybeUninit::uninit(); 8_192];
         let mut fds = RawDir::new(&directory, &mut buffer);
         let mut name = None;
+        let mut project = None;
         while let Some(entry) = fds.next() {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -213,19 +237,27 @@ impl Scan<'_> {
                 self.check_budget()?;
             }
             let inode = match socket_inode(&directory, fd) {
-                Ok(Some(inode)) if self.interested.contains(&inode) => inode,
+                Ok(Some(inode)) => inode,
                 Ok(_) => continue,
                 Err(error) => {
                     self.issues.add(process_error(error));
                     continue;
                 }
             };
+            let Some(&mine) = self.interested.get(&inode) else {
+                continue;
+            };
             let name = name.get_or_insert_with(|| read_comm(&process));
-            // Recheck the exact descriptor after reading comm. A vanished or
-            // replaced descriptor cannot attest to the process of this socket.
+            let attribution = if mine {
+                Some(&*project.get_or_insert_with(|| projects::resolve(&process, self.projects)))
+            } else {
+                None
+            };
+            // Recheck the socket after reading comm and cwd. A vanished or
+            // replaced descriptor cannot attest to this attribution.
             match socket_inode(&directory, fd) {
                 Ok(Some(still_open)) if still_open == inode => {
-                    self.record(inode, pid, name);
+                    self.record(inode, pid, name, attribution);
                 }
                 Ok(_) => {
                     self.vanished.insert(inode);
@@ -240,13 +272,20 @@ impl Scan<'_> {
         self.check_budget()
     }
 
-    fn record(&mut self, inode: u64, pid: u32, name: &Result<String, IssueCode>) {
+    fn record(
+        &mut self,
+        inode: u64,
+        pid: u32,
+        name: &Result<String, IssueCode>,
+        project: Option<&Result<String, IssueCode>>,
+    ) {
         use std::collections::hash_map::Entry;
         match self.matches.entry(inode) {
             Entry::Vacant(entry) => {
                 entry.insert(Match::Single {
                     pid,
                     name: name.clone(),
+                    project: project.cloned(),
                 });
             }
             Entry::Occupied(mut entry) if matches!(entry.get(), Match::Single { pid: other, .. } if *other != pid) =>
