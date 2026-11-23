@@ -9,6 +9,7 @@ use tauri::{
 };
 
 use crate::{
+    metrics::{Metrics, SampleError, SystemSnapshot},
     repositories::settings::{MotionPreference, Settings, SettingsError, SettingsRepository},
     webview::MAIN_WEBVIEW,
 };
@@ -107,6 +108,7 @@ struct UpdateRequest {
 pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .manage(workspace::ProjectDialogs::default())
+        .manage(Metrics::default())
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             get_settings,
@@ -118,8 +120,42 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             editor::list_editor_apps,
             editor::open_editor_once,
             editor::open_editor_and_remember,
-            editor::open_saved_editor
+            editor::open_saved_editor,
+            get_system_snapshot
         ])
+}
+
+#[tauri::command]
+async fn get_system_snapshot<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<SystemSnapshot, IpcError> {
+    validate_request::<EmptyRequest, _>(
+        &webview,
+        request,
+        "This window cannot access system metrics.",
+        "The system metrics request is invalid.",
+    )?;
+    let metrics = webview.try_state::<Metrics>().ok_or_else(|| {
+        IpcError::new(
+            ErrorCode::Unavailable,
+            "System monitoring is unavailable.",
+            false,
+        )
+    })?;
+    metrics.snapshot().await.map_err(|error| match error {
+        SampleError::Timeout => {
+            IpcError::new(ErrorCode::Timeout, "The system sample took too long.", true)
+        }
+        SampleError::Internal => IpcError::new(
+            ErrorCode::Internal,
+            "DevOS could not complete the system sample.",
+            false,
+        ),
+        SampleError::Paused => {
+            IpcError::new(ErrorCode::Unavailable, "System monitoring paused.", true)
+        }
+    })
 }
 
 #[tauri::command]

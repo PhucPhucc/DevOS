@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use tauri::{
-    App, Runtime, Url, WebviewWindowBuilder, async_runtime,
+    App, Manager, Runtime, Url, WebviewWindowBuilder, WindowEvent, async_runtime,
     webview::{NewWindowResponse, PageLoadEvent},
 };
+
+use crate::metrics::Metrics;
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
 const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -27,6 +29,15 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             }
         })
         .build()?;
+
+    if let Some(metrics) = app.try_state::<Metrics>() {
+        let metrics = metrics.inner().clone();
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Focused(false)) {
+                metrics.mark_inactive();
+            }
+        });
+    }
 
     async_runtime::spawn(async move {
         let _ = tokio::time::timeout(MAIN_WINDOW_LOAD_TIMEOUT, page_load.recv()).await;

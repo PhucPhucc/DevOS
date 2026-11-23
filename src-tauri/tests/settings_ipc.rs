@@ -127,6 +127,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
 
     for (cmd, body) in [
         ("get_capabilities", json!({})),
+        ("get_system_snapshot", json!({})),
         ("get_settings", json!({})),
         ("update_settings", json!({"motionPreference": "reduced"})),
         ("register_project", json!({})),
@@ -157,6 +158,41 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
     }
     assert!(invoke(&main, "plugin:event|listen", APP_ORIGIN, json!({})).is_err());
     assert!(invoke(&main, "plugin:dialog|open", APP_ORIGIN, json!({})).is_err());
+}
+
+#[test]
+fn snapshot_ipc_returns_typed_metrics_and_rejects_unexpected_fields() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    for body in [
+        json!({"path": "/other"}),
+        json!({"command": "echo"}),
+        json!([]),
+    ] {
+        assert_eq!(
+            invoke(&main, "get_system_snapshot", APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
+
+    let snapshot = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    assert!(snapshot["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert!(snapshot["cpu"]["usagePercent"].is_null());
+    match snapshot["cpu"]["status"].as_str().unwrap() {
+        "initializing" => assert!(snapshot["cpu"]["issue"].is_null()),
+        "unavailable" => assert_eq!(snapshot["cpu"]["issue"]["source"], "cpu"),
+        other => panic!("unexpected first CPU state {other}"),
+    }
+    match snapshot["memory"]["status"].as_str().unwrap() {
+        "ready" => assert_eq!(
+            snapshot["memory"]["totalBytes"].as_u64().unwrap(),
+            snapshot["memory"]["usedBytes"].as_u64().unwrap()
+                + snapshot["memory"]["availableBytes"].as_u64().unwrap(),
+        ),
+        "unavailable" => assert_eq!(snapshot["memory"]["issue"]["source"], "memory"),
+        other => panic!("unexpected memory state {other}"),
+    }
 }
 
 #[test]

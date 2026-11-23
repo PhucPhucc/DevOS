@@ -320,3 +320,33 @@ kbd {
   .panel-body { padding-inline: var(--space-4); }
   .panel-footer { flex-wrap: wrap; }
 }
+
+.route-content:has(> .system-grid) { animation: none; }
+
+.system-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: var(--space-4);
+}
+
+.metric-card {
+  display: grid;
+  grid-template-rows: auto auto minmax(3em, auto) 100px auto;
+  min-width: 0;
+  padding: var(--space-5);
+}
+
+.metric-card h2 { display: flex; align-items: center; gap: var(--space-2); }
+.metric-card h2 svg { color: var(--color-accent); }
+.metric-value { margin-top: var(--space-2); font-size: 28px; line-height: 1.25; font-weight: 650; }
+.metric-value, .metric-time { font-variant-numeric: tabular-nums; }
+.metric-detail { font-size: 13px; }
+.metric-chart { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: var(--space-1); }
+.metric-chart-label, .metric-time { font-size: 12px; }
+.metric-chart svg { display: block; width: 100%; height: 100%; }
+.metric-chart-grid, .metric-chart-line { fill: none; vector-effect: non-scaling-stroke; }
+.metric-chart-grid { stroke: var(--interaction-border); stroke-width: 1; opacity: .5; }
+.metric-chart-line { stroke: var(--color-accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.metric-footer { margin-top: var(--space-3); border-top: 1px solid var(--color-border); padding-top: var(--space-2); }
+.metric-status { min-block-size: 3em; font-weight: 600; }
+.metric-status[data-stale='true'] { color: var(--color-warning); }

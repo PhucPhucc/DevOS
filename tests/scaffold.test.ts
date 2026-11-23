@@ -27,7 +27,7 @@ test('the main window starts hidden with the same canvas color as the webview UI
   expect(main?.backgroundColor.toLowerCase()).toBe(canvas?.toLowerCase());
 });
 
-test('the selected capability grants only Settings and Workspace commands to the main webview', () => {
+test('the selected capability grants only the declared commands to the main webview', () => {
   expect(productionConfig.app.security.capabilities).toEqual([capability.identifier]);
   expect(capability.local).toBe(true);
   expect(capability.webviews).toEqual(['main']);
@@ -41,6 +41,7 @@ test('the selected capability grants only Settings and Workspace commands to the
     'allow-open-editor-once',
     'allow-open-editor-and-remember',
     'allow-open-saved-editor',
+    'allow-get-system-snapshot',
   ]);
 });
 

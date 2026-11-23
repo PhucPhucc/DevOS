@@ -9,10 +9,12 @@
 - On-demand Workspace Git status through a read-only, Landlock-confined Gitoxide worker.
 - Open a verified project folder with an installed GIO application in the desktop session. The picker groups editors, folder handlers, and other applications, with a per-project choice and launch error feedback. Strict execution policy remains for Phase 3 services and Phase 6 automation.
 - Visible Git status exclusions for tracked environment paths, with explicit unavailable reasons for gitfiles, indexed submodules, and alternate object stores.
+- A read-only System screen with CPU and RAM samples, bounded SVG history, and typed unavailable and stale states. The local `main` webview receives one new application command, `get_system_snapshot`.
 ### Fixed
 - Opening a project in its saved editor keeps the project row in place while GIO handles the launch.
 - Starting DevOS with the window hidden and both backgrounds set to the canvas color removes the white startup frame observed on the active Niri session. A 2.5-second fallback reveals the window if the page load never finishes.
 ### Status
+- Phase 2 checkpoint 1 passed 43 Rust tests, 23 Bun tests, and an optimized smoke test on the active Fedora Niri session. Sampling paused off-screen and the System card slots stayed fixed through a simulated RAM denial. See [System verification](modules/04-system.md#checkpoint-1-verification).
 - Verified the GIO picker on the active Fedora Niri session with the VS Code RPM, IntelliJ IDEA, and Android Studio. See [GIO editor verification](modules/02-workspace.md#gio-editor-verification).
 - Phase 1 release gate passed automated checks and optimized smoke tests with the installed VS Code 1.146.0 RPM native binary under nested Niri Wayland. The verification records terminal and desktop PATH behavior, the installed wrapper's permission refusal, and separate DMA-BUF startup diagnostics. See the [Phase 1 release gate](modules/02-workspace.md#phase-1-release-gate).
 - Phase 1 checkpoint 3 passed 37 Rust tests, 14 Bun tests, and a Fedora Niri Wayland smoke test for confirmed editor launch, restart persistence, cancellation, and project replacement. See [Checkpoint 3 verification](modules/02-workspace.md#checkpoint-3-verification).
