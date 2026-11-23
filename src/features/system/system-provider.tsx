@@ -1,17 +1,22 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
-import { observeWindowAttention } from '../../app/window-attention';
+import { observeWindowAttention, type WindowAttention } from '../../app/window-attention';
 import { emptyMonitor, SystemMonitor, systemMonitorKey } from './system-monitor';
 
 const MonitorContext = createContext<SystemMonitor | null>(null);
 
-export function SystemMonitorProvider({ requested, children }: { requested: boolean; children: ReactNode }) {
+export function SystemMonitorProvider({ requested, onAttention, children }: {
+  requested: boolean; onAttention: (mode: WindowAttention) => void; children: ReactNode;
+}) {
   const client = useQueryClient();
   const [monitor] = useState(() => new SystemMonitor(client));
 
   useEffect(() => {
-    if (requested) return observeWindowAttention(monitor.setAttention);
-  }, [monitor, requested]);
+    if (requested) return observeWindowAttention((mode) => {
+      monitor.setAttention(mode);
+      onAttention(mode);
+    });
+  }, [monitor, onAttention, requested]);
 
   return <MonitorContext.Provider value={monitor}>{children}</MonitorContext.Provider>;
 }

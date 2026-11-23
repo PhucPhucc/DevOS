@@ -7,7 +7,7 @@ Phase 1 covers manual registration, manifest detection, Git status, and editor l
 Phase 1 deliberately rejects project roots whose paths are not valid UTF-8.
 
 ## UX
-Provide clear primary action, keyboard navigation, loading/empty/error/unsupported states, timestamp for sampled data and explicit pending state for mutations. Use shared design system. Never display mock operational data as real. Confirm disruptive actions with exact target.
+Workspace shows the registered-project count and **Register project** in the toolbar. The master list filters by name, canonical path, and manifest filename. Selecting a row by click or `↑`/`↓` updates the project inspector. The first matching project is selected by default. The inspector shows the folder state and full copyable path, editor controls, on-demand Git status, and the **Remove project** action.
 
 ## Native contract
 - `register_project({})` opens a native local folder chooser. It returns `registered` or `alreadyRegistered` with the project, or `cancelled`.
@@ -31,7 +31,7 @@ Git status supports an in-root `.git` directory. A linked worktree, submodule ch
 
 ## Editor launch
 
-**Open in editor** opens the saved app on click or shows a picker. **Change editor** in **Project actions** always shows the picker. **Open once** leaves the saved choice in place. **Always for this project** saves the choice. The picker shows **Editors**, **Folder handlers**, and **All applications**, in that order. Groups use GIO DesktopAppInfo categories, `inode/directory` registration, and visible apps with file or URI support respectively. An app appears once, in its first applicable group. An app in the fallback can accept files while offering limited support for folders.
+The row's quick-open button and the inspector's **Open in editor** button open the saved app or show a picker. **Change editor…** always shows the picker. **Open once** leaves the saved choice in place. **Always for this project** saves the choice. The picker shows **Editors**, **Folder handlers**, and **All applications**, in that order. Groups use GIO DesktopAppInfo categories, `inode/directory` registration, and visible apps with file or URI support respectively. An app appears once, in its first applicable group. An app in the fallback can accept files while offering limited support for folders.
 
 Editor launches use the file-manager trust model. Rust verifies the registered directory's identity and app membership, and GIO receives one absolute local file with a GDK launch context. An option-like basename remains part of that absolute file argument. GIO handles desktop activation and uses the session's installed desktop entries. The UI reports a GIO error when returned. The strict execution policy applies to Phase 3 service launching and Phase 6 automation. See [Process management](../PROCESS_MANAGEMENT.md#opening-an-editor).
 
@@ -40,6 +40,12 @@ Foundation required. Persist configuration only using DATABASE.md; obtain live s
 
 ## Acceptance criteria
 No execution during discovery; path deduplication; non-Git and missing editor handled; unregister preserves files. Add adapter fixtures, success and failure tests; demonstrate a Fedora smoke test where possible. Document actual results.
+
+## Desktop workbench Slice 2 verification
+
+The optimized Fedora 44 build passed a nested Niri Wayland smoke test at 1280×800, 900×600, and 640×460. The smallest viewport used an isolated test-process geometry override. The test used temporary folders, a real Git repository, a fixture GIO desktop entry, and an isolated Wayland clipboard. It verified exact canonical-path copying, cached Git results across selection changes, unavailable Git status, keyboard selection and focus return, the Command Palette handoff, and both saved-editor entry points.
+
+The test supplied fixture choices to the native GTK dialogs. Cancelling the exact-target removal preserved the registry entry. Confirming it removed the entry and retained the project files. A moved folder showed **Folder missing** and disabled editor launch until restored. The remaining project was available after restart.
 
 ## Checkpoint 1 verification
 

@@ -5,6 +5,29 @@ import {
   type Project, type RegisterResult, type RemoveResult, type WorkspaceAction,
 } from '../../ipc/workspace';
 
+export function displayPath(value: string) {
+  return Array.from(value, (character) => {
+    if (character === '\\') return '\\\\';
+    const code = character.codePointAt(0)!;
+    const control = code < 32 || (code >= 127 && code <= 159);
+    const bidi = code === 0x061c || (code >= 0x200e && code <= 0x200f)
+      || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x206f);
+    return control || bidi ? `\\u{${code.toString(16)}}` : character;
+  }).join('');
+}
+
+export function workspaceSelection(projects: readonly Project[], search: string, selectedId?: string): {
+  visible: readonly Project[];
+  selected: Project | undefined;
+} {
+  const query = search.trim().toLowerCase();
+  const visible = query ? projects.filter(({ name, canonicalPath, manifests }) =>
+    [name, canonicalPath, ...(manifests ?? [])].some((value) => value.toLowerCase().includes(query)),
+  ) : projects;
+
+  return { visible, selected: visible.find(({ id }) => id === selectedId) ?? visible[0] };
+}
+
 export const workspaceProjects = queryOptions<{ projects: Project[] }, IpcError>({
   queryKey: ['workspace', 'projects'],
   queryFn: listProjects,

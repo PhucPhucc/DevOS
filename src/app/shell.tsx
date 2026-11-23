@@ -1,11 +1,23 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Link, Outlet, useRouter, useRouterState } from '@tanstack/react-router';
-import { Terminal } from 'lucide-react';
+import { PanelLeftClose, PanelLeftOpen, Terminal } from 'lucide-react';
 import { ListenerProvider } from '../features/services/listener-provider';
 import { SettingsProvider, useSettingsStorage } from '../features/settings/settings-storage';
 import { SystemMonitorProvider } from '../features/system/system-provider';
-import { CommandPalette } from './command-palette';
-import { routes } from './navigation';
+import { routes, usesSystemMonitor } from './navigation';
+import { StatusBar } from './status-bar';
+import { ToolbarProvider } from './toolbar-context';
+import type { WindowAttention } from './window-attention';
+
+function restrictContextMenu(event: MouseEvent) {
+  if (!(event.target instanceof Element)) return;
+  const target = event.target;
+  if (target.closest('input, textarea, .selectable, code, pre, td, dd, [role="alert"]')) return;
+
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && selection.rangeCount && selection.getRangeAt(0).intersectsNode(target)) return;
+  event.preventDefault();
+}
 
 export function Shell() {
   return (
@@ -19,45 +31,87 @@ function ShellLayout() {
   const { settings } = useSettingsStorage();
   const router = useRouter();
   const path = useRouterState({ select: (state) => state.location.pathname });
+  const monitorRequested = usesSystemMonitor(path);
+  const title = routes.find(({ to }) => to === path)?.label ?? 'DevOS';
+  const [collapsed, setCollapsed] = useState(false);
+  const [attention, setAttention] = useState<WindowAttention>('hidden');
+  const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
+  const toggleLabel = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+  const toggleSidebar = () => setCollapsed((value) => !value);
+  const heading = useRef<HTMLDivElement>(null);
   const main = useRef<HTMLElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   useEffect(() => router.subscribe('onRendered', ({ fromLocation, pathChanged }) => {
-    if (fromLocation && pathChanged) main.current?.querySelector('h1')?.focus();
+    if (fromLocation && pathChanged) {
+      content.current?.scrollTo(0, 0);
+      heading.current?.querySelector<HTMLElement>('h1')?.focus();
+    }
   }), [router]);
 
+  useEffect(() => {
+    function onShortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.metaKey || event.shiftKey) return;
+      if (event.ctrlKey && /^[1-5]$/.test(event.key)) {
+        if (document.querySelector('dialog[open]')) return;
+        event.preventDefault();
+        void router.navigate({ to: routes[Number(event.key) - 1].to });
+      } else if (!event.ctrlKey && event.key === '/') {
+        if (document.querySelector('dialog[open]') ||
+          (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) return;
+        const search = main.current?.querySelector<HTMLInputElement>('input[data-view-search]:not(:disabled)');
+        if (search) {
+          event.preventDefault();
+          search.focus();
+        }
+      }
+    }
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, [router]);
+
   return (
-    <div className="app-shell bg-canvas text-foreground" data-motion={settings.data?.motionPreference ?? 'system'}>
+    <div className="app-shell" data-motion={settings.data?.motionPreference ?? 'system'}
+      onContextMenu={import.meta.env.PROD ? restrictContextMenu : undefined}>
       <a className="skip-link" href="#main-content" onClick={(event) => {
         event.preventDefault();
         main.current?.focus();
       }}>Skip to content</a>
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark"><Terminal size={18} aria-hidden="true" /></span>
-          <span>DevOS</span>
+      <div className="workbench-body" data-collapsed={collapsed || undefined}>
+        <aside className="sidebar">
+          <div className="brand">
+            <span className="brand-mark"><Terminal size={16} aria-hidden="true" /></span>
+            <span className="brand-name">DevOS</span>
+            <button type="button" className="button icon-button sidebar-toggle" title={toggleLabel}
+              aria-label={toggleLabel} aria-expanded={!collapsed} aria-controls="primary-nav"
+              onClick={toggleSidebar}>
+              <ToggleIcon size={16} aria-hidden="true" />
+            </button>
+          </div>
+          <nav id="primary-nav" className="primary-nav" aria-label="Primary">
+            {routes.map(({ to, label, icon: Icon }, index) => (
+              <Link key={to} to={to} className={`nav-link${to === '/settings' ? ' settings-link' : ''}`}
+                activeOptions={{ exact: true }} title={label} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
+                <Icon size={16} aria-hidden="true" />
+                <span className="nav-label">{label}</span>
+              </Link>
+            ))}
+          </nav>
+        </aside>
+        <div className="main-column">
+          <ToolbarProvider title={title} path={path} attention={attention} toggleSidebar={toggleSidebar} focusRef={heading}>
+            <main id="main-content" ref={main} className="main-content" tabIndex={-1}>
+              <SystemMonitorProvider requested={monitorRequested} onAttention={setAttention}>
+                <ListenerProvider requested={path === '/services'} onAttention={setAttention}>
+                  <div className="route-content" ref={content} data-view={path}>
+                    <Outlet />
+                  </div>
+                </ListenerProvider>
+              </SystemMonitorProvider>
+            </main>
+          </ToolbarProvider>
         </div>
-        <nav className="primary-nav" aria-label="Primary">
-          {routes.map(({ to, label, icon: Icon }) => (
-            <Link key={to} to={to} className="nav-link" activeOptions={{ exact: true }}>
-              <Icon size={17} aria-hidden="true" />
-              {label}
-            </Link>
-          ))}
-        </nav>
-      </aside>
-      <div className="main-column">
-        <header className="toolbar">
-          <CommandPalette />
-        </header>
-        <main id="main-content" ref={main} className="main-content" tabIndex={-1}>
-          <SystemMonitorProvider requested={path === '/system'}>
-            <ListenerProvider requested={path === '/services'}>
-              <div className="route-content" key={path}>
-                <Outlet />
-              </div>
-            </ListenerProvider>
-          </SystemMonitorProvider>
-        </main>
       </div>
+      <StatusBar polling={path === '/services' || monitorRequested} attention={attention} />
     </div>
   );
 }

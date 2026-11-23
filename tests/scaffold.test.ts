@@ -27,6 +27,11 @@ test('the main window starts hidden with the same canvas color as the webview UI
   expect(main?.backgroundColor.toLowerCase()).toBe(canvas?.toLowerCase());
 });
 
+test('the workbench uses native decorations and the approved window geometry', () => {
+  const main = productionConfig.app.windows.find((window) => window.label === 'main');
+  expect(main).toMatchObject({ width: 1180, height: 760, minWidth: 900, minHeight: 600, decorations: true, resizable: true });
+});
+
 test('the selected capability grants only the declared commands to the main webview', () => {
   expect(productionConfig.app.security.capabilities).toEqual([capability.identifier]);
   expect(capability.local).toBe(true);

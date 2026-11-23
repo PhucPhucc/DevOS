@@ -1,6 +1,10 @@
 # Design system — Precision Technology
-Dark-first, light theme supported eventually. Compact but readable, inspired by developer tools without copying their branding. Use semantic tokens and shared primitives.
-| Token | Dark initial value |
+
+DevOS is a dark-first desktop workbench. Use semantic tokens and shared primitives across modules. Light theme support remains planned.
+
+## Foundation tokens
+
+| Token | Dark value |
 |---|---|
 | canvas | #09090B |
 | surface | #18181B |
@@ -11,10 +15,58 @@ Dark-first, light theme supported eventually. Compact but readable, inspired by 
 | success | #22C55E |
 | warning | #F59E0B |
 | danger | #FB7185 |
-Use system sans or Inter; system monospace for paths/logs. Base 14px; 12px metadata; 18–24px headings. Spacing 4/8/12/16/24/32px; radii 6–10px. Verify contrast, visible focus, reduced motion and text labels for statuses.
-## Shell
-Sidebar: Overview, Workspace, Services, System, Containers, Linux, Profiles, Settings. Hide unavailable modules or mark them planned clearly. Main area with toolbar and detail panel; command palette Ctrl+K; no global shortcuts without opt-in. Support resizing; target 900x600 minimum initial layout, test smaller windows and HiDPI.
+
+## Extended Surface & Interaction Tokens
+
+| Token | Dark value | Use |
+|---|---|---|
+| surface-subtle | #111114 | Sidebar, status bar, table headers, inset regions |
+| surface-elevated | #1F1F23 | Popovers, dialogs, command palette |
+| border-subtle | #1F1F23 | Hairline row dividers in tables and lists |
+| hover | #1D1D22 | Interactive surface on pointer hover |
+| active | #26262C | Pressed or selected surface |
+| border-selected | #383842 | Neutral border for the selected row or item |
+| focus-ring | #818CF8 | Visible `2px solid` outline with `1px` offset |
+
+## Typography & Density
+
+- Use system sans or locally bundled Inter. Use system monospace for paths, ports, PIDs, and logs. Web fonts are prohibited.
+- Apply `font-variant-numeric: tabular-nums` to numeric data, including metrics, ports, counts, and timestamps.
+- Use 14px base text, 17px view titles, and 15px for sidebar navigation and branding. Use 13px for toolbar controls and tables, 12px for metadata and status bar text, and 11px for keycaps.
+- Give search and filter controls enough vertical padding to separate them visually from the sections below.
+- Space inset rows by 3–4px, with a 2px gap in the compact Overview project list. Use 8px or more of vertical padding to separate rows in hairline lists and tables.
+- Use 4–6px radii for controls, 6–8px for floating panels, and 0px for panes separated by a 1px hairline.
+- Use text labels alongside status colors and keep focus visible on every interactive surface.
+
+## Desktop Workbench Shell
+
+The redesign targets a native window of 1180×760 with `minWidth: 900` and `minHeight: 600`. The renderer must remain usable at 640×460 when constrained. Retain native window-manager decorations (`decorations: true`) for Fedora GNOME and Niri Wayland and verify HiDPI scaling.
+
+Use a fixed `height: 100vh` shell with `overflow: hidden`. The shell has four regions.
+
+| Region | Size and behavior |
+|---|---|
+| Sidebar | 200px wide. Collapse to a 52px icon rail below 760px with accessible labels. |
+| Contextual Top Bar | 44px high. Hold the current view title and its toolbar actions with vertical padding. |
+| Workspace Canvas | Fill the available area edge to edge. Use independently scrolling panes for data and avoid a centered `max-width` layout. |
+| Status Bar | 26px high at the bottom. Reserve space for status and timestamp changes. |
+
+Expose routes for implemented modules. Keep Containers, Linux, and Profiles out of the shell until their roadmap phases deliver working views. Open the in-app command palette with `Ctrl+K`. Global shortcuts require opt-in.
+
 ## Components
-ProjectRow, StatusIndicator, MetricCard, DataTable, LogViewer, EmptyState, ErrorState, ConfirmDialog, CapabilityBanner, SearchInput. Numeric units explicit; charts labelled; unknown is not zero. Logs plain text, virtualized/bounded. Destructive confirmation names exact target and effect. Motion 120–200ms, no excessive chart animation.
+
+The shared component catalog includes `ProjectRow`, `StatusIndicator`, `MetricCard`, `DataTable`, `LogViewer`, `EmptyState`, `ErrorState`, `ConfirmDialog`, `CapabilityBanner`, and `SearchInput`.
+
+- `SplitPane` divides the canvas into independently scrolling panes.
+- `InspectorPane` shows the selected row's details and actions.
+- `ActionMenu` provides a compact, keyboard-accessible list of contextual actions.
+- `ToolbarSlot` gives the active view a stable position for toolbar actions.
+- `FilterBar` gives Workspace and Services a shared search layout with room for accessible status and trailing controls.
+- `RefreshButton` acknowledges manual refresh with a 360ms icon pulse that stays active while the request is pending. Use a static border cue under reduced motion and keep automatic polling visually idle.
+- `StatusBar` gives workbench status and sampled timestamps a fixed bottom slot.
+
+Keep numeric units explicit and charts labelled. Render unknown readings as `Unknown` and reserve `0` for a measured zero. Render logs as plain text in bounded or virtualized views. Destructive confirmation names the exact target and effect.
+
 ## Review
-Use UI UX Pro Max for a proposed token/component plan before implementation; do not let skill suggestions override safety or stack. Test keyboard-only and contrast.
+
+Read and apply the [Desktop UI Guidelines](DESKTOP_UI_GUIDELINES.md) before implementing or reviewing any UI change. Complete the pre-flight checklist for every UI pull request.

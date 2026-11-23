@@ -19,8 +19,12 @@
         "title": "DevOS",
         "visible": false,
         "backgroundColor": "#09090B",
-        "width": 900,
-        "height": 600
+        "width": 1180,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 600,
+        "decorations": true,
+        "resizable": true
       }
     ]
   },

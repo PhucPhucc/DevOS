@@ -135,6 +135,8 @@ test('a valid saved editor keeps the picker and layout-changing status out of th
     const settled = render();
     expect(settled).not.toContain('<dialog');
     expect(settled).not.toContain('aria-busy');
+    expect(settled).toContain('Change editor…');
+    expect(settled).not.toContain('Project actions');
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

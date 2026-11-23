@@ -1,56 +1,55 @@
 import { useState, type FormEvent } from 'react';
-import { AlertCircle, SlidersHorizontal } from 'lucide-react';
+import { ToolbarSlot } from '../../app/toolbar-context';
+import { ErrorState } from '../../components/ui/error-state';
+import { RefreshButton } from '../../components/ui/refresh-button';
 import { StorageStatus } from '../../components/ui/storage-status';
 import type { MotionPreference, Settings } from '../../ipc/settings';
 import { storageFeedback, useSettingsStorage } from './settings-storage';
 
-const preferences = {
-  system: { label: 'System', detail: 'Follow the desktop’s reduced-motion preference.' },
-  reduced: { label: 'Reduced', detail: 'Turn off interface animations and transitions.' },
-} satisfies Record<MotionPreference, { label: string; detail: string }>;
+const preferences = { system: 'System', reduced: 'Reduced' } satisfies Record<MotionPreference, string>;
+const shortcuts = [
+  ['Ctrl+K', 'Open commands'],
+  ['Ctrl+1…5', 'Switch views in sidebar order'],
+  ['/', 'Focus search in the current view'],
+  ['Ctrl+R', 'Refresh the current view'],
+  ['↑ / ↓', 'Move between commands, project rows, or socket rows'],
+  ['Esc', 'Dismiss the open dialog or inspector'],
+];
 
 export function SettingsPage() {
   const { capability, ready, settings, refresh } = useSettingsStorage();
   const storage = storageFeedback(capability);
-  const canCheckAgain = settings.isError || (!ready && storage.status !== 'loading');
+  const checking = capability.isFetching || settings.isFetching;
 
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <h1 tabIndex={-1}>Settings</h1>
-          <p className="muted">Manage preferences for this device.</p>
-        </div>
+      <ToolbarSlot title="Settings">
+        <RefreshButton disabled={checking} onRefresh={refresh} />
+      </ToolbarSlot>
+      <div className="preferences">
+        <section className="preference-section" aria-labelledby="appearance-heading">
+          <h2 id="appearance-heading">Appearance</h2>
+          {ready && settings.data ? <MotionForm confirmed={settings.data} /> : settings.error
+            ? <ErrorState message={settings.error.message} />
+            : <p className="muted">{ready ? 'Loading motion preference…' : 'Motion preference requires settings storage.'}</p>}
+        </section>
+        <section className="preference-section" aria-labelledby="storage-heading">
+          <h2 id="storage-heading">Storage</h2>
+          <StorageStatus feedback={storage} />
+        </section>
+        <section className="preference-section" aria-labelledby="shortcuts-heading">
+          <h2 id="shortcuts-heading">Shortcuts</h2>
+          <dl className="shortcut-list">
+            {shortcuts.map(([key, action]) => <div key={key}><dt><kbd>{key}</kbd></dt><dd>{action}</dd></div>)}
+          </dl>
+        </section>
       </div>
-      <section className="panel" aria-labelledby="appearance-heading">
-        <div className="panel-heading">
-          <span className="panel-icon"><SlidersHorizontal size={20} aria-hidden="true" /></span>
-          <div>
-            <h2 id="appearance-heading">Appearance</h2>
-            <p className="muted">Control how DevOS animates.</p>
-          </div>
-        </div>
-        {ready && settings.data ? <MotionForm confirmed={settings.data} /> : (
-          <div className="panel-body settings-feedback">
-            {!ready ? <StorageStatus feedback={storage} /> : settings.isError ? (
-              <StorageStatus feedback={{ status: 'error', title: 'Could not load settings', detail: settings.error.message }} />
-            ) : (
-              <StorageStatus feedback={{ status: 'loading', title: 'Loading settings…', detail: 'Reading your saved preference.' }} />
-            )}
-            {canCheckAgain && (
-              <button type="button" className="button secondary-button" disabled={capability.isFetching || settings.isFetching} onClick={() => void refresh()}>
-                Check again
-              </button>
-            )}
-          </div>
-        )}
-      </section>
     </>
   );
 }
 
 function MotionForm({ confirmed }: { confirmed: Settings }) {
-  const { save, settings, refresh } = useSettingsStorage();
+  const { save, settings } = useSettingsStorage();
   const [draft, setDraft] = useState<MotionPreference | null>(null);
   const selected = draft ?? confirmed.motionPreference;
 
@@ -62,53 +61,32 @@ function MotionForm({ confirmed }: { confirmed: Settings }) {
   }
 
   return (
-    <form onSubmit={submit}>
-      <div className="panel-body preference-body">
-        {settings.isError && (
-          <div className="settings-feedback read-error">
-            <StorageStatus feedback={{ status: 'error', title: 'Could not refresh settings', detail: settings.error.message }} />
-            <button type="button" className="button secondary-button" disabled={settings.isFetching || save.isPending} onClick={() => void refresh()}>
-              Check again
-            </button>
-          </div>
-        )}
-        <fieldset className="preference-options" disabled={save.isPending}>
-          <legend>Motion preference</legend>
+    <form onSubmit={submit} className="motion-preference">
+      <fieldset className="motion-options" disabled={save.isPending}>
+        <legend>Motion preference</legend>
+        <div className="segmented-control">
           {(Object.keys(preferences) as MotionPreference[]).map((preference) => (
-            <label className="preference-option" key={preference}>
-              <input
-                type="radio"
-                name="motionPreference"
-                value={preference}
-                checked={selected === preference}
-                onChange={() => { save.reset(); setDraft(preference); }}
-                aria-describedby={`motion-${preference}-description`}
-              />
-              <span>
-                <strong>{preferences[preference].label}</strong>
-                <span className="muted option-description" id={`motion-${preference}-description`}>{preferences[preference].detail}</span>
-              </span>
+            <label key={preference}>
+              <input className="sr-only" type="radio" name="motionPreference"
+                value={preference} checked={selected === preference}
+                onChange={() => { save.reset(); setDraft(preference); }} />
+              <span>{preferences[preference]}</span>
             </label>
           ))}
-        </fieldset>
-        {save.isError && (
-          <div className="error-message" role="alert">
-            <AlertCircle size={18} aria-hidden="true" />
-            <div><strong>Could not save changes</strong><p>{save.error.message}</p></div>
-          </div>
-        )}
-      </div>
-      <footer className="panel-footer setting-footer">
-        <div className="saved-preference">
-          <p>Saved preference <strong>{preferences[confirmed.motionPreference].label}</strong></p>
-          <p className={save.isSuccess ? 'saved-note' : 'muted'} role="status">
-            {save.isPending ? 'Saving changes…' : save.isSuccess ? 'Changes saved.' : ''}
-          </p>
         </div>
+      </fieldset>
+      <p className="muted">System follows the desktop preference. Reduced turns off interface motion.</p>
+      {settings.isError && <ErrorState message={settings.error.message} />}
+      {save.isError && <ErrorState message={'Could not save changes. ' + save.error.message} />}
+      <div className="motion-save">
+        <p className="saved-preference">Saved preference <strong>{preferences[confirmed.motionPreference]}</strong></p>
+        <p className={save.isSuccess ? 'saved-note' : 'muted'} role="status">
+          {save.isPending ? 'Saving changes…' : save.isSuccess ? 'Changes saved.' : ''}
+        </p>
         <button type="submit" className="button primary-button" disabled={selected === confirmed.motionPreference || save.isPending}>
           {save.isPending ? 'Saving…' : 'Save changes'}
         </button>
-      </footer>
+      </div>
     </form>
   );
 }

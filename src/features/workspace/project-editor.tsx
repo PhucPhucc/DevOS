@@ -4,7 +4,7 @@ import { ExternalLink } from 'lucide-react';
 import type { IpcError } from '../../ipc/settings';
 import { listEditorApps, openEditor, openSavedEditor, type EditorApp, type EditorApps } from '../../ipc/workspace';
 
-type EditorAction =
+export type EditorAction =
   | { kind: 'open' | 'choose' }
   | { kind: 'once' | 'remember'; appId: string };
 
@@ -12,53 +12,55 @@ type EditorFeedback =
   | { outcome: 'chooseApp'; picker: EditorApps }
   | { outcome: 'requested' | 'preferenceNotSaved' };
 
+async function launchEditor(projectId: string, action: EditorAction): Promise<EditorFeedback> {
+  if (action.kind === 'once' || action.kind === 'remember') {
+    const result = await openEditor(projectId, action.appId, action.kind === 'remember');
+    if (result.outcome !== 'chooseApp') return { outcome: result.outcome };
+  }
+  if (action.kind === 'open') {
+    const result = await openSavedEditor(projectId);
+    if (result.outcome !== 'chooseApp') return { outcome: result.outcome };
+  }
+  return { outcome: 'chooseApp', picker: await listEditorApps(projectId) };
+}
+
 export function editorOptions(projectId: string) {
   return mutationOptions<EditorFeedback, IpcError, EditorAction>({
+    networkMode: 'always', retry: false, mutationFn: (action) => launchEditor(projectId, action),
+  });
+}
+
+export function useProjectEditor() {
+  const [choice, setChoice] = useState<{ projectId: string; picker: EditorApps }>();
+  const origin = useRef<HTMLButtonElement>(null);
+  const request = useMutation<EditorFeedback, IpcError, { projectId: string; action: EditorAction }>({
     networkMode: 'always',
     retry: false,
-    mutationFn: async (action) => {
-      if (action.kind === 'once' || action.kind === 'remember') {
-        const result = await openEditor(projectId, action.appId, action.kind === 'remember');
-        if (result.outcome !== 'chooseApp') return { outcome: result.outcome };
+    mutationFn: ({ projectId, action }) => launchEditor(projectId, action),
+    onSuccess: (result, { projectId, action }) => {
+      setChoice(result.outcome === 'chooseApp' ? { projectId, picker: result.picker } : undefined);
+      if (result.outcome !== 'chooseApp' && (action.kind === 'once' || action.kind === 'remember')) {
+        requestAnimationFrame(() => origin.current?.focus({ preventScroll: true }));
       }
-      if (action.kind === 'open') {
-        const result = await openSavedEditor(projectId);
-        if (result.outcome !== 'chooseApp') return { outcome: result.outcome };
-      }
-      return { outcome: 'chooseApp', picker: await listEditorApps(projectId) };
     },
   });
+
+  return { request, choice, origin, clearChoice: () => {
+    setChoice(undefined);
+    request.reset();
+    origin.current?.focus({ preventScroll: true });
+  } };
 }
 
-export function ProjectEditor({ projectId, projectName, canLaunch }: {
-  projectId: string;
-  projectName: string;
-  canLaunch: boolean;
-}) {
-  const [picker, setPicker] = useState<EditorApps>();
-  const launch = useMutation({
-    ...editorOptions(projectId),
-    onSuccess: (result) => setPicker(result.outcome === 'chooseApp' ? result.picker : undefined),
-  });
-
-  return (
-    <EditorLaunchControl projectName={projectName} canLaunch={canLaunch} launch={launch} picker={picker}
-      onAction={launch.mutate} onCancel={() => {
-        launch.reset();
-        setPicker(undefined);
-      }} />
-  );
-}
-
-export function EditorLaunchControl({ projectName, canLaunch, launch, picker, onAction, onCancel }: {
+export function EditorLaunchControl({ projectName, canLaunch, launch, picker, onAction, onCancel, openLabel }: {
   projectName: string;
   canLaunch: boolean;
   launch: Pick<UseMutationResult<EditorFeedback, IpcError, EditorAction>, 'data' | 'error' | 'isPending' | 'variables'>;
   picker?: EditorApps;
-  onAction: (action: EditorAction) => void;
-  onCancel: () => void;
+  onAction: (action: EditorAction, button?: HTMLButtonElement) => void;
+  onCancel?: () => void;
+  openLabel?: string;
 }) {
-  const actions = useRef<HTMLDetailsElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);
   const error = launch.error?.message;
   const feedback = launch.data?.outcome === 'preferenceNotSaved'
@@ -70,20 +72,14 @@ export function EditorLaunchControl({ projectName, canLaunch, launch, picker, on
   return (
     <div className="workspace-editor">
       <div className="workspace-editor-actions">
-        <button ref={openButton} type="button" className="button secondary-button"
-          aria-label={`Open ${projectName} in editor`} disabled={!canLaunch || (launch.isPending && !opening)}
+        <button ref={openButton} type="button" className="button primary-button"
+          aria-label={openLabel ?? `Open ${projectName} in editor`} disabled={!canLaunch || (launch.isPending && !opening)}
           aria-disabled={opening || undefined} aria-busy={opening || undefined}
-          onClick={() => { if (!launch.isPending) onAction({ kind: 'open' }); }}>
+          onClick={(event) => { if (!launch.isPending) onAction({ kind: 'open' }, event.currentTarget); }}>
           <ExternalLink size={16} aria-hidden="true" /> Open in editor
         </button>
-        <details ref={actions}>
-          <summary>Project actions</summary>
-          <button type="button" className="button secondary-button" disabled={launch.isPending || !canLaunch}
-            onClick={() => {
-              if (actions.current) actions.current.open = false;
-              onAction({ kind: 'choose' });
-            }}>Change editor</button>
-        </details>
+        <button type="button" className="button secondary-button" disabled={launch.isPending || !canLaunch}
+          onClick={(event) => onAction({ kind: 'choose' }, event.currentTarget)}>Change editor…</button>
       </div>
       {loadingApps && !picker && <p role="status">Loading applications…</p>}
       {feedback && !picker && <p role="alert">{feedback}</p>}
@@ -91,7 +87,7 @@ export function EditorLaunchControl({ projectName, canLaunch, launch, picker, on
         <EditorPicker picker={picker} projectName={projectName} pending={launch.isPending} error={error}
           onChoose={(kind, appId) => onAction({ kind, appId })}
           onCancel={() => {
-            onCancel();
+            onCancel?.();
             openButton.current?.focus();
           }} />
       )}

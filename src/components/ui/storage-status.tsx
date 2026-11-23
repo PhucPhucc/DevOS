@@ -9,13 +9,14 @@ const indicators = {
   error: AlertCircle,
 };
 
-export function StorageStatus({ feedback }: { feedback: StorageFeedback }) {
+export function StorageStatus({ feedback, compact = false }: { feedback: StorageFeedback; compact?: boolean }) {
   const Icon = indicators[feedback.status];
 
   return (
-    <div className="storage-status" data-status={feedback.status} role="status">
-      <span className="status-title"><Icon size={15} aria-hidden="true" />{feedback.title}</span>
-      <p className="muted">{feedback.detail}</p>
+    <div className="storage-status" data-status={feedback.status} data-compact={compact || undefined}
+      role="status" title={compact ? feedback.detail : undefined}>
+      <span className="status-title"><Icon size={compact ? 13 : 15} aria-hidden="true" />{compact && 'Storage: '}{feedback.title}</span>
+      <p className={compact ? 'sr-only' : 'muted'}>{feedback.detail}</p>
     </div>
   );
 }

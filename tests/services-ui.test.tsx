@@ -155,6 +155,10 @@ test('projects lead the list and exact-port search exposes collapsed matches wit
   expect(markup).toContain('Socket UID unavailable');
   expect(markup).toContain('Technical details');
   expect(markup).toContain('Socket inode');
+  expect(markup).toContain('<th scope="col">Reachability</th>');
+  expect(markup).toContain('aria-current="true"><span class="tabular">Port 8443');
+  expect(markup.match(/<aside class="inspector-pane"/g)).toHaveLength(1);
+  expect(markup).not.toContain('service-port-details');
   expect(markup).not.toContain('old-port-process');
   expect(markup.match(/<details class="services-group">/g)).toHaveLength(2);
   expect(markup).toContain('docker-proxy');
@@ -164,6 +168,7 @@ test('projects lead the list and exact-port search exposes collapsed matches wit
   expect(matching).toContain('<details class="services-group" open="">');
   expect(matching).toContain('1 matching socket');
   expect(matching).toContain('Port 3000');
+  expect(matching).toContain('aria-current="true"><span class="tabular">Port 3000');
   expect(matching).not.toContain('Port 8443');
   expect(render('300')).toContain('No listening sockets on that port');
 });
@@ -186,6 +191,28 @@ test('empty, partial and unavailable reads stay distinct and failed samples pres
   expect(markup).toContain('Stale · Listener data unavailable');
   expect(markup).toContain(`dateTime="${stamp}"`);
   expect(markup).not.toContain('No listening ports in the last sample');
+});
+
+test('an empty exact-port result preserves unknown coverage and invalid input', () => {
+  const render = (search: string) => renderToStaticMarkup(<ServicesScreen
+    endpoints={{ ...emptyFeed, active: true }} owners={emptyFeed} refresh={async () => {}} search={search} />);
+  expect(render('3000')).toContain('No verified matches to display');
+  expect(render('3000')).not.toContain('0 matching sockets');
+  expect(render('3000')).not.toContain('No listening sockets on that port');
+  const invalid = render('65536');
+  expect(invalid).toContain('Enter a port from 1 to 65535.');
+  expect(invalid).toContain('aria-invalid="true"');
+  expect(invalid).toContain('aria-describedby="port-search-status"');
+  expect(invalid).toContain('id="port-search-status" class="sr-only" role="status"');
+});
+
+test('in-flight automatic listener and process reads leave manual refresh idle', () => {
+  const markup = renderToStaticMarkup(<ServicesScreen endpoints={{ ...emptyFeed, active: true, fetching: true }}
+    owners={{ ...emptyFeed, active: true, fetching: true }} refresh={async () => {}} />);
+  expect(markup).toContain('data-workbench-refresh');
+  expect(markup).toContain('aria-keyshortcuts="Control+r"');
+  expect(markup).not.toContain('data-refreshing');
+  expect(markup).not.toContain('aria-busy');
 });
 
 test('the endpoint cache preserves its last usable sample through a typed read failure', async () => {

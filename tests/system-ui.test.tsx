@@ -224,17 +224,52 @@ test('failed reads leave independent last verified values and history is bounded
   monitor.setAttention('hidden');
 });
 
-test('the same chart, value and status slots exist for loading, sampling and unavailable states', () => {
-  const snapshot = { sampledAt: new Date(start).toISOString(), cpu: warming, memory: denied };
-  for (const data of [{ ...emptyMonitor, active: true, fetching: true }, {
-    ...emptyMonitor, active: true, snapshot,
-  }]) {
+test('the same chart, value, timestamp and status slots exist across 14 telemetry states', () => {
+  const sampledAt = new Date(start).toISOString();
+  const active = { ...emptyMonitor, active: true, now: start };
+  const current = { ...active, snapshot: { sampledAt, cpu, memory },
+    cpu: { sampledAt, reading: cpu }, memory: { sampledAt, reading: memory } };
+  const warmingSnapshot = { sampledAt, cpu: warming, memory: denied };
+  const failure = { code: 'TIMEOUT', message: 'System sample timed out.', retryable: true } as const;
+  const cases: { data: MonitorData; message: string; unknown?: number }[] = [
+    { data: emptyMonitor, message: 'Paused', unknown: 2 },
+    { data: active, message: 'Waiting for a fresh sample', unknown: 2 },
+    { data: { ...active, fetching: true }, message: 'Waiting for a fresh sample', unknown: 2 },
+    { data: { ...active, snapshot: { ...warmingSnapshot, memory }, memory: current.memory }, message: 'Sampling CPU', unknown: 1 },
+    { data: { ...active, snapshot: warmingSnapshot }, message: 'Permission denied.', unknown: 2 },
+    { data: { ...active, snapshot: { sampledAt, cpu, memory: denied }, cpu: current.cpu }, message: 'Permission denied.', unknown: 1 },
+    { data: current, message: 'Current sample', unknown: 0 },
+    { data: { ...current, fetching: true }, message: 'Current sample' },
+    { data: { ...current, active: false }, message: 'Stale · Paused' },
+    { data: { ...current, awaitingFresh: true }, message: 'Stale · Waiting for a fresh sample' },
+    { data: { ...current, now: start + 12_001 }, message: 'Stale · Waiting for a fresh sample' },
+    { data: { ...current, snapshot: { sampledAt, cpu, memory: denied } }, message: 'Stale · Permission denied.' },
+    { data: { ...active, failure }, message: failure.message, unknown: 2 },
+    { data: { ...current, failure }, message: 'Stale · ' + failure.message },
+  ];
+  for (const { data, message, unknown } of cases) {
     const markup = renderToStaticMarkup(<SystemScreen data={data} refresh={async () => {}} />);
     expect(markup.match(/class="metric-chart"/g)).toHaveLength(2);
     expect(markup.match(/class="metric-value"/g)).toHaveLength(2);
     expect(markup.match(/class="metric-time muted"/g)).toHaveLength(2);
-    expect(markup.match(/>Unknown</g)).toHaveLength(2);
-    expect(markup).toContain(data.snapshot ? 'Sampling CPU' : 'Waiting for a fresh sample');
-    if (data.snapshot) expect(markup).toContain('Permission denied.');
+    expect(markup.match(/class="metric-status"/g)).toHaveLength(2);
+    if (unknown !== undefined) expect(markup.match(/>Unknown</g) ?? []).toHaveLength(unknown);
+    expect(markup).toContain(message);
   }
+});
+
+test('chart fills have separate closed paths when a reading is missing or marked discontinuous', () => {
+  const history = [
+    { sampledAt: 'a', cpuPercent: 12, memoryPercent: 25, gapBefore: false },
+    { sampledAt: 'b', cpuPercent: null, memoryPercent: 30, gapBefore: false },
+    { sampledAt: 'c', cpuPercent: 34, memoryPercent: 35, gapBefore: true },
+    { sampledAt: 'd', cpuPercent: 56, memoryPercent: 40, gapBefore: false },
+  ];
+  const markup = renderToStaticMarkup(<SystemScreen
+    data={{ ...emptyMonitor, active: true, history }} refresh={async () => {}} cadence="Live · 2s" />);
+  const fills = [...markup.matchAll(/class="metric-chart-area" d="([^"]+)"/g)].map(([, path]) => path);
+  expect(fills).toHaveLength(2);
+  expect(fills.every((path) => path.match(/Z/g)?.length === 2)).toBe(true);
+  expect(markup).toContain('Live · 2s');
+  expect(markup).not.toContain('aria-busy');
 });

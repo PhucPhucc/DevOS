@@ -4,7 +4,7 @@ Your development environment, under control.
 DevOS is a local-first Linux desktop application for developer workspaces and local system operations. The roadmap covers project discovery, Git status, localhost services, system monitoring, containers and Linux controls.
 
 ## Status
-Workspace supports manual folder registration, manifest detection by filename, unregistering projects, on-demand Git status, and native editor launch. The first operational milestone is v0.1, which also calls for listening ports and CPU and memory. See the [Workspace checkpoint](docs/modules/02-workspace.md) and [Foundation release gate](docs/modules/00-foundation.md).
+The v0.1 workbench opens to Overview with registered projects, listening socket counts, CPU and RAM, and settings storage readiness. Workspace supports manual folder registration, manifest detection by filename, unregistering projects, on-demand Git status, and native editor launch. See [Overview](docs/modules/01-overview.md) and the [Workspace checkpoint](docs/modules/02-workspace.md).
 
 The [roadmap](docs/ROADMAP.md) defers bounded project discovery and favorites beyond Phase 1.
 

@@ -6,7 +6,9 @@ Phase 0 is implemented. The optimized build and Niri Wayland results are recorde
 Tauri shell, design tokens, Foundation storage status, Settings motion preference, embedded SQLite migrations, typed IPC, and window-scoped capabilities.
 
 ## UX
-Foundation shows storage readiness. Settings offers `system` and `reduced`, reports the save state, and keeps the last confirmed preference visible and in effect after a failed write. Keyboard users can navigate the sidebar, open the in-app command palette with `Ctrl+K`, select a preference, and save it.
+The Overview now includes the settings-storage readiness introduced in Foundation. Settings groups Appearance, Storage, and Shortcuts. The Motion preference uses a segmented `system` and `reduced` control with an explicit save. The last confirmed preference stays visible and in effect after a failed write. See [Overview](01-overview.md).
+
+`Ctrl+K` opens Navigation, Quick Actions, and any Projects already in the renderer cache. Selecting a cached project opens its Workspace inspector. Register Project uses the existing folder chooser and refresh commands invoke the active view's refresh action.
 
 ## Native contract
 The local `main` webview can invoke `get_capabilities`, `get_settings`, and `update_settings`. `get_capabilities` reports only settings-storage readiness. See [Architecture](../ARCHITECTURE.md#ipc-contract) for the DTOs and error codes.

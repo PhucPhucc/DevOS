@@ -6,7 +6,9 @@ Status: Phase 2 checkpoint 2b-1 accepted. System keeps the two-second focused ca
 CPU/RAM first; later disk, network, sensors and read-only process inventory; sample only as needed.
 
 ## UX
-System shows aggregate CPU and used, available, and total RAM. Each card has fixed space for its value, feedback, UTC timestamp, and hand-drawn SVG history. The initial CPU read displays **Sampling CPU**. A failed read preserves the previous verified value and timestamp with a **Stale** label, or shows **Unknown** if a verified value is absent. Missing samples leave gaps in the charts.
+System places aggregate CPU and used, available, and total RAM above two SVG history panes. The panes sit side by side at a viewport of 1024px or wider and stack at smaller widths. Each pane has a 0–100% scale and a 28px status footer. The toolbar shows the sampling cadence and `Ctrl+R` requests a refresh through the existing scheduler.
+
+The initial CPU read displays **Sampling CPU**. A failed read keeps the previous verified value and UTC timestamp with a **Stale** label, or shows **Unknown** if no verified value exists. Missing or interrupted samples break both the chart line and its filled area.
 
 ## Native contract
 `get_system_snapshot({})` returns `sampledAt` in UTC, CPU usage in percent with its interval in milliseconds, and RAM in bytes. CPU and RAM have independent status and nullable values with typed issues. Tauri grants `allow-get-system-snapshot` to the local `main` webview. Rust accepts only an empty object. Process inventory is planned for a later phase.
@@ -55,6 +57,14 @@ Three separate isolated XDG profiles ran the optimized build on the real Niri se
 - **WebKit hidden** · CPU **0.05% (0.05–0.20%)**, memory **223.76 MiB (223.47–223.90)**, **0 starts/min (0–0)**.
 
 The measured focused cost is accepted to retain the two-second cadence. The earlier roughly 1% figure was an estimate. In two additional focused process-accounting slices inside the repeats, the WebKit web process used 0.67–0.92% of one core, DevOS used 0.33%, and the WebKit network process recorded zero CPU ticks. The trace identifies layout, paint, and compositing during visible updates, alongside the React and SVG work. The single profiling pass ended here.
+
+## Desktop workbench Slice 4 verification
+
+Renderer tests verified fixed value, timestamp, status, and history slots across 14 telemetry states. They also verified separate SVG area paths across missing and interrupted samples. The optimized Fedora 44 Niri Wayland build displayed two chart columns at 1280×800 and stacked them at 900×600 and 640×460. A test-only RAM read denial kept the last verified reading and chart geometry. The smallest viewport used a test-process geometry override.
+
+The same smoke test exercised the command palette before and after loading the Workspace cache, project registration through a test folder-picker substitute, selection of the cached project in its inspector, toolbar refresh, and Reduced Motion persistence across restart.
+
+The active-session CPU trials lost focus and were discarded. In nested Niri at 1000×650, two focused 12-second samples per build included DevOS and its WebKit subprocesses. The new telemetry view used 1.25% and 1.33% of one core. The previous telemetry view used 1.41% and 1.58% under the same conditions. The small sample covers this setup and viewport.
 
 ## Out of scope
 GPU tuning, arbitrary termination. Do not implement later-phase behavior without approval.

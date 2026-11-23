@@ -3,7 +3,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MutationObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { GitSample } from '../src/features/workspace/project-git-status';
-import { workspaceMutationOptions, workspaceProjects } from '../src/features/workspace/workspace-data';
+import { workspaceMutationOptions, workspaceProjects, workspaceSelection } from '../src/features/workspace/workspace-data';
 import { WorkspacePage } from '../src/features/workspace/workspace-page';
 import type { IpcError } from '../src/ipc/settings';
 import type { Project, RemoveResult } from '../src/ipc/workspace';
@@ -17,13 +17,41 @@ const project: Project = {
   manifests: ['Cargo.toml'],
 };
 
-function renderWorkspace(client: QueryClient) {
+function renderWorkspace(client: QueryClient, selectedProjectId?: string) {
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <WorkspacePage />
+      <WorkspacePage selectedProjectId={selectedProjectId} />
     </QueryClientProvider>,
   );
 }
+
+test('opening a cached project selects only that registered project in the inspector', () => {
+  const client = new QueryClient();
+  const second = { ...project, id: '496fff6d-cf23-4f6c-9ec6-0e2008750002', name: 'second', canonicalPath: '/tmp/projects/second' };
+  client.setQueryData(workspaceProjects.queryKey, { projects: [project, second] });
+  const markup = renderWorkspace(client, second.id);
+  expect(markup).toContain('aria-label="second" aria-current="true"');
+  expect(markup).toContain('aria-label="Project details for second"');
+  expect(markup).toContain('aria-label="Open second in editor"');
+  expect(markup).toContain('aria-label="Open example in editor"');
+  expect(markup).toContain('aria-label="Check Git status for second"');
+  expect(markup).not.toContain('aria-label="Check Git status for example"');
+  expect(renderWorkspace(client)).toContain('aria-label="Project details for example"');
+  expect(renderWorkspace(client, 'unknown')).toContain('This project is no longer registered.');
+});
+
+test('filtering uses name, canonical path and manifests and selects the first visible result as needed', () => {
+  const second: Project = { ...project, id: 'second', name: 'Frontend', canonicalPath: '/tmp/mirrors/ui', manifests: ['package.json'] };
+  const third: Project = { ...project, id: 'third', name: 'Tools', canonicalPath: '/tmp/tools', manifests: null };
+  const projects = [project, second, third];
+  expect(workspaceSelection(projects, '', second.id).selected).toEqual(second);
+  for (const filter of [' frontend ', '/mirrors/UI', 'PACKAGE.JSON']) {
+    expect(workspaceSelection(projects, filter, project.id)).toEqual({ visible: [second], selected: second });
+  }
+  expect(workspaceSelection(projects, 'tmp', third.id)).toEqual({ visible: projects, selected: third });
+  expect(workspaceSelection(projects, 'missing', second.id)).toEqual({ visible: [], selected: undefined });
+  expect(workspaceSelection(projects, '', 'removed').selected).toEqual(project);
+});
 
 test('an empty registry shows the folder registration action and empty state', () => {
   const client = new QueryClient();

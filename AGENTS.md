@@ -1,7 +1,7 @@
 # DevOS — Agent instructions
 
 ## Mission and authority
-Build a Linux-first desktop control center for developer workspaces and local system operations. Read README and docs/VISION.md, PRD.md, ROADMAP.md, ARCHITECTURE.md, DESIGN_SYSTEM.md, DATABASE.md, SECURITY.md, PERMISSIONS.md, LINUX_INTEGRATION.md and PROCESS_MANAGEMENT.md before coding. Read the relevant module specification. These documents describe planned behavior, not implemented features. Ask before changing approved stack, scope, security boundaries or data contracts. Security restrictions override feature convenience.
+Build a Linux-first desktop control center for developer workspaces and local system operations. Read README and docs/VISION.md, PRD.md, ROADMAP.md, ARCHITECTURE.md, DESIGN_SYSTEM.md, DATABASE.md, SECURITY.md, PERMISSIONS.md, LINUX_INTEGRATION.md and PROCESS_MANAGEMENT.md before coding. Read [docs/DESKTOP_UI_GUIDELINES.md](docs/DESKTOP_UI_GUIDELINES.md) before coding UI. Read the relevant module specification. These documents describe planned behavior, not implemented features. Ask before changing approved stack, scope, security boundaries or data contracts. Security restrictions override feature convenience.
 
 ## Approved stack
 Tauri 2; Rust native backend; React/Vite/TypeScript; Bun for frontend tooling, Cargo for Rust; Tailwind CSS, shadcn/ui, Motion (sparingly), TanStack Router and Query, Zustand for ephemeral UI state; SQLite via SQLx. Fedora first. No HTTP backend, cloud account, telemetry or mandatory network access.

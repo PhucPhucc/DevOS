@@ -1,4 +1,4 @@
-import { useMutation } from '@tanstack/react-query';
+import { skipToken, useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { GitBranch } from 'lucide-react';
 import type { IpcError } from '../../ipc/settings';
 import { getGitStatus, type GitStatus, type GitUnavailableReason } from '../../ipc/workspace';
@@ -23,8 +23,8 @@ export function GitSample({ sample }: { sample: GitStatus }) {
         <p className="workspace-root-state">{unavailable[sample.reason]}</p>
       ) : (
         <>
-          <p>{sample.detached ? 'Detached HEAD' : sample.branch ?? 'Branch unknown'}{sample.unborn && ' · No commits yet'}</p>
-          <dl className="workspace-git-counts muted">
+          <dl className="workspace-git-counts tabular">
+            <div className="workspace-git-branch"><dt>Branch</dt><dd>{sample.detached ? 'Detached HEAD' : sample.branch ?? 'Branch unknown'}{sample.unborn && ' · No commits yet'}</dd></div>
             <div><dt>Staged</dt><dd>{sample.staged}</dd></div>
             <div><dt>Unstaged</dt><dd>{sample.unstaged}</dd></div>
             <div><dt>Untracked</dt><dd>{sample.untracked}</dd></div>
@@ -32,11 +32,11 @@ export function GitSample({ sample }: { sample: GitStatus }) {
             <div><dt>Ahead</dt><dd>{sample.ahead ?? 'Unknown'}</dd></div>
             <div><dt>Behind</dt><dd>{sample.behind ?? 'Unknown'}</dd></div>
           </dl>
-          {sample.excludedPaths > 0 && (
+          {sample.excludedPaths > 0 ? (
             <p className="muted">
-              {sample.excludedPaths === 1 ? '1 tracked environment path excluded' : `${sample.excludedPaths} tracked environment paths excluded`} from these counts.
+              {sample.excludedPaths === 1 ? '1 tracked environment path excluded' : `${sample.excludedPaths} tracked environment paths excluded`} from these counts (<code>.env</code>, <code>.env.*</code>).
             </p>
-          )}
+          ) : <p className="muted"><code>.env</code> and <code>.env.*</code> paths are excluded from these counts.</p>}
         </>
       )}
       <p className="muted">Sampled <time dateTime={sample.sampledAt} title={sample.sampledAt}>
@@ -47,22 +47,30 @@ export function GitSample({ sample }: { sample: GitStatus }) {
 }
 
 export function ProjectGitStatus({ projectId, projectName }: { projectId: string; projectName: string }) {
+  const client = useQueryClient();
+  const key = ['workspace', 'git', projectId] as const;
+  const { data } = useQuery<GitStatus>({ queryKey: key, queryFn: skipToken });
+  const pending = useIsMutating({ mutationKey: key, exact: true }) > 0;
   const sample = useMutation<GitStatus, IpcError, string>({
+    mutationKey: key,
     mutationFn: getGitStatus,
     networkMode: 'always',
     retry: false,
+    onSuccess: (result) => { client.setQueryData(key, result); },
   });
-  const label = sample.data ? 'Refresh Git status' : 'Check Git status';
+  const label = data ? 'Refresh Git status' : 'Check Git status';
 
   return (
     <div className="workspace-git">
       <button type="button" className="button secondary-button" aria-label={`${label} for ${projectName}`}
-        disabled={sample.isPending} onClick={() => sample.mutate(projectId)}>
+        disabled={pending} onClick={() => {
+          if (!client.isMutating({ mutationKey: key, exact: true })) sample.mutate(projectId);
+        }}>
         <GitBranch size={16} aria-hidden="true" /> {label}
       </button>
       <div role="status">
-        {sample.isPending && <p>Checking Git status…</p>}
-        {sample.data && <GitSample sample={sample.data} />}
+        {pending && <p>Checking Git status…</p>}
+        {data && <GitSample sample={data} />}
       </div>
       {sample.isError && <p role="alert">{sample.error.message}</p>}
     </div>

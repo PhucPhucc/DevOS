@@ -1,7 +1,7 @@
-import { Activity, Folder, Layers, Network, Settings } from 'lucide-react';
+import { Activity, Folder, LayoutDashboard, Network, Settings } from 'lucide-react';
 
 export const routes = [
-  { to: '/', label: 'Foundation', icon: Layers },
+  { to: '/', label: 'Overview', icon: LayoutDashboard },
   { to: '/workspace', label: 'Workspace', icon: Folder },
   { to: '/services', label: 'Services', icon: Network },
   { to: '/system', label: 'System', icon: Activity },
@@ -9,3 +9,7 @@ export const routes = [
 ] as const;
 
 export type AppRoute = (typeof routes)[number]['to'];
+
+export function usesSystemMonitor(path: string) {
+  return path === '/' || path === '/system';
+}
