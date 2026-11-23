@@ -19,12 +19,13 @@ docs/
 Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Workspace Git status uses Gitoxide in a Landlock-confined worker. Prefer sysinfo/procfs for metrics, Bollard for Docker, and zbus for D-Bus. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
 ## IPC contract
 
-The build manifest declares the Settings, Workspace, and System commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields. See [Workspace](modules/02-workspace.md#native-contract) for the registry and Git status contracts.
+The build manifest declares the Settings, Workspace, System, and Services commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields. See [Workspace](modules/02-workspace.md#native-contract) for the registry and Git status contracts.
 
 - `get_capabilities({})` returns a one-element tuple containing the readiness of settings storage. Distribution and desktop session hints are outside this contract.
 - `get_settings({})` returns the effective motion preference. A fresh store returns `system` and a null `updatedAt`.
 - `update_settings({ motionPreference })` accepts `system` or `reduced`. It returns the committed `SettingsDto` after the transaction completes.
 - `get_system_snapshot({})` returns independently typed CPU and RAM readings with a UTC sample timestamp. See [System Monitor](modules/04-system.md#native-contract).
+- `list_listeners({})` and `get_listener_counts({})` share bounded socket-table reads. `get_listener_processes({})` samples process attribution separately while Services is active. See [Localhost & Services](modules/03-services.md#native-contract).
 
 ```ts
 type MotionPreference = 'system' | 'reduced';
@@ -49,7 +50,7 @@ type IpcError = {
 
 `updatedAt` is a UTC ISO 8601 timestamp on saved values. The renderer normalizes unexpected transport rejections to a safe `INTERNAL` error. Production loads `tauri://localhost` and permits only the `ipc:` scheme in `connect-src`. Development uses the exact loopback Vite origin with its own CSP. The native navigation policy also rejects new windows.
 
-Listener and owned-service DTOs are planned. The planned service events include service ID, run ID, sequence, timestamp and a bounded payload. Callers reconcile state after reconnecting.
+The planned owned-service events include service ID, run ID, sequence, timestamp and a bounded payload. Callers reconcile state after reconnecting.
 ## State
 TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. A Rust supervisor will own live processes in a later phase.
 ## Testing

@@ -1,5 +1,6 @@
 import { createHashHistory, createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
 import { FoundationPage } from '../features/foundation/foundation-page';
+import { ServicesPage } from '../features/services/services-page';
 import { SettingsPage } from '../features/settings/settings-page';
 import { SystemPage } from '../features/system/system-page';
 import { WorkspacePage } from '../features/workspace/workspace-page';
@@ -10,10 +11,11 @@ const foundation = createRoute({ getParentRoute: () => root, path: '/', componen
 const settings = createRoute({ getParentRoute: () => root, path: '/settings', component: SettingsPage });
 const workspace = createRoute({ getParentRoute: () => root, path: '/workspace', component: WorkspacePage });
 const system = createRoute({ getParentRoute: () => root, path: '/system', component: SystemPage });
+const services = createRoute({ getParentRoute: () => root, path: '/services', component: ServicesPage });
 
 export const router = createRouter({
   history: createHashHistory(),
-  routeTree: root.addChildren([foundation, workspace, system, settings]),
+  routeTree: root.addChildren([foundation, workspace, services, system, settings]),
 });
 
 declare module '@tanstack/react-router' {

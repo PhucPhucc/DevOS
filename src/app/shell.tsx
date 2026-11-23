@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Link, Outlet, useRouter, useRouterState } from '@tanstack/react-router';
 import { Terminal } from 'lucide-react';
+import { ListenerProvider } from '../features/services/listener-provider';
 import { SettingsProvider, useSettingsStorage } from '../features/settings/settings-storage';
 import { SystemMonitorProvider } from '../features/system/system-provider';
 import { CommandPalette } from './command-palette';
@@ -49,9 +50,11 @@ function ShellLayout() {
         </header>
         <main id="main-content" ref={main} className="main-content" tabIndex={-1}>
           <SystemMonitorProvider requested={path === '/system'}>
-            <div className="route-content" key={path}>
-              <Outlet />
-            </div>
+            <ListenerProvider requested={path === '/services'}>
+              <div className="route-content" key={path}>
+                <Outlet />
+              </div>
+            </ListenerProvider>
           </SystemMonitorProvider>
         </main>
       </div>

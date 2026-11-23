@@ -350,3 +350,59 @@ kbd {
 .metric-footer { margin-top: var(--space-3); border-top: 1px solid var(--color-border); padding-top: var(--space-2); }
 .metric-status { min-block-size: 3em; font-weight: 600; }
 .metric-status[data-stale='true'] { color: var(--color-warning); }
+
+.route-content:has(> .services-panel) { animation: none; }
+
+.services-panel { min-width: 0; }
+.services-panel-heading, .services-status, .services-issues { padding-inline: var(--space-4); }
+.services-panel-heading { padding-block: var(--space-4); }
+.services-panel-heading p { margin-top: var(--space-1); font-size: 13px; }
+
+.services-status {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  padding-block: var(--space-2);
+  border-block: 1px solid var(--color-border);
+}
+
+.services-state {
+  block-size: 3.9em;
+  overflow: auto;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.services-time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.services-issues {
+  block-size: 4.8rem;
+  overflow: auto;
+  padding-block: var(--space-2);
+  font-size: 12px;
+}
+
+.services-table-scroll {
+  block-size: clamp(13rem, 42vh, 28rem);
+  overflow: auto;
+  border-top: 1px solid var(--color-border);
+  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
+  scrollbar-gutter: stable;
+}
+
+.services-table { width: 100%; min-width: 580px; table-layout: fixed; border-spacing: 0; }
+.services-table col:nth-child(1) { width: 14%; }
+.services-table col:nth-child(2) { width: 32%; }
+.services-table col:nth-child(3) { width: 10%; }
+.services-table col:nth-child(4) { width: 16%; }
+.services-table col:nth-child(5) { width: 28%; }
+.services-table th, .services-table td {
+  padding: var(--space-2) var(--space-3);
+  vertical-align: top;
+  text-align: start;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--color-border);
+}
+.services-table th { position: sticky; top: 0; background: var(--color-surface); }
+.services-table small { display: block; font-size: 12px; }
+.services-table .services-empty { text-align: center; padding-block: var(--space-5); }
+.socket-address { font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }

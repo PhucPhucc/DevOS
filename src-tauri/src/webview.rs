@@ -5,7 +5,7 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
 };
 
-use crate::metrics::Metrics;
+use crate::{listeners::Listeners, metrics::Metrics};
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
 const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -30,14 +30,22 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         })
         .build()?;
 
-    if let Some(metrics) = app.try_state::<Metrics>() {
-        let metrics = metrics.inner().clone();
-        window.on_window_event(move |event| {
-            if matches!(event, WindowEvent::Focused(false)) {
+    let metrics = app
+        .try_state::<Metrics>()
+        .map(|state| state.inner().clone());
+    let listeners = app
+        .try_state::<Listeners>()
+        .map(|state| state.inner().clone());
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Focused(false)) {
+            if let Some(metrics) = &metrics {
                 metrics.mark_inactive();
             }
-        });
-    }
+            if let Some(listeners) = &listeners {
+                listeners.mark_inactive();
+            }
+        }
+    });
 
     async_runtime::spawn(async move {
         let _ = tokio::time::timeout(MAIN_WINDOW_LOAD_TIMEOUT, page_load.recv()).await;

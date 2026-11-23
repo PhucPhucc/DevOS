@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "devos-main",
-  "description": "Settings, Workspace and System IPC for the local main webview",
+  "description": "Settings, Workspace, System and Services IPC for the local main webview",
   "local": true,
   "webviews": ["main"],
   "permissions": [
@@ -16,6 +16,9 @@
     "allow-open-editor-once",
     "allow-open-editor-and-remember",
     "allow-open-saved-editor",
-    "allow-get-system-snapshot"
+    "allow-get-system-snapshot",
+    "allow-list-listeners",
+    "allow-get-listener-counts",
+    "allow-get-listener-processes"
   ]
 }

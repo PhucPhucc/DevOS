@@ -128,6 +128,9 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
     for (cmd, body) in [
         ("get_capabilities", json!({})),
         ("get_system_snapshot", json!({})),
+        ("list_listeners", json!({})),
+        ("get_listener_counts", json!({})),
+        ("get_listener_processes", json!({})),
         ("get_settings", json!({})),
         ("update_settings", json!({"motionPreference": "reduced"})),
         ("register_project", json!({})),
@@ -158,6 +161,43 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
     }
     assert!(invoke(&main, "plugin:event|listen", APP_ORIGIN, json!({})).is_err());
     assert!(invoke(&main, "plugin:dialog|open", APP_ORIGIN, json!({})).is_err());
+}
+
+#[test]
+fn listener_commands_reject_unexpected_fields_and_counts_are_a_distinct_response() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    for command in [
+        "list_listeners",
+        "get_listener_counts",
+        "get_listener_processes",
+    ] {
+        for body in [
+            json!({"path": "/proc"}),
+            json!({"command": "ss"}),
+            json!({"includeOwners": true}),
+            json!([]),
+        ] {
+            assert_eq!(
+                invoke(&main, command, APP_ORIGIN, body).unwrap_err()["code"],
+                "INVALID_INPUT"
+            );
+        }
+    }
+
+    let inventory = invoke(&main, "list_listeners", APP_ORIGIN, json!({})).unwrap();
+    let counts = invoke(&main, "get_listener_counts", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(inventory["tables"], counts["tables"]);
+    assert_eq!(inventory["sampledAt"], counts["sampledAt"]);
+    assert!(inventory["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert!(inventory["listeners"].is_array());
+    assert!(counts.get("listeners").is_none());
+    assert!(counts.get("processes").is_none());
+    assert_eq!(
+        invoke(&main, "get_listener_processes", APP_ORIGIN, json!({})).unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
 }
 
 #[test]

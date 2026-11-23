@@ -13,6 +13,9 @@ fn main() {
         "open_editor_and_remember",
         "open_saved_editor",
         "get_system_snapshot",
+        "list_listeners",
+        "get_listener_counts",
+        "get_listener_processes",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

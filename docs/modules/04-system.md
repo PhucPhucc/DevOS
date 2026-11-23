@@ -16,6 +16,8 @@ Rust reads the aggregate line from `/proc/stat` and `MemTotal` and `MemAvailable
 
 The shell owns one scheduler and one TanStack Query cache entry. The System route samples about every two seconds while the webview is visible and focused. Pausing clears scheduled work, and results arriving from the previous active interval are discarded. The cache retains up to 60 history points in memory.
 
+A visible DevOS window pauses when another app has focus. Slower sampling, for example every ten seconds while visible but unfocused, is an alternative to evaluate after real use.
+
 ## Acceptance criteria
 Units and timestamps correct; first CPU sample handled; unavailable sensors not zero; bounded history. Add adapter fixtures, success and failure tests; demonstrate a Fedora smoke test where possible. Document actual results.
 

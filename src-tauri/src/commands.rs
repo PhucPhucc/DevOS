@@ -1,3 +1,4 @@
+mod listeners;
 mod workspace;
 
 use std::io::ErrorKind;
@@ -109,6 +110,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .manage(workspace::ProjectDialogs::default())
         .manage(Metrics::default())
+        .manage(crate::listeners::Listeners::default())
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             get_settings,
@@ -121,7 +123,10 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             editor::open_editor_once,
             editor::open_editor_and_remember,
             editor::open_saved_editor,
-            get_system_snapshot
+            get_system_snapshot,
+            listeners::list_listeners,
+            listeners::get_listener_counts,
+            listeners::get_listener_processes
         ])
 }
 

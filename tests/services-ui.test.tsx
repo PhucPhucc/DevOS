@@ -1,0 +1,191 @@
+import { expect, test } from 'bun:test';
+import { QueryClient } from '@tanstack/react-query';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { bindWindowAttention } from '../src/app/window-attention';
+import {
+  emptyFeed, listenerKey, ListenerMonitor, processKey, type Feed,
+} from '../src/features/services/listener-monitor';
+import { ServicesScreen } from '../src/features/services/services-page';
+import type { ListenerRow, ListenerSnapshot, ProcessSnapshot } from '../src/ipc/listeners';
+
+const stamp = '2026-11-23T00:00:00.000Z';
+const sources = ['tcp4', 'tcp6', 'udp4', 'udp6'] as const;
+const socket: ListenerRow = {
+  id: 'tcp6:41::::8443', protocol: 'tcp', addressFamily: 'ipv6', localAddress: '::',
+  localPort: 8443, isWildcard: true, ownerUid: 1000, ownerIssue: null, socketIdentityIssue: null,
+};
+
+function inventory(listeners: ListenerRow[] = [socket], sampledAt = stamp): ListenerSnapshot {
+  return {
+    sampledAt, listeners, issues: [],
+    tables: sources.map((source) => ({
+      source, status: 'complete', observedCount: source === 'tcp6' ? listeners.length : 0,
+    })),
+  };
+}
+
+function ready<T>(latest: T): Feed<T> {
+  return { ...emptyFeed, active: true, latest, lastUsable: latest };
+}
+
+function fakeClock() {
+  let elapsed = 0;
+  const timers = new Map<() => void, number>();
+  return {
+    elapsed: () => elapsed,
+    schedule(task: () => void, delay: number) {
+      timers.set(task, elapsed + delay);
+      return () => { timers.delete(task); };
+    },
+    step(ms: number) {
+      elapsed += ms;
+      for (const [task, due] of timers) {
+        if (due > elapsed) continue;
+        timers.delete(task);
+        task();
+      }
+    },
+    pending: () => timers.size,
+  };
+}
+
+async function settle() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+test('visible and focused Services schedules endpoints and process attribution independently', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const calls: { endpoints: number[]; owners: number[] } = { endpoints: [], owners: [] };
+  const monitor = new ListenerMonitor(client, {
+    endpoints: async () => {
+      calls.endpoints.push(time.elapsed());
+      return inventory([socket], new Date(time.elapsed()).toISOString());
+    },
+    owners: async () => {
+      calls.owners.push(time.elapsed());
+      return { sampledAt: new Date(time.elapsed()).toISOString(), processes: [], issues: [] };
+    },
+  }, time);
+  const webview = new EventTarget() as Window;
+  const document = Object.assign(new EventTarget(), { visibilityState: 'hidden', hasFocus: () => true }) as Document;
+  const unbind = bindWindowAttention(monitor, document, webview);
+
+  time.step(8_000);
+  expect(calls).toEqual({ endpoints: [], owners: [] });
+  Object.assign(document, { visibilityState: 'visible' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  time.step(0);
+  const first = monitor.refreshPorts();
+  expect(monitor.refreshPorts()).toBe(first);
+  await first;
+  await settle();
+  for (let index = 0; index < 5; index++) {
+    time.step(2_000);
+    await settle();
+  }
+  expect(calls).toEqual({ endpoints: [8_000, 10_000, 12_000, 14_000, 16_000, 18_000], owners: [8_000, 18_000] });
+
+  webview.dispatchEvent(new Event('blur'));
+  time.step(20_000);
+  await monitor.refreshPorts();
+  expect(calls.owners).toHaveLength(2);
+  expect(calls.endpoints).toHaveLength(6);
+  expect(time.pending()).toBe(0);
+  webview.dispatchEvent(new Event('focus'));
+  time.step(0);
+  await settle();
+  expect(calls.owners).toHaveLength(3);
+  expect(calls.endpoints).toHaveLength(7);
+  unbind();
+  time.step(20_000);
+  expect(calls.owners).toHaveLength(3);
+  expect(time.pending()).toBe(0);
+});
+
+test('a process result arriving after Services loses attention is discarded', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  let complete!: (value: ProcessSnapshot) => void;
+  const monitor = new ListenerMonitor(client, {
+    endpoints: async () => inventory(),
+    owners: () => new Promise((resolve) => { complete = resolve; }),
+  }, time);
+  monitor.setActive(true);
+  time.step(0);
+  await settle();
+  monitor.setActive(false);
+  complete({ sampledAt: stamp, processes: [], issues: [] });
+  await settle();
+  expect(client.getQueryData<Feed<ProcessSnapshot>>(processKey)?.latest).toBeNull();
+  expect(time.pending()).toBe(0);
+});
+
+test('the Services screen shows namespace scope, wildcard family and current-socket-only attribution', () => {
+  const snapshot = inventory([socket, {
+    ...socket, id: 'udp4:52:0.0.0.0:5353', protocol: 'udp', addressFamily: 'ipv4',
+    localAddress: '0.0.0.0', localPort: 5353, ownerUid: null, ownerIssue: 'PERMISSION_DENIED',
+  }]);
+  const endpoints = ready(snapshot);
+  // TanStack's structural sharing can supply equal samples with different object references.
+  endpoints.latest = { ...snapshot, listeners: [...snapshot.listeners] };
+  const owners = ready<ProcessSnapshot>({
+    sampledAt: stamp, issues: [],
+    processes: [
+      { id: socket.id, pid: 990, processName: 'now-listening', issue: null },
+      { id: 'udp4:51:0.0.0.0:5353', pid: 991, processName: 'old-port-process', issue: null },
+    ],
+  });
+  const markup = renderToStaticMarkup(<ServicesScreen endpoints={endpoints} owners={owners} refresh={async () => {}} />);
+  expect(markup).toContain('2 listening sockets');
+  expect(markup).toContain('All IPv6 interfaces');
+  expect(markup).toContain('All IPv4 interfaces');
+  expect(markup).toContain('Bound');
+  expect(markup).toContain('now-listening');
+  expect(markup).not.toContain('old-port-process');
+  expect(markup).toContain('Permission denied');
+  expect(markup).toContain('docker-proxy');
+  expect(markup).toContain('Flatpak');
+});
+
+test('empty, partial and unavailable reads stay distinct and failed samples preserve the old timestamp', () => {
+  const render = (endpoints: Feed<ListenerSnapshot>) => renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}} />,
+  );
+  expect(render({ ...emptyFeed, active: true })).toContain('Loading listening ports');
+  expect(render(ready(inventory([])))).toContain('No listening ports in the last sample');
+  const partial = inventory();
+  partial.tables[1] = { source: 'tcp6', status: 'partial', observedCount: 1 };
+  partial.issues = [{ source: 'tcp6', code: 'LIMIT_REACHED', affectedCount: 1 }];
+  expect(render(ready(partial))).toContain('Partial listener inventory');
+
+  const denied = inventory([], '2026-11-23T00:00:02.000Z');
+  denied.tables = sources.map((source) => ({ source, status: 'unavailable', observedCount: null }));
+  denied.issues = [{ source: 'tcp6', code: 'PERMISSION_DENIED', affectedCount: 1 }];
+  const markup = render({ ...ready(partial), latest: denied });
+  expect(markup).toContain('Stale · Listener data unavailable');
+  expect(markup).toContain(`dateTime="${stamp}"`);
+  expect(markup).not.toContain('No listening ports in the last sample');
+});
+
+test('the endpoint cache preserves its last usable sample through a typed read failure', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const monitor = new ListenerMonitor(client, {
+    endpoints: async () => {
+      if (time.elapsed() >= 2_000) throw { code: 'TIMEOUT', message: 'Sample timed out.', retryable: true };
+      return inventory();
+    },
+    owners: async () => ({ sampledAt: stamp, processes: [], issues: [] }),
+  }, time);
+  monitor.setActive(true);
+  time.step(0);
+  await monitor.refreshPorts();
+  time.step(2_000);
+  await monitor.refreshPorts();
+  const data = client.getQueryData<Feed<ListenerSnapshot>>(listenerKey);
+  expect(data?.failure?.code).toBe('TIMEOUT');
+  expect(data?.lastUsable?.sampledAt).toBe(stamp);
+  monitor.setActive(false);
+});

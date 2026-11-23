@@ -1,4 +1,5 @@
 import { type QueryClient } from '@tanstack/react-query';
+import { AttentionPoll, type PollClock, pollClock } from '../../app/attention-poll';
 import { normalizeIpcError, type IpcError } from '../../ipc/settings';
 import { getSystemSnapshot, type SystemSnapshot } from '../../ipc/system';
 
@@ -35,84 +36,39 @@ export const emptyMonitor: MonitorData = {
   cpu: null, memory: null, history: [], now: 0,
 };
 
-type Clock = {
-  elapsed: () => number;
-  now: () => number;
-  schedule: (task: () => void, delay: number) => () => void;
-};
-
-const clock: Clock = {
-  elapsed: () => performance.now(),
-  now: () => Date.now(),
-  schedule(task, delay) {
-    const timer = setTimeout(task, delay);
-    return () => clearTimeout(timer);
-  },
-};
+type Clock = PollClock & { now: () => number };
+const clock: Clock = { ...pollClock, now: () => Date.now() };
 
 export class SystemMonitor {
-  private active = false;
-  private generation = 0;
-  private cancelTimer: (() => void) | null = null;
-  private nextSampleAt: number | null = null;
-  private flight: Promise<void> | null = null;
+  private readonly poll: AttentionPoll;
   private gapBefore = false;
 
   constructor(
     private readonly client: QueryClient,
     private readonly read = getSystemSnapshot,
     private readonly time = clock,
-  ) {}
+  ) {
+    this.poll = new AttentionPoll({
+      interval: INTERVAL_MS,
+      sample: (isCurrent) => this.sample(isCurrent),
+      onAttention: (active) => {
+        if (!active) this.gapBefore = true;
+        this.update((data) => ({ ...data, active, fetching: false, awaitingFresh: data.snapshot !== null }));
+      },
+      onStart: () => this.update((data) => ({ ...data, fetching: true })),
+    }, time);
+  }
 
   setActive(active: boolean) {
-    if (this.active === active) return;
-    this.active = active;
-    this.generation++;
-    this.cancelTimer?.();
-    this.cancelTimer = null;
-    this.nextSampleAt = null;
-    if (!active) this.gapBefore = true;
-    this.update((data) => ({ ...data, active, fetching: false, awaitingFresh: data.snapshot !== null }));
-    if (active && !this.flight) this.schedule(0);
+    this.poll.setActive(active);
   }
 
-  refresh = (): Promise<void> => {
-    if (!this.active) return Promise.resolve();
-    if (this.flight) return this.flight;
+  refresh = () => this.poll.refresh();
 
-    this.cancelTimer?.();
-    this.cancelTimer = null;
-    const startedAt = this.time.elapsed();
-    const generation = this.generation;
-    this.update((data) => ({ ...data, fetching: true }));
-
-    this.flight = this.sample(generation).then((isNew) => {
-      this.flight = null;
-      if (this.active) {
-        const now = this.time.elapsed();
-        if (this.generation !== generation) {
-          this.nextSampleAt = now;
-        } else if (isNew || this.nextSampleAt === null || this.nextSampleAt <= now) {
-          this.nextSampleAt = startedAt + INTERVAL_MS;
-        }
-        this.schedule(Math.max(0, this.nextSampleAt - now));
-      }
-    });
-    return this.flight;
-  };
-
-  private schedule(delay: number) {
-    this.cancelTimer?.();
-    this.cancelTimer = this.time.schedule(() => {
-      this.cancelTimer = null;
-      void this.refresh();
-    }, delay);
-  }
-
-  private async sample(generation: number) {
+  private async sample(isCurrent: () => boolean) {
     try {
       const snapshot = await this.read();
-      if (generation !== this.generation) return false;
+      if (!isCurrent()) return false;
 
       const { cpu, memory, sampledAt } = snapshot;
       const isNew = this.client.getQueryData<MonitorData>(systemMonitorKey)?.snapshot?.sampledAt !== sampledAt;
@@ -134,7 +90,7 @@ export class SystemMonitor {
       if (isNew) this.gapBefore = false;
       return isNew;
     } catch (error) {
-      if (generation !== this.generation) return false;
+      if (!isCurrent()) return false;
       this.update((data) => ({
         ...data,
         fetching: false,
@@ -157,25 +113,4 @@ export class SystemMonitor {
 
 function appendPoint(history: HistoryPoint[], point: HistoryPoint): HistoryPoint[] {
   return [...history.slice(-(HISTORY_LIMIT - 1)), point];
-}
-
-export function bindSystemAttention(
-  monitor: SystemMonitor, page: Document = document, window: Window = page.defaultView!,
-) {
-  const pause = () => monitor.setActive(false);
-  const sync = () => monitor.setActive(page.visibilityState === 'visible' && page.hasFocus());
-  page.addEventListener('visibilitychange', sync);
-  window.addEventListener('focus', sync);
-  window.addEventListener('blur', pause);
-  window.addEventListener('pagehide', pause);
-  window.addEventListener('pageshow', sync);
-  sync();
-  return () => {
-    page.removeEventListener('visibilitychange', sync);
-    window.removeEventListener('focus', sync);
-    window.removeEventListener('blur', pause);
-    window.removeEventListener('pagehide', pause);
-    window.removeEventListener('pageshow', sync);
-    pause();
-  };
 }

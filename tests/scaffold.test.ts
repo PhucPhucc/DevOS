@@ -42,6 +42,9 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-open-editor-and-remember',
     'allow-open-saved-editor',
     'allow-get-system-snapshot',
+    'allow-list-listeners',
+    'allow-get-listener-counts',
+    'allow-get-listener-processes',
   ]);
 });
 

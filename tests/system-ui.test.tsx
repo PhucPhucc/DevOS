@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { bindWindowAttention } from '../src/app/window-attention';
 import { SystemScreen } from '../src/features/system/system-page';
 import {
-  bindSystemAttention, emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
+  emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
 } from '../src/features/system/system-monitor';
 import type { SystemSnapshot } from '../src/ipc/system';
 
@@ -91,7 +92,7 @@ test('startup hidden, blur and route exit perform no new reads and discard an in
     visibilityState: 'hidden',
     hasFocus: () => true,
   }) as Document;
-  const unbind = bindSystemAttention(monitor, page, windowEvents);
+  const unbind = bindWindowAttention(monitor, page, windowEvents);
   time.advance(5_000);
   expect(calls).toBe(0);
 
