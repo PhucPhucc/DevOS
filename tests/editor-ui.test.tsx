@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MutationObserver, QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { EditorPicker, editorOptions } from '../src/features/workspace/project-editor';
+import { EditorLaunchControl, EditorPicker, editorOptions } from '../src/features/workspace/project-editor';
 import type { EditorApps } from '../src/ipc/workspace';
 
 const apps: EditorApps = {
@@ -89,6 +89,52 @@ test('open once and always use distinct invokes, and a missing saved app opens t
 
     mockIPC(() => ({ outcome: 'preferenceNotSaved' }));
     expect(await observer.mutate({ kind: 'remember', appId: 'editor.desktop' })).toEqual({ outcome: 'preferenceNotSaved' });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    client.clear();
+  }
+});
+
+test('a valid saved editor keeps the picker and layout-changing status out of the row', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const client = new QueryClient();
+  const observer = new MutationObserver(client, editorOptions(projectId));
+  const requested = Promise.withResolvers<void>();
+  const handoff = Promise.withResolvers<{ outcome: 'requested' }>();
+  const calls: Array<{ command: string; payload: unknown }> = [];
+  const render = () => {
+    const launch = observer.getCurrentResult();
+    const picker = launch.data?.outcome === 'chooseApp' ? launch.data.picker : undefined;
+    return renderToStaticMarkup(<EditorLaunchControl projectName="example" canLaunch launch={launch} picker={picker}
+      onAction={() => {}} onCancel={() => {}} />);
+  };
+  try {
+    mockIPC((command, payload) => {
+      calls.push({ command, payload });
+      if (command === 'open_saved_editor') {
+        requested.resolve();
+        return handoff.promise;
+      }
+      if (command === 'list_editor_apps') return apps;
+    });
+
+    const open = observer.mutate({ kind: 'open' });
+    await requested.promise;
+    const pending = render();
+    expect(pending).toContain('aria-busy="true"');
+    expect(pending).not.toContain('role="status"');
+    expect(pending).not.toContain('<dialog');
+    expect(pending).not.toContain('Opening editor');
+
+    handoff.resolve({ outcome: 'requested' });
+    expect(await open).toEqual({ outcome: 'requested' });
+    expect(calls).toEqual([{ command: 'open_saved_editor', payload: { projectId } }]);
+    const settled = render();
+    expect(settled).not.toContain('<dialog');
+    expect(settled).not.toContain('aria-busy');
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

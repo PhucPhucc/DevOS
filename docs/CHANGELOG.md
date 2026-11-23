@@ -9,6 +9,8 @@
 - On-demand Workspace Git status through a read-only, Landlock-confined Gitoxide worker.
 - Open a verified project folder with an installed GIO application in the desktop session. The picker groups editors, folder handlers, and other applications, with a per-project choice and launch error feedback. Strict execution policy remains for Phase 3 services and Phase 6 automation.
 - Visible Git status exclusions for tracked environment paths, with explicit unavailable reasons for gitfiles, indexed submodules, and alternate object stores.
+### Fixed
+- Opening a project in its saved editor keeps the project row in place while GIO handles the launch.
 ### Status
 - Verified the GIO picker on the active Fedora Niri session with the VS Code RPM, IntelliJ IDEA, and Android Studio. See [GIO editor verification](modules/02-workspace.md#gio-editor-verification).
 - Phase 1 release gate passed automated checks and optimized smoke tests with the installed VS Code 1.146.0 RPM native binary under nested Niri Wayland. The verification records terminal and desktop PATH behavior, the installed wrapper's permission refusal, and separate DMA-BUF startup diagnostics. See the [Phase 1 release gate](modules/02-workspace.md#phase-1-release-gate).

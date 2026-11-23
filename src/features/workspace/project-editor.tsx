@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { mutationOptions, useMutation } from '@tanstack/react-query';
+import { mutationOptions, useMutation, type UseMutationResult } from '@tanstack/react-query';
 import { ExternalLink } from 'lucide-react';
 import type { IpcError } from '../../ipc/settings';
 import { listEditorApps, openEditor, openSavedEditor, type EditorApp, type EditorApps } from '../../ipc/workspace';
@@ -36,24 +36,44 @@ export function ProjectEditor({ projectId, projectName, canLaunch }: {
   canLaunch: boolean;
 }) {
   const [picker, setPicker] = useState<EditorApps>();
-  const actions = useRef<HTMLDetailsElement>(null);
-  const openButton = useRef<HTMLButtonElement>(null);
   const launch = useMutation({
     ...editorOptions(projectId),
     onSuccess: (result) => setPicker(result.outcome === 'chooseApp' ? result.picker : undefined),
   });
+
+  return (
+    <EditorLaunchControl projectName={projectName} canLaunch={canLaunch} launch={launch} picker={picker}
+      onAction={launch.mutate} onCancel={() => {
+        launch.reset();
+        setPicker(undefined);
+      }} />
+  );
+}
+
+export function EditorLaunchControl({ projectName, canLaunch, launch, picker, onAction, onCancel }: {
+  projectName: string;
+  canLaunch: boolean;
+  launch: Pick<UseMutationResult<EditorFeedback, IpcError, EditorAction>, 'data' | 'error' | 'isPending' | 'variables'>;
+  picker?: EditorApps;
+  onAction: (action: EditorAction) => void;
+  onCancel: () => void;
+}) {
+  const actions = useRef<HTMLDetailsElement>(null);
+  const openButton = useRef<HTMLButtonElement>(null);
   const error = launch.error?.message;
   const feedback = launch.data?.outcome === 'preferenceNotSaved'
     ? 'The open request was sent, but DevOS could not save the editor choice.'
     : error;
-  const pendingMessage = launch.variables?.kind === 'choose' ? 'Loading applications…' : 'Opening editor…';
+  const opening = launch.isPending && launch.variables?.kind === 'open';
+  const loadingApps = launch.isPending && launch.variables?.kind === 'choose';
 
   return (
     <div className="workspace-editor">
       <div className="workspace-editor-actions">
         <button ref={openButton} type="button" className="button secondary-button"
-          aria-label={`Open ${projectName} in editor`} disabled={launch.isPending || !canLaunch}
-          onClick={() => launch.mutate({ kind: 'open' })}>
+          aria-label={`Open ${projectName} in editor`} disabled={!canLaunch || (launch.isPending && !opening)}
+          aria-disabled={opening || undefined} aria-busy={opening || undefined}
+          onClick={() => { if (!launch.isPending) onAction({ kind: 'open' }); }}>
           <ExternalLink size={16} aria-hidden="true" /> Open in editor
         </button>
         <details ref={actions}>
@@ -61,18 +81,17 @@ export function ProjectEditor({ projectId, projectName, canLaunch }: {
           <button type="button" className="button secondary-button" disabled={launch.isPending || !canLaunch}
             onClick={() => {
               if (actions.current) actions.current.open = false;
-              launch.mutate({ kind: 'choose' });
+              onAction({ kind: 'choose' });
             }}>Change editor</button>
         </details>
       </div>
-      {launch.isPending && !picker && <p role="status">{pendingMessage}</p>}
+      {loadingApps && !picker && <p role="status">Loading applications…</p>}
       {feedback && !picker && <p role="alert">{feedback}</p>}
       {picker && (
         <EditorPicker picker={picker} projectName={projectName} pending={launch.isPending} error={error}
-          onChoose={(kind, appId) => launch.mutate({ kind, appId })}
+          onChoose={(kind, appId) => onAction({ kind, appId })}
           onCancel={() => {
-            launch.reset();
-            setPicker(undefined);
+            onCancel();
             openButton.current?.focus();
           }} />
       )}
