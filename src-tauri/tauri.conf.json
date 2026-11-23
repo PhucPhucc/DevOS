@@ -17,6 +17,8 @@
         "label": "main",
         "create": false,
         "title": "DevOS",
+        "visible": false,
+        "backgroundColor": "#09090B",
         "width": 900,
         "height": 600
       }

@@ -17,6 +17,16 @@ test('development and production use separate app identifiers', () => {
   expect(developmentConfig.identifier).toBe(`${productionConfig.identifier}.dev`);
 });
 
+test('the main window starts hidden with the same canvas color as the webview UI', async () => {
+  const canvas = (await Bun.file(new URL('../src/styles/app.css', import.meta.url)).text())
+    .match(/--color-canvas:\s*(#[0-9a-f]{6})\s*;/i)?.[1];
+  expect(canvas).toBeDefined();
+  const main = productionConfig.app.windows.find((window) => window.label === 'main');
+  expect(main?.create).toBe(false);
+  expect(main?.visible).toBe(false);
+  expect(main?.backgroundColor.toLowerCase()).toBe(canvas?.toLowerCase());
+});
+
 test('the selected capability grants only Settings and Workspace commands to the main webview', () => {
   expect(productionConfig.app.security.capabilities).toEqual([capability.identifier]);
   expect(capability.local).toBe(true);

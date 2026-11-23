@@ -1,6 +1,12 @@
-use tauri::{App, Runtime, Url, WebviewWindowBuilder, webview::NewWindowResponse};
+use std::time::Duration;
+
+use tauri::{
+    App, Runtime, Url, WebviewWindowBuilder, async_runtime,
+    webview::{NewWindowResponse, PageLoadEvent},
+};
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
+const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
 
 pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     let config = app
@@ -11,10 +17,23 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         .find(|window| window.label == MAIN_WEBVIEW)
         .ok_or(tauri::Error::WindowNotFound)?;
 
-    WebviewWindowBuilder::from_config(app, config)?
+    let (loaded, mut page_load) = async_runtime::channel(1);
+    let window = WebviewWindowBuilder::from_config(app, config)?
         .on_navigation(|url| allows_navigation(url, cfg!(dev)))
         .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_page_load(move |_, page| {
+            if page.event() == PageLoadEvent::Finished && allows_navigation(page.url(), cfg!(dev)) {
+                let _ = loaded.try_send(());
+            }
+        })
         .build()?;
+
+    async_runtime::spawn(async move {
+        let _ = tokio::time::timeout(MAIN_WINDOW_LOAD_TIMEOUT, page_load.recv()).await;
+        if window.show().is_err() {
+            eprintln!("DevOS could not show its main window.");
+        }
+    });
 
     Ok(())
 }
