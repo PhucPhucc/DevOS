@@ -12,7 +12,9 @@ Migration `0001_create_settings.sql` creates the `settings` table. The only appl
 
 Migration `0002_create_projects.sql` adds the `projects` table to the existing owner-only database. Each project has a UUID, unique canonical path, device and inode identity, filesystem creation time when available, and a UTC registration timestamp. Rust derives the display name from the stored path and probes manifest filenames on request. Unregistering deletes only the registry row.
 
-Migration `0003_create_editor_profiles.sql` adds `editor_profiles` with a name, canonical executable path, JSON array argv template, and the approved executable identity. The name and path together identify the profile. Approving the same pair again updates the template and executable identity.
+Migration `0003_create_editor_profiles.sql` created the legacy `editor_profiles` table. Its rows remain dormant after the switch to GIO. An executable path alone cannot identify the corresponding desktop entry.
+
+Migration `0004_add_project_editor_app_id.sql` adds a nullable installed desktop ID to `projects`. Only **Always for this project** writes it after a successful desktop handoff. **Open once** leaves the saved value in place. New and upgraded projects start without a choice. Unregistering removes the preference with the project row.
 
 ## Planned entities
 | Table | Fields (logical) | Constraints |

@@ -224,9 +224,42 @@ kbd {
 .workspace-git, .workspace-git-sample { display: grid; gap: var(--space-2); }
 .workspace-git { margin-top: var(--space-2); }
 .workspace-editor { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
-.workspace-launch-details summary { cursor: pointer; }
-.workspace-launch-details dl { display: grid; gap: var(--space-1); margin-top: var(--space-2); }
-.workspace-launch-details dd { margin: 0 0 var(--space-2); overflow-wrap: anywhere; }
+.workspace-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.workspace-editor-actions details { position: relative; }
+.workspace-editor-actions summary, .editor-picker summary { cursor: pointer; }
+.workspace-editor-actions details > button {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: calc(100% + var(--space-1));
+  white-space: nowrap;
+  background: var(--color-surface);
+}
+.editor-picker {
+  width: min(520px, calc(100vw - var(--space-6)));
+  max-height: calc(100dvh - var(--space-6));
+  margin: auto;
+  padding: var(--space-5);
+  color: var(--color-foreground);
+  background: var(--color-surface);
+  border: 1px solid var(--interaction-border);
+  border-radius: var(--radius-panel);
+}
+.editor-picker::backdrop { background: rgb(0 0 0 / .68); }
+.editor-picker-apps { max-height: min(420px, 50dvh); overflow-y: auto; margin-block: var(--space-3); }
+.editor-picker-apps h3, .editor-picker-apps summary { color: var(--color-muted); font-weight: 650; }
+.editor-picker-apps section + section, .editor-picker-apps details { margin-top: var(--space-3); }
+.editor-picker-app {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.editor-picker-app:has(:checked) { background: var(--selected-surface); }
+.editor-picker-app input { accent-color: var(--color-accent); }
+.editor-picker-buttons { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--space-2); margin-top: var(--space-4); }
+.editor-picker [role="alert"], .workspace-editor [role="alert"] { color: var(--color-danger); }
 .workspace-git-counts { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
 .workspace-git-counts div { display: flex; gap: var(--space-1); }
 

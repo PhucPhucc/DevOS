@@ -126,19 +126,18 @@ fn versioned_upgrade_preserves_preference() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(upgraded.get().await.unwrap(), saved);
         assert!(upgraded.projects().list().await.unwrap().is_empty());
-        assert!(upgraded.editors().list().await.unwrap().is_empty());
         upgraded.pool.close().await;
     });
 }
 
 #[test]
-fn editor_migration_preserves_registry_and_profiles_persist() {
+fn project_editor_migration_preserves_registry_and_legacy_profiles() {
     block_on(async {
         let fixture = tempdir().unwrap();
-        let migrations = fixture.path().join("checkpoint-two");
+        let migrations = fixture.path().join("checkpoint-three");
         fs::create_dir(&migrations).unwrap();
         fs::write(
             migrations.join("0001_create_settings.sql"),
@@ -150,6 +149,11 @@ fn editor_migration_preserves_registry_and_profiles_persist() {
             include_str!("../../../migrations/0002_create_projects.sql"),
         )
         .unwrap();
+        fs::write(
+            migrations.join("0003_create_editor_profiles.sql"),
+            include_str!("../../../migrations/0003_create_editor_profiles.sql"),
+        )
+        .unwrap();
         let migrator = Migrator::new(migrations).await.unwrap();
         let app_data = isolated_app_data(&fixture);
         let old = SettingsRepository::open_with_migrator(&app_data, &migrator)
@@ -157,29 +161,28 @@ fn editor_migration_preserves_registry_and_profiles_persist() {
             .unwrap();
         let folder = fixture.path().join("project");
         fs::create_dir(&folder).unwrap();
-        old.projects().register(folder).await.unwrap();
+        let (_, project) = old.projects().register(folder).await.unwrap();
+        let id: uuid::Uuid =
+            serde_json::from_value(serde_json::to_value(project).unwrap()["id"].clone()).unwrap();
+        sqlx::query(
+            "INSERT INTO editor_profiles VALUES ('Fixture', '/usr/bin/true', '[]', 'legacy-identity')",
+        )
+        .execute(&old.pool)
+        .await
+        .unwrap();
         old.pool.close().await;
 
-        let store = SettingsRepository::open(&app_data).await.unwrap();
-        assert_eq!(store.projects().list().await.unwrap().len(), 1);
-        assert!(store.editors().list().await.unwrap().is_empty());
-        let profile = crate::repositories::editors::EditorProfile {
-            name: "Fixture editor".into(),
-            executable: "/usr/bin/true".into(),
-            args_template: vec!["--".into(), "{projectPath}".into()],
-            executable_identity: "fixture-identity".into(),
-        };
-        store.editors().save(&profile).await.unwrap();
-        store.pool.close().await;
-
-        let reopened = SettingsRepository::open(&app_data).await.unwrap();
-        let profiles = reopened.editors().list().await.unwrap();
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].name, profile.name);
-        assert_eq!(profiles[0].executable, profile.executable);
-        assert_eq!(profiles[0].args_template, profile.args_template);
-        assert_eq!(profiles[0].executable_identity, profile.executable_identity);
-        reopened.pool.close().await;
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
+        assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
+        let target = upgraded.projects().editor_target(id).await.unwrap();
+        assert!(target.app_id.is_none());
+        assert!(target.verify_root().is_ok());
+        let legacy: (String, String) =
+            sqlx::query_as("SELECT executable, executable_identity FROM editor_profiles")
+                .fetch_one(&upgraded.pool)
+                .await
+                .unwrap();
+        assert_eq!(legacy, ("/usr/bin/true".into(), "legacy-identity".into()));
     });
 }
 

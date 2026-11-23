@@ -7,10 +7,10 @@
 - Three typed foundation IPC commands scoped to the local main webview, with separate development and production content security policies and native navigation checks.
 - Workspace registry with native folder selection, restart persistence, manifest-name detection, and target-specific unregister confirmation.
 - On-demand Workspace Git status through a read-only, Landlock-confined Gitoxide worker.
-- Saved editor profiles with native selection, launch confirmation, and detached execution from the verified project directory.
-- Editor launch feedback on the project row with typed refusals, OS start failures, PID or early exit, and expandable launch details.
+- Open a verified project folder with an installed GIO application in the desktop session. The picker groups editors, folder handlers, and other applications, with a per-project choice and launch error feedback. Strict execution policy remains for Phase 3 services and Phase 6 automation.
 - Visible Git status exclusions for tracked environment paths, with explicit unavailable reasons for gitfiles, indexed submodules, and alternate object stores.
 ### Status
+- Verified the GIO picker on the active Fedora Niri session with the VS Code RPM, IntelliJ IDEA, and Android Studio. See [GIO editor verification](modules/02-workspace.md#gio-editor-verification).
 - Phase 1 release gate passed automated checks and optimized smoke tests with the installed VS Code 1.146.0 RPM native binary under nested Niri Wayland. The verification records terminal and desktop PATH behavior, the installed wrapper's permission refusal, and separate DMA-BUF startup diagnostics. See the [Phase 1 release gate](modules/02-workspace.md#phase-1-release-gate).
 - Phase 1 checkpoint 3 passed 37 Rust tests, 14 Bun tests, and a Fedora Niri Wayland smoke test for confirmed editor launch, restart persistence, cancellation, and project replacement. See [Checkpoint 3 verification](modules/02-workspace.md#checkpoint-3-verification).
 - Phase 1 checkpoint 2 passed 28 Rust tests, 14 Bun tests, and an optimized Fedora Niri Wayland smoke test. See the [Git status verification](modules/02-workspace.md#checkpoint-2-verification).

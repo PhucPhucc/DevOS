@@ -62,7 +62,7 @@ pub(super) async fn register_project<R: Runtime>(
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
 
-    let Some(path) = native_dialog(&webview, |parent| {
+    let Some(path) = on_main_window(&webview, |parent| {
         let chooser = FileChooserDialog::with_buttons(
             Some("Register project"),
             Some(parent),
@@ -145,7 +145,7 @@ pub(super) async fn remove_project<R: Runtime>(
         "Remove this folder from the Workspace registry? Its files will stay on disk.\n\n{}",
         display_path(&target)
     );
-    let confirmed = native_dialog(&webview, move |parent| {
+    let confirmed = on_main_window(&webview, move |parent| {
         let dialog = MessageDialog::builder()
             .transient_for(parent)
             .modal(true)
@@ -186,9 +186,9 @@ pub(super) fn validate<T: serde::de::DeserializeOwned, R: Runtime>(
     )
 }
 
-pub(super) async fn native_dialog<T: Send + 'static, R: Runtime>(
+pub(super) async fn on_main_window<T: Send + 'static, R: Runtime>(
     webview: &Webview<R>,
-    show: impl FnOnce(&gtk::ApplicationWindow) -> Result<T, IpcError> + Send + 'static,
+    run: impl FnOnce(&gtk::ApplicationWindow) -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
     let (sender, mut receiver) = channel(1);
     let window = webview.window();
@@ -196,15 +196,15 @@ pub(super) async fn native_dialog<T: Send + 'static, R: Runtime>(
         .run_on_main_thread(move || {
             let result = window
                 .gtk_window()
-                .map_err(|_| dialog_unavailable())
-                .and_then(|parent| show(&parent));
+                .map_err(|_| window_unavailable())
+                .and_then(|parent| run(&parent));
             let _ = sender.try_send(result);
         })
-        .map_err(|_| dialog_unavailable())?;
-    receiver.recv().await.ok_or_else(dialog_unavailable)?
+        .map_err(|_| window_unavailable())?;
+    receiver.recv().await.ok_or_else(window_unavailable)?
 }
 
-pub(super) fn display_path(path: &str) -> String {
+fn display_path(path: &str) -> String {
     let mut display = String::new();
     for character in path.chars() {
         match character {
@@ -230,10 +230,10 @@ pub(super) fn dialog_busy() -> IpcError {
     )
 }
 
-fn dialog_unavailable() -> IpcError {
+fn window_unavailable() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
-        "DevOS could not open the native dialog.",
+        "The native Workspace window is unavailable.",
         false,
     )
 }

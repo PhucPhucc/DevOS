@@ -12,6 +12,9 @@
     "allow-list-projects",
     "allow-remove-project",
     "allow-get-git-status",
-    "allow-launch-editor"
+    "allow-list-editor-apps",
+    "allow-open-editor-once",
+    "allow-open-editor-and-remember",
+    "allow-open-saved-editor"
   ]
 }

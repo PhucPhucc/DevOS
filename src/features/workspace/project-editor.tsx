@@ -1,83 +1,165 @@
+import { useEffect, useId, useRef, useState } from 'react';
 import { mutationOptions, useMutation } from '@tanstack/react-query';
 import { ExternalLink } from 'lucide-react';
 import type { IpcError } from '../../ipc/settings';
-import { launchEditor, type LaunchEditorResult } from '../../ipc/workspace';
+import { listEditorApps, openEditor, openSavedEditor, type EditorApp, type EditorApps } from '../../ipc/workspace';
 
-export function editorLaunchOptions() {
-  return mutationOptions<LaunchEditorResult, IpcError, string>({
-    mutationFn: launchEditor,
+type EditorAction =
+  | { kind: 'open' | 'choose' }
+  | { kind: 'once' | 'remember'; appId: string };
+
+type EditorFeedback =
+  | { outcome: 'chooseApp'; picker: EditorApps }
+  | { outcome: 'requested' | 'preferenceNotSaved' };
+
+export function editorOptions(projectId: string) {
+  return mutationOptions<EditorFeedback, IpcError, EditorAction>({
     networkMode: 'always',
     retry: false,
+    mutationFn: async (action) => {
+      if (action.kind === 'once' || action.kind === 'remember') {
+        const result = await openEditor(projectId, action.appId, action.kind === 'remember');
+        if (result.outcome !== 'chooseApp') return { outcome: result.outcome };
+      }
+      if (action.kind === 'open') {
+        const result = await openSavedEditor(projectId);
+        if (result.outcome !== 'chooseApp') return { outcome: result.outcome };
+      }
+      return { outcome: 'chooseApp', picker: await listEditorApps(projectId) };
+    },
   });
 }
 
-export function ProjectEditor({ projectId, projectName, canLaunch }: { projectId: string; projectName: string; canLaunch: boolean }) {
-  const launch = useMutation(editorLaunchOptions());
-  return <EditorLaunchControl projectName={projectName} launch={launch} canLaunch={canLaunch} onOpen={() => launch.mutate(projectId)} />;
-}
+export function ProjectEditor({ projectId, projectName, canLaunch }: {
+  projectId: string;
+  projectName: string;
+  canLaunch: boolean;
+}) {
+  const [picker, setPicker] = useState<EditorApps>();
+  const actions = useRef<HTMLDetailsElement>(null);
+  const openButton = useRef<HTMLButtonElement>(null);
+  const launch = useMutation({
+    ...editorOptions(projectId),
+    onSuccess: (result) => setPicker(result.outcome === 'chooseApp' ? result.picker : undefined),
+  });
+  const error = launch.error?.message;
+  const feedback = launch.data?.outcome === 'preferenceNotSaved'
+    ? 'The open request was sent, but DevOS could not save the editor choice.'
+    : error;
+  const pendingMessage = launch.variables?.kind === 'choose' ? 'Loading applications…' : 'Opening editor…';
 
-type LaunchFeedback = {
-  isPending: boolean;
-  data?: LaunchEditorResult;
-  error: IpcError | null;
-};
-
-const failureLabels = {
-  refusedBeforeExec: 'Launch refused before execution',
-  execFailed: 'The operating system could not start the editor',
-  observationFailed: 'Editor started but its exit status could not be observed',
-};
-
-function detail(value: string | string[] | null) {
-  return value === null ? 'Not prepared' : JSON.stringify(value).replace(
-    /[\u061c\u200e-\u200f\u202a-\u202e\u2066-\u206f]/gu,
-    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  return (
+    <div className="workspace-editor">
+      <div className="workspace-editor-actions">
+        <button ref={openButton} type="button" className="button secondary-button"
+          aria-label={`Open ${projectName} in editor`} disabled={launch.isPending || !canLaunch}
+          onClick={() => launch.mutate({ kind: 'open' })}>
+          <ExternalLink size={16} aria-hidden="true" /> Open in editor
+        </button>
+        <details ref={actions}>
+          <summary>Project actions</summary>
+          <button type="button" className="button secondary-button" disabled={launch.isPending || !canLaunch}
+            onClick={() => {
+              if (actions.current) actions.current.open = false;
+              launch.mutate({ kind: 'choose' });
+            }}>Change editor</button>
+        </details>
+      </div>
+      {launch.isPending && !picker && <p role="status">{pendingMessage}</p>}
+      {feedback && !picker && <p role="alert">{feedback}</p>}
+      {picker && (
+        <EditorPicker picker={picker} projectName={projectName} pending={launch.isPending} error={error}
+          onChoose={(kind, appId) => launch.mutate({ kind, appId })}
+          onCancel={() => {
+            launch.reset();
+            setPicker(undefined);
+            openButton.current?.focus();
+          }} />
+      )}
+    </div>
   );
 }
 
-export function EditorLaunchControl({ projectName, launch, canLaunch = true, onOpen }: {
+const groups = [
+  ['editors', 'Editors'],
+  ['folderHandlers', 'Folder handlers'],
+  ['allApplications', 'All applications'],
+] as const;
+
+export function EditorPicker({ picker, projectName, pending, error, onChoose, onCancel }: {
+  picker: EditorApps;
   projectName: string;
-  launch: LaunchFeedback;
-  canLaunch?: boolean;
-  onOpen: () => void;
+  pending: boolean;
+  error?: string;
+  onChoose: (kind: 'once' | 'remember', appId: string) => void;
+  onCancel: () => void;
 }) {
-  const result = launch.data;
-  const failure = result?.outcome === 'failed' ? result : undefined;
-  const error = failure?.error ?? launch.error;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  const [selected, setSelected] = useState(picker.savedAppId);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+
+  const cancel = () => {
+    dialog.current?.close();
+    onCancel();
+  };
+
   return (
-    <div className="workspace-editor">
-      <button type="button" className="button secondary-button"
-        aria-label={`Open ${projectName} in editor`} disabled={launch.isPending || !canLaunch}
-        onClick={onOpen}>
-        <ExternalLink size={16} aria-hidden="true" /> Open in editor
-      </button>
-      {launch.isPending && <p role="status">Opening editor…</p>}
-      {(result?.outcome === 'spawned' || result?.outcome === 'exited') && (
-        <div className="muted" role="status">
-          {result.outcome === 'spawned'
-            ? <p>Editor process started (PID {result.pid}).</p>
-            : <p>Editor process exited within 2 seconds (PID {result.pid}, {result.signal !== null ? `signal ${result.signal}` : `exit code ${result.code ?? 'unknown'}`}).</p>}
-          <p>A PID or exit code 0 does not prove a window opened.</p>
-        </div>
-      )}
-      {error && (
-        <div role="alert">
-          {failure && <p>{failureLabels[failure.stage]}.</p>}
-          <p><code>{error.code}</code> {error.message}</p>
-          {failure?.errno != null && <p className="muted">OS error number {failure.errno}</p>}
-        </div>
-      )}
-      {result && result.outcome !== 'cancelled' && (
-        <details className="workspace-launch-details">
-          <summary>Launch details</summary>
-          <dl>
-            <dt>Executable</dt><dd><code>{detail(result.details.executable)}</code></dd>
-            <dt>Argument vector</dt><dd><code>{detail(result.details.argv)}</code></dd>
-            <dt>Working directory</dt><dd><code>{detail(result.details.cwd)}</code></dd>
-            <dt>Environment variable names</dt><dd><code>{detail(result.details.environmentNames)}</code></dd>
-          </dl>
-        </details>
-      )}
-    </div>
+    <dialog ref={dialog} className="editor-picker" aria-labelledby={title}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!pending) cancel();
+      }}>
+      <h2 id={title}>Open {projectName} with</h2>
+      <div className="editor-picker-apps">
+        {picker.apps.length === 0 && <p>No available applications found.</p>}
+        {groups.map(([group, label]) => {
+          const apps = picker.apps.filter((app) => app.group === group);
+          if (apps.length === 0) return null;
+          const items = apps.map((app) => (
+            <AppChoice key={app.id} app={app} radioGroup={title} checked={selected === app.id}
+              disabled={pending} onSelect={() => setSelected(app.id)} />
+          ));
+          return group === 'allApplications' ? (
+            <details key={group} open={apps.some((app) => app.id === picker.savedAppId) || undefined}>
+              <summary>{label}</summary>
+              {items}
+            </details>
+          ) : (
+            <section key={group}>
+              <h3>{label}</h3>
+              {items}
+            </section>
+          );
+        })}
+      </div>
+      {pending && <p role="status">Opening editor…</p>}
+      {error && <p role="alert">{error}</p>}
+      <div className="editor-picker-buttons">
+        <button type="button" className="button secondary-button" disabled={pending} onClick={cancel}>Cancel</button>
+        <button type="button" className="button secondary-button" disabled={pending || !selected}
+          onClick={() => { if (selected) onChoose('once', selected); }}>Open once</button>
+        <button type="button" className="button primary-button" disabled={pending || !selected}
+          onClick={() => { if (selected) onChoose('remember', selected); }}>Always for this project</button>
+      </div>
+    </dialog>
+  );
+}
+
+function AppChoice({ app, radioGroup, checked, disabled, onSelect }: {
+  app: EditorApp;
+  radioGroup: string;
+  checked: boolean;
+  disabled: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <label className="editor-picker-app">
+      <input type="radio" name={radioGroup} value={app.id} checked={checked} disabled={disabled} onChange={onSelect} />
+      <span>{app.name}</span>
+    </label>
   );
 }

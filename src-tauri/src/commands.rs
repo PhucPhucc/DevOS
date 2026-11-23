@@ -34,15 +34,8 @@ enum ErrorCode {
     ProjectRootMissing,
     ProjectRootChanged,
     UnsupportedPath,
-    EditorNotFound,
-    EditorInvalid,
-    EditorWritable,
-    EditorSetId,
-    EditorFileCapabilities,
-    EditorCapabilityCheckFailed,
-    EditorChanged,
+    EditorAppUnavailable,
     EditorLaunchFailed,
-    EditorObservationFailed,
 }
 
 #[derive(Serialize)]
@@ -122,7 +115,10 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             workspace::list_projects,
             workspace::remove_project,
             workspace::get_git_status,
-            editor::launch_editor
+            editor::list_editor_apps,
+            editor::open_editor_once,
+            editor::open_editor_and_remember,
+            editor::open_saved_editor
         ])
 }
 

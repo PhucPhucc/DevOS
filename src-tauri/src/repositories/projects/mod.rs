@@ -85,6 +85,14 @@ impl StoredProject {
             && self.birth_time == identity.birth_time
     }
 
+    fn verified_root(&self) -> Result<OwnedFd, ProjectError> {
+        let root = VerifiedRoot::open(&self.canonical_path)?;
+        if !self.matches(&root.identity) {
+            return Err(ProjectError::Root(RootState::Changed));
+        }
+        Ok(root.into_fd())
+    }
+
     fn project(self, root_state: RootState, manifests: Option<Vec<Manifest>>) -> Project {
         let name = Path::new(&self.canonical_path)
             .file_name()
@@ -99,6 +107,23 @@ impl StoredProject {
             root_state,
             manifests,
         }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ProjectEditorTarget {
+    #[sqlx(flatten)]
+    project: StoredProject,
+    #[sqlx(rename = "editor_app_id")]
+    pub(crate) app_id: Option<String>,
+}
+
+impl ProjectEditorTarget {
+    pub(crate) fn verify_root(&self) -> Result<(&Path, OwnedFd), ProjectError> {
+        Ok((
+            Path::new(&self.project.canonical_path),
+            self.project.verified_root()?,
+        ))
     }
 }
 
@@ -174,15 +199,32 @@ impl<'a> ProjectRepository<'a> {
             .fetch_optional(self.pool)
             .await?
             .ok_or(ProjectError::NotFound)?;
-        tauri::async_runtime::spawn_blocking(move || {
-            let root = VerifiedRoot::open(&row.canonical_path)?;
-            if !row.matches(&root.identity) {
-                return Err(ProjectError::Root(RootState::Changed));
-            }
-            Ok(root.into_fd())
-        })
-        .await
-        .map_err(|_| ProjectError::Task)?
+        tauri::async_runtime::spawn_blocking(move || row.verified_root())
+            .await
+            .map_err(|_| ProjectError::Task)?
+    }
+
+    pub(crate) async fn editor_target(
+        &self,
+        id: Uuid,
+    ) -> Result<ProjectEditorTarget, ProjectError> {
+        sqlx::query_as("SELECT * FROM projects WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(self.pool)
+            .await?
+            .ok_or(ProjectError::NotFound)
+    }
+
+    pub(crate) async fn save_editor_app(&self, id: Uuid, app_id: &str) -> Result<(), ProjectError> {
+        let result = sqlx::query("UPDATE projects SET editor_app_id = ? WHERE id = ?")
+            .bind(app_id)
+            .bind(id.to_string())
+            .execute(self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(ProjectError::NotFound);
+        }
+        Ok(())
     }
 
     pub async fn remove(&self, id: Uuid) -> Result<(), ProjectError> {

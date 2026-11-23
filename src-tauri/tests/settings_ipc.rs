@@ -133,7 +133,16 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("list_projects", json!({})),
         ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
         ("get_git_status", json!({"projectId": uuid::Uuid::nil()})),
-        ("launch_editor", json!({"projectId": uuid::Uuid::nil()})),
+        ("list_editor_apps", json!({"projectId": uuid::Uuid::nil()})),
+        ("open_saved_editor", json!({"projectId": uuid::Uuid::nil()})),
+        (
+            "open_editor_once",
+            json!({"projectId": uuid::Uuid::nil(), "appId": "fixture.desktop"}),
+        ),
+        (
+            "open_editor_and_remember",
+            json!({"projectId": uuid::Uuid::nil(), "appId": "fixture.desktop"}),
+        ),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -180,10 +189,6 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
             "get_git_status",
             json!({"projectId": project["id"], "path": folder}),
         ),
-        (
-            "launch_editor",
-            json!({"projectId": project["id"], "executable": "/usr/bin/true"}),
-        ),
         ("remove_project", json!({"projectId": 0})),
         (
             "remove_project",
@@ -209,9 +214,37 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
     )
     .unwrap_err();
     assert_eq!(absent_git["code"], "PROJECT_NOT_FOUND");
+    for command in [
+        "list_editor_apps",
+        "open_saved_editor",
+        "open_editor_once",
+        "open_editor_and_remember",
+    ] {
+        for field in ["path", "argv", "command", "executable"] {
+            let mut request = json!({"projectId": project["id"]});
+            if matches!(command, "open_editor_once" | "open_editor_and_remember") {
+                request["appId"] = json!("fixture.desktop");
+            }
+            request[field] = json!("unexpected field");
+            let rejected = invoke(&main, command, APP_ORIGIN, request).unwrap_err();
+            assert_eq!(
+                rejected["code"], "INVALID_INPUT",
+                "{command} accepted {field}"
+            );
+        }
+    }
+    assert!(
+        invoke(
+            &main,
+            "launch_editor",
+            APP_ORIGIN,
+            json!({"projectId": project["id"]})
+        )
+        .is_err()
+    );
     let absent_editor = invoke(
         &main,
-        "launch_editor",
+        "open_saved_editor",
         APP_ORIGIN,
         json!({"projectId": uuid::Uuid::nil()}),
     )

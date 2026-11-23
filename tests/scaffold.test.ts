@@ -27,7 +27,10 @@ test('the selected capability grants only Settings and Workspace commands to the
     'allow-get-capabilities', 'allow-get-settings', 'allow-update-settings',
     'allow-register-project', 'allow-list-projects', 'allow-remove-project',
     'allow-get-git-status',
-    'allow-launch-editor',
+    'allow-list-editor-apps',
+    'allow-open-editor-once',
+    'allow-open-editor-and-remember',
+    'allow-open-saved-editor',
   ]);
 });
 

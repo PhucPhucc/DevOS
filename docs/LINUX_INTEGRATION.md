@@ -4,7 +4,7 @@ Fedora first; test GNOME Wayland and Niri separately. Detect `/etc/os-release`, 
 ## Read adapters
 sysinfo and /proc for CPU, memory, process inventory; /sys and available sensors for temperatures (optional); /proc/net or ss for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (avoid network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
 ## Desktop
-Use configured editor argv and desktop-safe URL/file opener. Validate schemes (http/https only for service links); use portal/file chooser where appropriate. Avoid X11-only APIs; do not claim global shortcut compatibility on all Wayland compositors.
+Opening a project in an editor follows the desktop file-manager model. Use the installed GIO DesktopAppInfo entry and a GDK launch context to hand off the verified folder. GIO handles desktop activation and the selected app receives the session environment or its activation environment. Flatpak and Snap rely on the installed desktop entry and packaging permissions. Phase 3 service launching and Phase 6 automation use the strict execution policy in [Process management](PROCESS_MANAGEMENT.md). Validate schemes (http/https only for service links); use portal/file chooser where appropriate. Avoid X11-only APIs; do not claim global shortcut compatibility on all Wayland compositors.
 ## Containers
 Docker first; Unix socket access opt-in. Podman rootless socket discovery later; do not assume Docker compatibility or activate services automatically. Detect tools and versions, display unsupported features.
 ## Packaging

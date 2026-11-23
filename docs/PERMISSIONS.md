@@ -3,9 +3,10 @@ Tauri capability files must be reviewed per window; expose only necessary core/p
 | Action | Policy |
 |---|---|
 | Read registered project metadata | User-selected root; bounded scan; no execution |
-| Launch editor | Explicit user action, approved executable and argv |
+| Launch editor | Explicit user click, installed GIO app ID, verified registered folder |
 | Read ports/metrics | Unprivileged; unknown on denied data |
-| Start owned service | Explicit approved definition and working directory |
+| Start owned service (Phase 3) | Explicitly approved executable, shell-free arguments, and verified working directory |
+| Run automation (Phase 6) | Explicitly approved steps, executables, shell-free arguments, and verified working directories |
 | Stop owned service | Live run ID and verified ownership; confirmation when disruptive |
 | Docker list | User-enabled integration, existing socket permissions |
 | Docker start/stop | Target-specific confirmation; no permission escalation |

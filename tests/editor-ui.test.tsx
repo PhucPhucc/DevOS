@@ -2,113 +2,93 @@ import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MutationObserver, QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { EditorLaunchControl, editorLaunchOptions } from '../src/features/workspace/project-editor';
-import type { LaunchEditorResult } from '../src/ipc/workspace';
+import { EditorPicker, editorOptions } from '../src/features/workspace/project-editor';
+import type { EditorApps } from '../src/ipc/workspace';
 
-const details = {
-  executable: '/usr/share/code/code',
-  argv: ['/usr/share/code/code', '--', '.'],
-  cwd: '/tmp/devos-test2',
-  environmentNames: ['PATH', 'HOME', 'WAYLAND_DISPLAY'],
+const apps: EditorApps = {
+  savedAppId: null,
+  apps: [
+    { id: 'browser.desktop', name: 'Browser', group: 'allApplications' },
+    { id: 'files.desktop', name: 'Files', group: 'folderHandlers' },
+    { id: 'editor.desktop', name: 'Editor', group: 'editors' },
+  ],
 };
-
 const projectId = '496fff6d-cf23-4f6c-9ec6-0e2008750001';
 
-test('the project row reports native editor refusals and launch outcomes', async () => {
+function renderPicker(picker = apps, pending = false, error?: string) {
+  return renderToStaticMarkup(<EditorPicker picker={picker} projectName="example" pending={pending} error={error}
+    onChoose={() => {}} onCancel={() => {}} />);
+}
+
+test('the picker groups apps, requires a choice, and disables both launch actions while pending', () => {
+  const initial = renderPicker();
+  expect(initial).toContain('Open example with');
+  expect(initial.indexOf('Editors')).toBeLessThan(initial.indexOf('Folder handlers'));
+  expect(initial.indexOf('Folder handlers')).toBeLessThan(initial.indexOf('All applications'));
+  expect(initial).toContain('<details><summary>All applications');
+  expect(initial).toContain('disabled="">Open once');
+  expect(initial).toContain('disabled="">Always for this project');
+
+  const selected = { ...apps, savedAppId: 'browser.desktop' };
+  const saved = renderPicker(selected);
+  expect(saved).toContain('<details open=""><summary>All applications');
+  expect(saved).toContain('checked="" value="browser.desktop"');
+  expect(saved).not.toContain('disabled="">Open once');
+  expect(saved).not.toContain('disabled="">Always for this project');
+
+  const pending = renderPicker(selected, true);
+  expect(pending).toContain('disabled="">Open once');
+  expect(pending).toContain('disabled="">Always for this project');
+  expect(pending).toContain('role="status"');
+
+  const failed = renderPicker(selected, false, 'The desktop could not open the project.');
+  expect(failed).toContain('role="alert"');
+  expect(failed).toContain('The desktop could not open the project.');
+  expect(failed).not.toContain('Launch details');
+  expect(renderPicker({ apps: [], savedAppId: null })).toContain('No available applications found.');
+});
+
+test('open once and always use distinct invokes, and a missing saved app opens the picker', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
   const client = new QueryClient();
-  const observer = new MutationObserver(client, editorLaunchOptions());
-  const render = () => renderToStaticMarkup(
-    <EditorLaunchControl projectName="example" launch={observer.getCurrentResult()} onOpen={() => {}} />,
-  );
+  const observer = new MutationObserver(client, editorOptions(projectId));
+  const calls: Array<{ command: string; payload: unknown }> = [];
   try {
-    const idle = render();
-    expect(idle).toContain('Open example in editor');
-    expect(idle).not.toContain('disabled');
-    expect(idle).not.toContain('Editor process started');
+    let savedAvailable = false;
+    mockIPC((command, payload) => {
+      calls.push({ command, payload });
+      if (command === 'open_saved_editor') return { outcome: savedAvailable ? 'requested' : 'chooseApp' };
+      if (command === 'list_editor_apps') return apps;
+      return { outcome: 'requested' };
+    });
 
-    for (const result of [
-      { outcome: 'cancelled' },
-      { outcome: 'spawned', pid: 42, details },
-      { outcome: 'exited', pid: 43, code: 0, signal: null, details },
-      { outcome: 'exited', pid: 44, code: null, signal: 15, details },
-    ] satisfies LaunchEditorResult[]) {
-      const response = Promise.withResolvers<LaunchEditorResult>();
-      const invoked = Promise.withResolvers<{ command: string; payload: unknown }>();
-      mockIPC((command, payload) => {
-        invoked.resolve({ command, payload });
-        return response.promise;
-      });
-      const launch = observer.mutate(projectId);
-      expect(await invoked.promise).toEqual({ command: 'launch_editor', payload: { projectId } });
-      const pending = render();
-      expect(pending).toContain('disabled=""');
-      expect(pending).toContain('Opening editor');
-      expect(pending).not.toContain('Editor process started');
+    expect(await observer.mutate({ kind: 'open' })).toEqual({ outcome: 'chooseApp', picker: apps });
+    expect(calls.splice(0)).toEqual([
+      { command: 'open_saved_editor', payload: { projectId } },
+      { command: 'list_editor_apps', payload: { projectId } },
+    ]);
 
-      response.resolve(result);
-      await launch;
-      const settled = render();
-      expect(settled).not.toContain('disabled');
-      expect(settled).not.toContain('Opening editor');
-      if (result.outcome === 'cancelled') {
-        expect(settled).not.toContain('role="status"');
-        expect(settled).not.toContain('role="alert"');
-        expect(settled).not.toContain('Launch details');
-      } else {
-        expect(settled).toContain('role="status"');
-        expect(settled).toContain(`PID ${result.pid}`);
-        expect(settled).toContain('A PID or exit code 0 does not prove a window opened.');
-        expect(settled).toContain('Launch details');
-        expect(settled).toContain('/usr/share/code/code');
-        expect(settled).toContain('/tmp/devos-test2');
-        expect(settled).toContain('WAYLAND_DISPLAY');
-        if (result.outcome === 'exited') {
-          expect(settled).toContain(result.signal === null ? 'exit code 0' : 'signal 15');
-        }
-      }
-    }
-
-    for (const [code, stage] of [
-      ['EDITOR_WRITABLE', 'refusedBeforeExec'],
-      ['EDITOR_SET_ID', 'refusedBeforeExec'],
-      ['EDITOR_FILE_CAPABILITIES', 'refusedBeforeExec'],
-      ['EDITOR_CAPABILITY_CHECK_FAILED', 'refusedBeforeExec'],
-      ['EDITOR_CHANGED', 'refusedBeforeExec'],
-      ['EDITOR_LAUNCH_FAILED', 'execFailed'],
-      ['EDITOR_OBSERVATION_FAILED', 'observationFailed'],
+    for (const [kind, command] of [
+      ['once', 'open_editor_once'],
+      ['remember', 'open_editor_and_remember'],
     ] as const) {
-      const error = { code, message: 'Fixture editor error', retryable: false };
-      const refusalDetails = stage === 'refusedBeforeExec' ? { ...details, environmentNames: null } : details;
-      mockIPC(() => ({
-        outcome: 'failed', stage, error, errno: stage === 'execFailed' ? 8 : null, details: refusalDetails,
-      }));
-      await observer.mutate(projectId);
-      const failed = render();
-      expect(failed).toContain('role="alert"');
-      expect(failed).toContain(`<code>${code}</code>`);
-      expect(failed).toContain('Fixture editor error');
-      expect(failed).toContain('Launch details');
-      if (stage === 'refusedBeforeExec') {
-        expect(failed).toContain('Launch refused before execution');
-        expect(failed).toContain('Not prepared');
-      }
-      if (stage === 'execFailed') expect(failed).toContain('OS error number 8');
-      expect(failed).not.toContain('Editor process started (PID');
+      expect(await observer.mutate({ kind, appId: 'editor.desktop' })).toEqual({ outcome: 'requested' });
+      expect(calls.splice(0)).toEqual([{ command, payload: { projectId, appId: 'editor.desktop' } }]);
     }
 
-    for (const code of ['EDITOR_NOT_FOUND', 'EDITOR_INVALID', 'EDITOR_CHANGED', 'EDITOR_LAUNCH_FAILED', 'PERMISSION_DENIED'] as const) {
-      const error = { code, message: `Fixture launch error ${code}`, retryable: false };
-      mockIPC(() => Promise.reject(error));
-      await expect(observer.mutate(projectId)).rejects.toEqual(error);
-      const failed = render();
-      expect(failed).toContain('role="alert"');
-      expect(failed).toContain(`<code>${code}</code>`);
-      expect(failed).toContain(error.message);
-      expect(failed).not.toContain('Editor process started');
-      expect(failed).not.toContain('disabled');
-    }
+    savedAvailable = true;
+    expect(await observer.mutate({ kind: 'open' })).toEqual({ outcome: 'requested' });
+    expect(calls.splice(0)).toEqual([{ command: 'open_saved_editor', payload: { projectId } }]);
+    expect(await observer.mutate({ kind: 'choose' })).toEqual({ outcome: 'chooseApp', picker: apps });
+    expect(calls.splice(0)).toEqual([{ command: 'list_editor_apps', payload: { projectId } }]);
+
+    const rejection = { code: 'EDITOR_APP_UNAVAILABLE', message: 'Choose another app.', retryable: true };
+    mockIPC(() => Promise.reject(rejection));
+    await expect(observer.mutate({ kind: 'once', appId: 'missing.desktop' })).rejects.toEqual(rejection);
+
+    mockIPC(() => ({ outcome: 'preferenceNotSaved' }));
+    expect(await observer.mutate({ kind: 'remember', appId: 'editor.desktop' })).toEqual({ outcome: 'preferenceNotSaved' });
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

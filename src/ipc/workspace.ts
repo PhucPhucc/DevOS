@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { normalizeIpcError, type IpcError } from './settings';
+import { normalizeIpcError } from './settings';
 
 export type Project = {
   id: string;
@@ -17,24 +17,14 @@ export type RegisterResult =
   | { outcome: 'cancelled' };
 
 export type RemoveResult = { outcome: 'removed' | 'cancelled' };
-type LaunchDetails = {
-  executable: string | null;
-  argv: string[] | null;
-  cwd: string;
-  environmentNames: string[] | null;
+export type EditorApp = {
+  id: string;
+  name: string;
+  group: 'editors' | 'folderHandlers' | 'allApplications';
 };
-export type LaunchEditorResult =
-  | { outcome: 'cancelled' }
-  | ({ details: LaunchDetails } & (
-    | { outcome: 'spawned'; pid: number }
-    | { outcome: 'exited'; pid: number; code: number | null; signal: number | null }
-    | {
-      outcome: 'failed';
-      stage: 'refusedBeforeExec' | 'execFailed' | 'observationFailed';
-      error: IpcError;
-      errno: number | null;
-    }
-  ));
+
+export type EditorApps = { apps: EditorApp[]; savedAppId: string | null };
+export type OpenEditorResult = { outcome: 'requested' | 'chooseApp' | 'preferenceNotSaved' };
 
 export type GitUnavailableReason =
   | 'notRepository' | 'accessDenied' | 'engineUnavailable' | 'unsupportedRepository'
@@ -63,7 +53,10 @@ type Commands = {
   list_projects: { args: Record<string, never>; result: { projects: Project[] } };
   remove_project: { args: { projectId: string }; result: RemoveResult };
   get_git_status: { args: { projectId: string }; result: GitStatus };
-  launch_editor: { args: { projectId: string }; result: LaunchEditorResult };
+  list_editor_apps: { args: { projectId: string }; result: EditorApps };
+  open_editor_once: { args: { projectId: string; appId: string }; result: OpenEditorResult };
+  open_editor_and_remember: { args: { projectId: string; appId: string }; result: OpenEditorResult };
+  open_saved_editor: { args: { projectId: string }; result: OpenEditorResult };
 };
 
 async function invokeWorkspace<T extends keyof Commands>(command: T, args: Commands[T]['args']): Promise<Commands[T]['result']> {
@@ -90,6 +83,14 @@ export function getGitStatus(projectId: string) {
   return invokeWorkspace('get_git_status', { projectId });
 }
 
-export function launchEditor(projectId: string) {
-  return invokeWorkspace('launch_editor', { projectId });
+export function listEditorApps(projectId: string) {
+  return invokeWorkspace('list_editor_apps', { projectId });
+}
+
+export function openEditor(projectId: string, appId: string, remember: boolean) {
+  return invokeWorkspace(remember ? 'open_editor_and_remember' : 'open_editor_once', { projectId, appId });
+}
+
+export function openSavedEditor(projectId: string) {
+  return invokeWorkspace('open_saved_editor', { projectId });
 }
