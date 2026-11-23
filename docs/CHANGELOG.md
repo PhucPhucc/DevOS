@@ -22,10 +22,11 @@
 - Replaced Services cards with grouped socket tables, a keyboard-selectable technical inspector, compact sampling status, and a network-scope dialog. Services supports `Ctrl+R` refresh.
 - Split System into CPU and RAM summaries and responsive history panes. Streamlined Settings and grouped the command palette into navigation, quick actions, and cached projects.
 ### Fixed
-- Show `0 observed` in Overview when a partial socket table has zero observed sockets. Keep the incomplete total unknown.
+- Show `At least N` in Overview for incomplete socket coverage, preserve an observed zero, and keep the last usable count visibly stale on refresh failure. Overview now polls socket counts on the same attention cadence as System and reserves panel space across data states.
 - Opening a project in its saved editor keeps the project row in place while GIO handles the launch.
 - Starting DevOS with the window hidden and both backgrounds set to the canvas color removes the white startup frame observed on the active Niri session. A 2.5-second fallback reveals the window if the page load never finishes.
 ### Status
+- Phase 2 verification passed on the optimized Fedora 44 Niri Wayland build. Seven warm launches reached an interactive Overview in 0.531 s median (0.489–0.548 s), within the 2 s PRD target. Restart reloaded five projects and the saved Reduced preference. Denied-data smoke tests, 41 Bun tests, 51 Rust tests, and all quality gates passed. See [Overview verification and platform limits](modules/01-overview.md#phase-2-gate-verification), [Services attribution verification](modules/03-services.md#phase-2-gate-verification), and [System profiling](modules/04-system.md#phase-2-gate-profiling).
 - The micro-polish passed the Fedora 44 Niri Wayland release check at 1180×760, 900×600, and 640×460. Manual refresh pulsed on all five views, Services polling stayed visually idle, and both app and desktop reduced-motion settings produced a static cue. The narrow check lowered the native minimum in the test process.
 - The desktop polish passed release checks on Fedora 44 Niri Wayland across all five views at 1180×760, 900×600, and 640×460. The narrow check lowered the native minimum in the test process. Verified toolbar and list spacing, neutral selection, and sticky Services headings.
 - Phase 2 checkpoint 3 verified the v0.1 Overview on Fedora Niri, including shared telemetry cadence, count-only socket coverage, and isolated failures. See [Overview verification](modules/01-overview.md#checkpoint-3-verification).

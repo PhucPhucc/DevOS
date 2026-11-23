@@ -66,5 +66,14 @@ The same smoke test exercised the command palette before and after loading the W
 
 The active-session CPU trials lost focus and were discarded. In nested Niri at 1000×650, two focused 12-second samples per build included DevOS and its WebKit subprocesses. The new telemetry view used 1.25% and 1.33% of one core. The previous telemetry view used 1.41% and 1.58% under the same conditions. The small sample covers this setup and viewport.
 
+## Phase 2 gate profiling
+
+The optimized Fedora 44 Niri Wayland build ran at 1000×650 using the [same 20-second trials and isolated XDG profiles as Overview](01-overview.md#release-profiling). Each median and range contains three independent runs and includes DevOS and the WebKit web and network processes.
+
+- **Focused System:** CPU **1.348%** of one core (1.249–1.448%), PSS **194.52 MiB** (194.50–194.58 MiB). Sample intervals were 2.000–2.001 s.
+- **Visible-unfocused System:** CPU **0.649%** of one core (0.599–0.699%), PSS **194.48 MiB** (193.19–194.72 MiB). Sample intervals were 4.999–5.001 s.
+
+During the optimized smoke test, a test-only RAM read denial on Overview left the last verified RAM value and panel bounds intact. RAM recovered after lifting the denial. See the [Phase 2 gate checks](01-overview.md#phase-2-gate-verification) for restart and quality results.
+
 ## Out of scope
 GPU tuning, arbitrary termination. Do not implement later-phase behavior without approval.

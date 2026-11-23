@@ -13,7 +13,7 @@ import { formatBytes, HistoryChart, metricFeedback } from '../system/system-disp
 import type { MonitorData } from '../system/system-monitor';
 import { useSystemMonitor } from '../system/system-provider';
 import { displayPath, workspaceMutationOptions, workspaceProjects } from '../workspace/workspace-data';
-import { overviewListenerCounts } from './overview-data';
+import { useOverviewListenerCounts } from './overview-data';
 
 const listenerGroups = [
   ['tcp4', 'TCP IPv4'], ['tcp6', 'TCP IPv6'], ['udp4', 'UDP IPv4'], ['udp6', 'UDP IPv6'],
@@ -56,43 +56,51 @@ const WorkspaceSummary = memo(function WorkspaceSummary({ projects, error, pendi
       </header>
       <p className="overview-value"><span className="sr-only">Registered projects </span>{projects?.length ?? 'Unknown'}
         {projects && <span>{projects.length === 1 ? ' project' : ' projects'}</span>}</p>
-      {error && <p className="overview-feedback" role="alert">{projects ? 'Stale · ' + error : error}</p>}
-      {registerError && <p className="overview-feedback" role="alert">{registerError}</p>}
-      {(pending || result) && <p role="status" className="muted">{pending ? 'Registering project…' : result}</p>}
-      {projects?.length ? (
-        <ul className="overview-projects" aria-label="Recently registered projects">
-          {projects.slice(-5).reverse().map((project) => {
-            const path = displayPath(project.canonicalPath);
-            return (
-              <li key={project.id}>
-                <Link to="/workspace" search={{ project: project.id }} title={path}>
-                  <span>{displayPath(project.name)}</span>
-                  <ArrowRight size={14} aria-hidden="true" />
-                </Link>
-              </li>
-            );
-          })}
-        </ul>
-      ) : projects && <p className="muted">No registered projects</p>}
+      <div className="overview-feedback-slot">
+        {error && <p className="overview-feedback" role="alert">{projects ? 'Stale · ' + error : error}</p>}
+        {registerError ? <p className="overview-feedback" role="alert">{registerError}</p>
+          : (pending || result) && <p role="status" className="muted">{pending ? 'Registering project…' : result}</p>}
+      </div>
+      <div className="overview-project-slot">
+        {projects?.length ? (
+          <ul className="overview-projects" aria-label="Recently registered projects">
+            {projects.slice(-5).reverse().map((project) => {
+              const path = displayPath(project.canonicalPath);
+              return (
+                <li key={project.id}>
+                  <Link to="/workspace" search={{ project: project.id }} title={path}>
+                    <span>{displayPath(project.name)}</span>
+                    <ArrowRight size={14} aria-hidden="true" />
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        ) : projects && <p className="muted">No registered projects</p>}
+      </div>
     </section>
   );
 });
 
 const ListenerSummary = memo(function ListenerSummary({ counts, error }: { counts?: ListenerCounts; error?: string }) {
   const tables = listenerGroups.map(([source, label]) => ({ label, table: counts?.tables.find((entry) => entry.source === source) }));
-  const known = tables.every(({ table }) => table?.status === 'complete' && table.observedCount != null);
-  const available = tables.some(({ table }) => table && table.status !== 'unavailable' && table.observedCount != null);
-  const total = known ? tables.reduce((count, { table }) => count + (table?.observedCount ?? 0), 0) : 'Unknown';
+  const complete = tables.every(({ table }) => table?.status === 'complete' && table.observedCount != null);
+  const observed = tables.flatMap(({ table }) => table && table.status !== 'unavailable' && table.observedCount != null
+    ? [table.observedCount] : []);
+  const total = observed.reduce((sum, count) => sum + count, 0);
   return (
     <section className="overview-panel" aria-labelledby="overview-listeners">
       <header className="overview-panel-heading">
         <h2 id="overview-listeners">Listening ports</h2>
         <Link to="/services" className="text-link">Open Services <ArrowRight size={14} aria-hidden="true" /></Link>
       </header>
-      <p className="overview-value"><span className="sr-only">Total sockets </span>{total}
-        {known && <span>{total === 1 ? ' socket' : ' sockets'}</span>}</p>
-      {error && <p className="overview-feedback" role="alert">{counts ? 'Stale · ' + error : error}</p>}
-      {counts && !known && <p className="muted">{available ? 'Partial listener inventory' : 'Listener data unavailable'}</p>}
+      <p className="overview-value"><span className="sr-only">Total sockets </span>{complete ? total
+        : observed.length ? 'At least ' + total : 'Unknown'}
+        {complete && <span>{total === 1 ? ' socket' : ' sockets'}</span>}</p>
+      <div className="overview-feedback-slot">
+        {error && <p className="overview-feedback" role="alert">{observed.length ? 'Stale · ' + error : error}</p>}
+        {counts && !complete && <p className="muted">{observed.length ? 'Partial listener inventory' : 'Listener data unavailable'}</p>}
+      </div>
       <dl className="overview-listener-groups tabular">
         {tables.map(({ label, table }) => (
           <div key={label}>
@@ -169,7 +177,7 @@ export function OverviewScreen({ workspace, listeners, system, storage, registra
 export function OverviewPage() {
   const client = useQueryClient();
   const workspace = useQuery(workspaceProjects);
-  const listeners = useQuery(overviewListenerCounts);
+  const listeners = useOverviewListenerCounts();
   const { data: system, refresh: refreshSystem } = useSystemMonitor();
   const storage = useSettingsStorage();
   const registration = useMutation(workspaceMutationOptions(client, () => {}));
@@ -178,7 +186,7 @@ export function OverviewPage() {
   const outcome = registration.data?.outcome;
   const feedback = outcome === 'registered' ? 'Project registered.'
     : outcome === 'alreadyRegistered' ? 'Project is already registered.' : undefined;
-  const refreshing = workspace.isFetching || listeners.isFetching || system.fetching ||
+  const refreshing = workspace.isFetching || system.fetching ||
     storage.capability.isFetching || storage.settings.isFetching;
 
   return (
@@ -188,7 +196,7 @@ export function OverviewPage() {
       registration={{ pending: registration.isPending, feedback, error: registration.error?.message }}
       refreshing={refreshing} onRegister={onRegister} onRefresh={() => Promise.all([
         workspace.refetch({ cancelRefetch: false }),
-        listeners.refetch({ cancelRefetch: false }),
+        listeners.refresh(),
         storage.refresh(),
         system.active ? refreshSystem() : undefined,
       ])} />

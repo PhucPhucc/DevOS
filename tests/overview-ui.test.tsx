@@ -5,7 +5,8 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import type { ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { usesSystemMonitor } from '../src/app/navigation';
-import { overviewListenerCounts } from '../src/features/overview/overview-data';
+import { observeWindowAttention } from '../src/app/window-attention';
+import { createOverviewCountsPoll, overviewListenerCounts } from '../src/features/overview/overview-data';
 import { OverviewScreen } from '../src/features/overview/overview-page';
 import { emptyMonitor, SystemMonitor, systemMonitorKey } from '../src/features/system/system-monitor';
 import type { ListenerCounts } from '../src/ipc/listeners';
@@ -74,7 +75,7 @@ test('an independent Workspace and storage failure leaves socket counts and CPU 
   expect(html).toContain('dateTime="' + stamp + '"');
 });
 
-test('partial socket coverage preserves observed zero and keeps the total unknown', () => {
+test('partial socket coverage preserves observed zero and shows the aggregate lower bound', () => {
   const html = render({
     workspace: { data: [] },
     listeners: { error: 'Count refresh timed out.', data: { ...counts, tables: [
@@ -87,13 +88,20 @@ test('partial socket coverage preserves observed zero and keeps the total unknow
   expect(html).toContain('No registered projects');
   expect(html).toContain('Partial listener inventory');
   expect(html).toContain('Stale · Count refresh timed out.');
-  expect(html).toContain('Total sockets </span>Unknown');
+  expect(html).toContain('Total sockets </span>At least 2');
   expect(html).toContain('<dt>TCP IPv4</dt><dd>0</dd>');
   expect(html).toContain('<dt>TCP IPv6</dt><dd>2 observed</dd>');
   expect(html).toContain('<dt>UDP IPv4</dt><dd>0 observed</dd>');
   expect(html).toContain('<dt>UDP IPv6</dt><dd>Unknown</dd>');
   expect(render()).toContain('Registered projects </span>Unknown');
   expect(render()).toContain('Total sockets </span>Unknown');
+  const empty = { ...counts, tables: counts.tables.map((table) => ({ ...table, observedCount: 0 })) };
+  expect(render({ listeners: { data: empty } })).toContain('Total sockets </span>0<span> sockets</span>');
+  const partialZero: ListenerCounts = { ...empty, tables: [
+    { source: 'tcp4', status: 'partial', observedCount: 0 },
+    { source: 'tcp6', status: 'unavailable', observedCount: null },
+  ] };
+  expect(render({ listeners: { data: partialZero } })).toContain('Total sockets </span>At least 0');
 });
 
 test('workspace shows at most five recent projects with exact inspector links', () => {
@@ -109,20 +117,76 @@ test('workspace shows at most five recent projects with exact inspector links', 
   expect(html.indexOf('Fixture 6')).toBeLessThan(html.indexOf('Fixture 2'));
 });
 
-test('overview requests the count-only IPC and schedules no listener refetch interval', async () => {
+test('Overview polls only count IPC at 2s and 5s, retains stale data, and stops hidden or off-route', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
   const client = new QueryClient();
   const calls: unknown[] = [];
+  let elapsed = 0;
+  const queue = new Map<() => void, number>();
+  const clock = {
+    elapsed: () => elapsed,
+    schedule(run: () => void, delay: number) {
+      queue.set(run, elapsed + delay);
+      return () => { queue.delete(run); };
+    },
+  };
+  const poll = createOverviewCountsPoll(client, clock);
+  const webview = new EventTarget() as Window;
+  const page = Object.assign(new EventTarget(), { visibilityState: 'hidden', hasFocus: () => true }) as Document;
+  const close = observeWindowAttention(poll.setAttention, page, webview);
+  async function advance(to: number) {
+    elapsed = to;
+    for (const [run, due] of [...queue]) {
+      if (due > elapsed) continue;
+      queue.delete(run);
+      run();
+      await poll.refresh();
+    }
+  }
   try {
     mockIPC((command, payload) => {
-      calls.push([command, payload]);
-      return counts;
+      calls.push([elapsed, command, payload]);
+      if (elapsed === 4_000) throw new Error('Count refresh failed.');
+      if (elapsed === 9_000) {
+        return { ...counts, tables: counts.tables.map((table) => ({ ...table, status: 'unavailable', observedCount: null })) };
+      }
+      return { ...counts, sampledAt: new Date(elapsed).toISOString() };
     });
-    expect(await client.fetchQuery(overviewListenerCounts)).toEqual(counts);
-    expect(calls).toEqual([['get_listener_counts', {}]]);
+    await poll.refresh();
+    expect(calls).toEqual([]);
+    Object.assign(page, { visibilityState: 'visible' });
+    page.dispatchEvent(new Event('visibilitychange'));
+    await advance(0);
+    await advance(1_999);
+    expect(calls).toHaveLength(1);
+    await advance(2_000);
+    const previous = client.getQueryData(overviewListenerCounts.queryKey);
+    await advance(4_000);
+    expect(client.getQueryState(overviewListenerCounts.queryKey)).toMatchObject({ status: 'error', data: previous });
+    webview.dispatchEvent(new Event('blur'));
+    await advance(8_999);
+    expect(calls).toHaveLength(3);
+    await advance(9_000);
+    const denied = client.getQueryState(overviewListenerCounts.queryKey);
+    expect(denied?.error?.message).toBe('Listener data unavailable.');
+    expect(denied).toMatchObject({ data: previous });
+    expect(render({ listeners: { data: denied?.data, error: denied?.error?.message } })).toContain('Stale · Listener data unavailable.');
+
+    webview.dispatchEvent(new Event('pagehide'));
+    await advance(20_000);
+    await poll.refresh();
+    expect(calls).toHaveLength(4);
+    webview.dispatchEvent(new Event('pageshow'));
+    await advance(20_000);
+    expect(client.getQueryState(overviewListenerCounts.queryKey)?.status).toBe('success');
+    close(); // Overview unmounted when navigating to System or Services.
+    await advance(30_000);
+    expect(queue.size).toBe(0);
+    expect(calls).toEqual([0, 2_000, 4_000, 9_000, 20_000].map((at) => [at, 'get_listener_counts', {}]));
     expect(overviewListenerCounts.refetchInterval).toBe(false);
   } finally {
+    close();
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');

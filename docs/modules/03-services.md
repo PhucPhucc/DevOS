@@ -51,5 +51,10 @@ Unknown ownership accepted; port conflicts never auto-killed; lifecycle and outp
 
 The optimized build ran on Fedora 44 Niri Wayland with isolated app data and real loopback sockets. It passed exact-port search, row selection by click and arrow key, focus return after closing the inspector or Scope dialog, and the Services `Ctrl+R` shortcut. A test-only TCP IPv4 read denial produced a partial-inventory banner in the fixed status slot. The table and inspector fit at 1280×800, 1180×760, 900×600, and 640×460 with independent pane scrolling. The smallest viewport used a test-process geometry override and a restart of the app.
 
+## Phase 2 gate verification
+
+- A renderer regression test advanced the Services scheduler across two 2-second endpoint refreshes, a visible-unfocused interval, refocus while awaiting attribution, and a timed-out attribution refresh. The verified project and process labels stayed visible. The inspector showed **Last verified** for paused, awaiting-fresh, and failed attribution.
+- The existing Rust test `project_attribution_distinguishes_inside_outside_and_a_replaced_root` resolves a process working in a registered project’s subdirectory and rejects a sibling directory.
+
 ## Out of scope
 Arbitrary process kill, remote services. Do not implement later-phase behavior without approval.

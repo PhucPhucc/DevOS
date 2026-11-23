@@ -124,6 +124,69 @@ test('a process result arriving after Services loses attention is discarded', as
   expect(time.pending()).toBe(0);
 });
 
+test('verified project and process labels survive endpoint refreshes, pause, and attribution failure', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const endpointReads: number[] = [];
+  const ownerReads: number[] = [];
+  let rejectAttribution!: (reason: unknown) => void;
+  const monitor = new ListenerMonitor(client, {
+    endpoints: async () => {
+      endpointReads.push(time.elapsed());
+      return inventory([socket], new Date(time.elapsed()).toISOString());
+    },
+    owners: () => {
+      ownerReads.push(time.elapsed());
+      if (ownerReads.length > 1) return new Promise((_, reject) => { rejectAttribution = reject; });
+      return Promise.resolve({ sampledAt: stamp, issues: [], processes: [
+        { id: socket.id, pid: 990, processName: 'verified-dev-server', issue: null, projectId: 'p1', projectMatchReason: null },
+      ] });
+    },
+  }, time);
+  function expectAttribution(status: 'Resolved' | 'Last verified') {
+    const markup = renderToStaticMarkup(<ServicesScreen projects={new Map([['p1', 'Verified project']])}
+      endpoints={client.getQueryData(listenerKey) ?? emptyFeed} owners={client.getQueryData(processKey) ?? emptyFeed}
+      refresh={monitor.refreshPorts} />);
+    expect(markup).toContain('<span>Verified project</span>');
+    expect(markup).toContain('<td data-column="process">verified-dev-server</td>');
+    expect(markup).toContain('<dt>Process</dt><dd>verified-dev-server · PID 990</dd>');
+    expect(markup).toContain('<dt>Attribution</dt><dd>Verified project</dd>');
+    expect(markup).toContain('<dt>Process status</dt><dd>' + status + '</dd>');
+  }
+
+  monitor.setAttention('focused');
+  time.step(0);
+  await settle();
+  expectAttribution('Resolved');
+  for (let index = 0; index < 2; index++) {
+    time.step(2_000);
+    expectAttribution('Resolved');
+    await settle();
+    expectAttribution('Resolved');
+  }
+  expect(endpointReads).toEqual([0, 2_000, 4_000]);
+  expect(ownerReads).toEqual([0]);
+
+  monitor.setAttention('unfocused');
+  time.step(5_000);
+  await settle();
+  expectAttribution('Last verified');
+  expect(endpointReads).toEqual([0, 2_000, 4_000, 9_000]);
+  expect(ownerReads).toEqual([0]);
+
+  monitor.setAttention('focused');
+  time.step(0);
+  expectAttribution('Last verified');
+  rejectAttribution({ code: 'TIMEOUT', message: 'Attribution timed out.', retryable: true });
+  await settle();
+  time.step(2_000);
+  await settle();
+  expectAttribution('Last verified');
+  expect(ownerReads).toEqual([0, 9_000]);
+  monitor.setAttention('hidden');
+  client.clear();
+});
+
 test('projects lead the list and exact-port search exposes collapsed matches with a reason', () => {
   const outside: ListenerRow = {
     ...socket, id: 'tcp4:52:127.0.0.1:3000', inode: '52', addressFamily: 'ipv4',
