@@ -8,15 +8,21 @@ Only stop owned live runs. Use isolated process group where supported, verify gr
 
 ## Editor launch
 
-Editor launches use a fresh process session and discard standard streams. Rust reap support does not retain a PID for process control. Linux `no_new_privs` prevents gaining privileges through the selected binary. The kernel handles explicitly selected shebang executables. A plain file that the kernel cannot execute fails without a shell fallback.
+Editor launches use a fresh process session and discard standard streams. Rust reap support does not retain a PID for process control. DevOS rejects selected executables carrying setuid, setgid, or file capabilities. It does not set `no_new_privs` on the editor, so descendants use the session's normal privilege rules. A flag already inherited by DevOS remains in force. The Git worker still requires `no_new_privs` with Landlock. The kernel handles explicitly selected shebang executables. A plain file that the kernel cannot execute fails without a shell fallback.
+
+After successful execution, DevOS observes the immediate child for up to two seconds without blocking the desktop thread. An early exit reports the exit code or signal. A child still running at the deadline continues independently. PID and exit status describe the immediate child, which can hand off to an already running editor. Launch details display the environment variable names only.
 
 - `HOME` locates editor preferences and user data.
 - `DISPLAY` and `WAYLAND_DISPLAY` identify the active graphical server.
 - `XDG_RUNTIME_DIR` locates Wayland and other user-session sockets.
+- `XDG_DATA_DIRS` and `XDG_CONFIG_HOME` locate desktop data and user configuration.
+- `XDG_CURRENT_DESKTOP` and `XDG_SESSION_TYPE` identify the desktop and session backend.
 - `XAUTHORITY` supports authentication to the X server.
 - `DBUS_SESSION_BUS_ADDRESS` supports activation and existing-instance handoff.
 - `LANG` preserves the desktop locale.
-- The fixed `PATH=/usr/bin:/bin` supports executables that rely on system utilities.
+- `PATH` comes from the DevOS parent environment. DevOS keeps existing canonical absolute directories outside the selected project, in their original order. If none survive, it uses `/usr/bin:/bin`. Terminal and desktop launches may start with different paths.
+
+The editor receives only these allowlisted variables. DevOS does not forward `SSH_AUTH_SOCK`, so a shell or tool that needs SSH agent access must establish it separately. Credentials and loader and language injection variables are excluded.
 ## Health and ports
 Listening socket existence != HTTP health. Track protocol/address/port separately; IPv4/IPv6 and wildcard handling. Health checks only user-configured loopback HTTP(S), short timeout, bounded response, no redirects to external hosts. Do not automatically kill conflicts. Unknown ownership is valid.
 ## Logs

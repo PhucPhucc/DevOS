@@ -8,8 +8,10 @@
 - Workspace registry with native folder selection, restart persistence, manifest-name detection, and target-specific unregister confirmation.
 - On-demand Workspace Git status through a read-only, Landlock-confined Gitoxide worker.
 - Saved editor profiles with native selection, launch confirmation, and detached execution from the verified project directory.
+- Editor launch feedback on the project row with typed refusals, OS start failures, PID or early exit, and expandable launch details.
 - Visible Git status exclusions for tracked environment paths, with explicit unavailable reasons for gitfiles, indexed submodules, and alternate object stores.
 ### Status
+- Phase 1 release gate passed automated checks and optimized smoke tests with the installed VS Code 1.146.0 RPM native binary under nested Niri Wayland. The verification records terminal and desktop PATH behavior, the installed wrapper's permission refusal, and separate DMA-BUF startup diagnostics. See the [Phase 1 release gate](modules/02-workspace.md#phase-1-release-gate).
 - Phase 1 checkpoint 3 passed 37 Rust tests, 14 Bun tests, and a Fedora Niri Wayland smoke test for confirmed editor launch, restart persistence, cancellation, and project replacement. See [Checkpoint 3 verification](modules/02-workspace.md#checkpoint-3-verification).
 - Phase 1 checkpoint 2 passed 28 Rust tests, 14 Bun tests, and an optimized Fedora Niri Wayland smoke test. See the [Git status verification](modules/02-workspace.md#checkpoint-2-verification).
 - Phase 1 checkpoint 1 passed the automated checks and a Fedora Niri Wayland smoke test for registry persistence, denied access, and unregistering without deleting project files. See the [Workspace verification](modules/02-workspace.md#checkpoint-1-verification).

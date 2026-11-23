@@ -190,7 +190,18 @@ mod tests {
     fn confinement_denies_outside_reads_writes_and_execution() {
         const OUTSIDE_FILE: &str = "DEVOS_TEST_GIT_OUTSIDE_FILE";
         if let Some(outside) = std::env::var_os(OUTSIDE_FILE) {
+            use std::io::Read;
+            let mut proc_status = std::fs::File::open("/proc/thread-self/status").unwrap();
             confine(&io::stdin()).unwrap();
+            let mut status = String::new();
+            proc_status.read_to_string(&mut status).unwrap();
+            assert_eq!(
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("NoNewPrivs:"))
+                    .map(str::trim),
+                Some("1")
+            );
             assert_eq!(std::fs::read("allowed.txt").unwrap(), b"fixture");
             let denied = io::ErrorKind::PermissionDenied;
             assert_eq!(std::fs::read(outside).unwrap_err().kind(), denied);

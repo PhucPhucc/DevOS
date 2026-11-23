@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { normalizeIpcError } from './settings';
+import { normalizeIpcError, type IpcError } from './settings';
 
 export type Project = {
   id: string;
@@ -17,7 +17,24 @@ export type RegisterResult =
   | { outcome: 'cancelled' };
 
 export type RemoveResult = { outcome: 'removed' | 'cancelled' };
-export type LaunchEditorResult = { outcome: 'spawned' | 'cancelled' };
+type LaunchDetails = {
+  executable: string | null;
+  argv: string[] | null;
+  cwd: string;
+  environmentNames: string[] | null;
+};
+export type LaunchEditorResult =
+  | { outcome: 'cancelled' }
+  | ({ details: LaunchDetails } & (
+    | { outcome: 'spawned'; pid: number }
+    | { outcome: 'exited'; pid: number; code: number | null; signal: number | null }
+    | {
+      outcome: 'failed';
+      stage: 'refusedBeforeExec' | 'execFailed' | 'observationFailed';
+      error: IpcError;
+      errno: number | null;
+    }
+  ));
 
 export type GitUnavailableReason =
   | 'notRepository' | 'accessDenied' | 'engineUnavailable' | 'unsupportedRepository'

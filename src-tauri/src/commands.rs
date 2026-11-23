@@ -36,8 +36,13 @@ enum ErrorCode {
     UnsupportedPath,
     EditorNotFound,
     EditorInvalid,
+    EditorWritable,
+    EditorSetId,
+    EditorFileCapabilities,
+    EditorCapabilityCheckFailed,
     EditorChanged,
     EditorLaunchFailed,
+    EditorObservationFailed,
 }
 
 #[derive(Serialize)]

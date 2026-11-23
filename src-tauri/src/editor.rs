@@ -1,12 +1,16 @@
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr, OsString},
     io,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, process::CommandExt},
+        unix::{
+            ffi::OsStrExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::Path,
     process::Stdio,
+    time::Duration,
 };
 
 use rustix::{
@@ -14,6 +18,7 @@ use rustix::{
     io::{Errno, FdFlags, fcntl_setfd},
     process::{fchdir, setsid},
 };
+use serde::Serialize;
 
 const MAX_OPTIONS: usize = 16;
 const PROJECT_PLACEHOLDER: &str = "{projectPath}";
@@ -22,6 +27,10 @@ const GUI_ENV: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_HOME",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
     "XAUTHORITY",
     "DBUS_SESSION_BUS_ADDRESS",
     "LANG",
@@ -35,10 +44,63 @@ pub(crate) enum EditorError {
     Invalid,
     #[error("editor execution was denied")]
     Denied,
+    #[error("the editor executable is group- or world-writable")]
+    Writable,
+    #[error("the editor executable has set-ID bits")]
+    SetId,
+    #[error("the editor executable has file capabilities")]
+    FileCapabilities,
+    #[error("the editor executable's file capabilities could not be checked")]
+    CapabilityCheck,
     #[error("editor identity changed")]
     Changed,
     #[error("editor could not start")]
     Launch,
+    #[error("the operating system could not start the editor")]
+    Exec(Option<i32>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LaunchDetails {
+    pub executable: Option<String>,
+    pub argv: Option<Vec<String>>,
+    pub cwd: String,
+    pub environment_names: Option<Vec<String>>,
+}
+
+pub(crate) struct PreparedLaunch {
+    argv: Vec<CString>,
+    env: Vec<CString>,
+    cwd: OwnedFd,
+}
+
+impl PreparedLaunch {
+    pub(crate) fn new(details: &mut LaunchDetails, cwd: OwnedFd) -> Result<Self, EditorError> {
+        let argv = details
+            .argv
+            .as_ref()
+            .ok_or(EditorError::Invalid)?
+            .iter()
+            .map(|arg| CString::new(arg.as_str()).map_err(|_| EditorError::Invalid))
+            .collect::<Result<Vec<_>, _>>()?;
+        let project = Path::new(&format!("/proc/self/fd/{}", cwd.as_raw_fd()))
+            .canonicalize()
+            .map_err(|_| EditorError::Launch)?;
+        details.cwd = project.to_str().ok_or(EditorError::Invalid)?.to_owned();
+        let env = editor_environment(&project, |name| std::env::var_os(name))?;
+        details.environment_names = Some(
+            env.iter()
+                .filter_map(|entry| {
+                    let (name, _) = entry
+                        .as_bytes()
+                        .split_at(entry.as_bytes().iter().position(|&byte| byte == b'=')?);
+                    std::str::from_utf8(name).ok().map(str::to_owned)
+                })
+                .collect(),
+        );
+        Ok(Self { argv, env, cwd })
+    }
 }
 
 pub(crate) struct VerifiedEditor {
@@ -87,6 +149,48 @@ pub(crate) fn resolve_args(template: &[String]) -> Result<Vec<&str>, EditorError
         .collect())
 }
 
+pub(crate) fn launch_argv(
+    executable: &str,
+    template: &[String],
+) -> Result<Vec<String>, EditorError> {
+    Ok(std::iter::once(executable)
+        .chain(resolve_args(template)?)
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(crate) enum ObservedLaunch {
+    Spawned {
+        pid: u32,
+    },
+    Exited {
+        pid: u32,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+}
+
+pub(crate) async fn observe_launch(
+    mut child: tokio::process::Child,
+    window: Duration,
+) -> io::Result<ObservedLaunch> {
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other("missing editor PID"))?;
+    match tokio::time::timeout(window, child.wait()).await {
+        Ok(result) => {
+            let status = result?;
+            Ok(ObservedLaunch::Exited {
+                pid,
+                code: status.code(),
+                signal: status.signal(),
+            })
+        }
+        // Dropping a live Tokio child leaves it running and arranges reaping.
+        Err(_) => Ok(ObservedLaunch::Spawned { pid }),
+    }
+}
+
 pub(crate) fn canonical_editor(path: &Path) -> Result<String, EditorError> {
     path.canonicalize()
         .map_err(|error| from_io(&error))?
@@ -115,10 +219,17 @@ impl VerifiedEditor {
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(EditorError::Invalid);
         }
-        if stat.st_mode & (libc::S_ISUID | libc::S_ISGID | libc::S_IWGRP | libc::S_IWOTH) != 0 {
-            return Err(EditorError::Denied);
+        if stat.st_mode & (libc::S_ISUID | libc::S_ISGID) != 0 {
+            return Err(EditorError::SetId);
+        }
+        if stat.st_mode & (libc::S_IWGRP | libc::S_IWOTH) != 0 {
+            return Err(EditorError::Writable);
         }
         let pinned_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        check_file_capabilities(fs::getxattr_query(
+            pinned_path.as_str(),
+            c"security.capability",
+        ))?;
         fs::accessat(
             fs::CWD,
             pinned_path.as_str(),
@@ -143,22 +254,9 @@ impl VerifiedEditor {
 
     pub(crate) fn spawn(
         self,
-        executable: &str,
-        template: &[String],
-        cwd: OwnedFd,
+        launch: PreparedLaunch,
     ) -> Result<tokio::process::Child, EditorError> {
-        let argv = std::iter::once(executable)
-            .chain(resolve_args(template)?)
-            .map(|arg| CString::new(arg).map_err(|_| EditorError::Invalid))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut env = vec![c"PATH=/usr/bin:/bin".to_owned()];
-        for name in GUI_ENV {
-            if let Some(value) = std::env::var_os(name) {
-                let mut entry = format!("{name}=").into_bytes();
-                entry.extend_from_slice(value.as_bytes());
-                env.push(CString::new(entry).map_err(|_| EditorError::Invalid)?);
-            }
-        }
+        let PreparedLaunch { argv, env, cwd } = launch;
         let mut command = std::process::Command::new("/proc/self/exe");
         command
             .env_clear()
@@ -174,16 +272,6 @@ impl VerifiedEditor {
                 setsid()?;
                 fchdir(&cwd)?;
                 if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as _) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::prctl(
-                    libc::PR_SET_NO_NEW_PRIVS,
-                    1 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                ) == -1
-                {
                     return Err(io::Error::last_os_error());
                 }
                 // Linux needs this descriptor to survive exec for selected shebang
@@ -204,14 +292,51 @@ impl VerifiedEditor {
         }
         tokio::process::Command::from(command)
             .spawn()
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::PermissionDenied {
-                    EditorError::Denied
-                } else {
-                    EditorError::Launch
-                }
-            })
+            .map_err(|error| EditorError::Exec(error.raw_os_error()))
     }
+}
+
+fn check_file_capabilities(result: rustix::io::Result<usize>) -> Result<(), EditorError> {
+    match result {
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
+        Ok(_) => Err(EditorError::FileCapabilities),
+        Err(_) => Err(EditorError::CapabilityCheck),
+    }
+}
+
+fn editor_environment(
+    project: &Path,
+    read: impl Fn(&str) -> Option<OsString>,
+) -> Result<Vec<CString>, EditorError> {
+    let path = filtered_path(read("PATH").as_deref(), project);
+    std::iter::once(("PATH", path))
+        .chain(
+            GUI_ENV
+                .iter()
+                .filter_map(|&name| read(name).map(|value| (name, value))),
+        )
+        .map(|(name, value)| {
+            let mut entry = format!("{name}=").into_bytes();
+            entry.extend_from_slice(value.as_bytes());
+            CString::new(entry).map_err(|_| EditorError::Invalid)
+        })
+        .collect()
+}
+
+fn filtered_path(path: Option<&OsStr>, project: &Path) -> OsString {
+    let entries: Vec<_> = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|entry| entry.is_absolute())
+        .filter_map(|entry| entry.canonicalize().ok())
+        .filter(|entry| entry.is_dir() && !entry.starts_with(project))
+        // An absolute symlink can resolve to a name containing the PATH separator.
+        .filter(|entry| !entry.as_os_str().as_bytes().contains(&b':'))
+        .collect();
+    if entries.is_empty() {
+        return OsString::from("/usr/bin:/bin");
+    }
+    std::env::join_paths(entries).expect("canonical PATH entries contain no separator")
 }
 
 fn pointers<const N: usize>(strings: &[CString]) -> [*mut libc::c_char; N] {

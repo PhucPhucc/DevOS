@@ -85,12 +85,9 @@ export function WorkspacePage() {
                     ? <p className="muted">Manifest inspection unavailable</p>
                     : project.manifests.length > 0 && <p className="muted">{project.manifests.join(' · ')}</p>
                   : <p className="workspace-root-state">{rootLabels[project.rootState]}</p>}
-                {project.rootState === 'available' && (
-                  <>
-                    <ProjectEditor projectId={project.id} projectName={displayPath(project.name)} />
-                    <ProjectGitStatus projectId={project.id} projectName={displayPath(project.name)} />
-                  </>
-                )}
+                <ProjectEditor projectId={project.id} projectName={displayPath(project.name)}
+                  canLaunch={project.rootState === 'available'} />
+                {project.rootState === 'available' && <ProjectGitStatus projectId={project.id} projectName={displayPath(project.name)} />}
               </div>
               <button type="button" className="button secondary-button"
                 aria-label={`Remove ${displayPath(project.name)}`}

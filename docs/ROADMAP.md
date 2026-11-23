@@ -13,3 +13,5 @@ All items are planned. Implement in order; each gate requires tests and document
 | 7 | Podman parity, Niri/Noctalia adapters, optional LifeOS/OpenDeck integration | Separate security and compatibility review |
 
 No deadline is assumed. Do not implement future-phase modules as placeholders that imply operational functionality. Begin each phase with an approved implementation plan.
+
+Phase 1 includes manual project registration. Bounded discovery and favorites are deferred.

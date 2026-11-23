@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use gtk::{
     ButtonsType, Dialog, FileChooserAction, FileChooserDialog, MessageDialog, ResponseType,
@@ -15,15 +15,49 @@ use super::{
     },
 };
 use crate::{
-    editor::{self, EditorError, VerifiedEditor},
+    editor::{self, EditorError, LaunchDetails, ObservedLaunch, PreparedLaunch, VerifiedEditor},
     repositories::editors::EditorProfile,
 };
 
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
 pub(super) enum LaunchResult {
-    Spawned,
+    Spawned {
+        pid: u32,
+        details: LaunchDetails,
+    },
+    Exited {
+        pid: u32,
+        code: Option<i32>,
+        signal: Option<i32>,
+        details: LaunchDetails,
+    },
+    Failed {
+        stage: LaunchStage,
+        error: IpcError,
+        errno: Option<i32>,
+        details: LaunchDetails,
+    },
     Cancelled,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum LaunchStage {
+    RefusedBeforeExec,
+    ExecFailed,
+    ObservationFailed,
+}
+
+impl LaunchResult {
+    fn refused(error: IpcError, details: LaunchDetails) -> Self {
+        Self::Failed {
+            stage: LaunchStage::RefusedBeforeExec,
+            error,
+            errno: None,
+            details,
+        }
+    }
 }
 
 enum Selection {
@@ -42,7 +76,7 @@ pub(super) async fn launch_editor<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<LaunchResult, IpcError> {
     let input = validate::<ProjectRequest, _>(&webview, request)?;
-    let _action = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let action_lock = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
     let storage = state.inner().as_ref().map_err(startup_error)?;
     let projects = storage.projects();
@@ -64,47 +98,27 @@ pub(super) async fn launch_editor<R: Runtime>(
         })
         .collect();
     let Some(selection) =
-        native_dialog(&webview, move |parent| Ok(select_profile(parent, &labels))).await?
+        native_dialog(&webview, move |parent| select_profile(parent, &labels)).await?
     else {
         return Ok(LaunchResult::Cancelled);
     };
 
-    let (profile, save) = tauri::async_runtime::spawn_blocking(move || match selection {
-        Selection::Existing(index) => {
-            let profile = profiles
-                .into_iter()
-                .nth(index)
-                .ok_or(EditorError::Invalid)?;
-            VerifiedEditor::open(&profile.executable)?
-                .require_identity(&profile.executable_identity)?;
-            Ok((profile, false))
-        }
-        Selection::New {
-            name,
-            path,
-            options,
-        } => {
-            let name = name.trim();
-            if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
-                return Err(EditorError::Invalid);
-            }
-            let executable = editor::canonical_editor(&path)?;
-            let verified = VerifiedEditor::open(&executable)?;
-            let args_template = editor::args_template(&options)?;
-            Ok((
-                EditorProfile {
-                    name: name.to_owned(),
-                    executable,
-                    args_template,
-                    executable_identity: verified.identity,
-                },
-                true,
-            ))
-        }
+    let (details, profile) = tauri::async_runtime::spawn_blocking(move || {
+        let mut details = LaunchDetails {
+            cwd: project_path,
+            executable: None,
+            argv: None,
+            environment_names: None,
+        };
+        let profile = prepare_profile(selection, profiles, &mut details);
+        (details, profile)
     })
     .await
-    .map_err(|_| editor_error(EditorError::Launch))?
-    .map_err(editor_error)?;
+    .map_err(|_| editor_error(EditorError::Launch))?;
+    let (profile, save) = match profile {
+        Ok(profile) => profile,
+        Err(error) => return Ok(LaunchResult::refused(editor_error(error), details)),
+    };
 
     let argv = editor::resolve_args(&profile.args_template).map_err(editor_error)?;
     let args = argv
@@ -120,7 +134,7 @@ pub(super) async fn launch_editor<R: Runtime>(
     let preview = format!(
         "Editor: {}\nWorking directory: {}\nArguments: [{}]",
         display_path(&profile.executable),
-        display_path(&project_path),
+        display_path(&details.cwd),
         args,
     );
     let approved = native_dialog(&webview, move |parent| {
@@ -144,29 +158,117 @@ pub(super) async fn launch_editor<R: Runtime>(
         return Ok(LaunchResult::Cancelled);
     }
 
-    if save {
-        editors.save(&profile).await.map_err(database_error)?;
+    if save && let Err(error) = editors.save(&profile).await {
+        return Ok(LaunchResult::refused(database_error(error), details));
     }
-    let root = projects
-        .open_registered_root(input.project_id)
-        .await
-        .map_err(project_error)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let verified = VerifiedEditor::open(&profile.executable)?
-            .require_identity(&profile.executable_identity)?;
-        let child = verified.spawn(&profile.executable, &profile.args_template, root)?;
-        // Tokio arranges to reap dropped children. No launch state, output, or PID is kept.
-        drop(child);
-        Ok::<_, EditorError>(())
+    let root = match projects.open_registered_root(input.project_id).await {
+        Ok(root) => root,
+        Err(error) => return Ok(LaunchResult::refused(project_error(error), details)),
+    };
+    let (details, spawn) = tauri::async_runtime::spawn_blocking(move || {
+        let mut details = details;
+        let spawn = (|| {
+            let launch = PreparedLaunch::new(&mut details, root)?;
+            let verified = VerifiedEditor::open(&profile.executable)?
+                .require_identity(&profile.executable_identity)?;
+            verified.spawn(launch)
+        })();
+        (details, spawn)
     })
     .await
-    .map_err(|_| editor_error(EditorError::Launch))?
-    .map_err(editor_error)?;
+    .map_err(|_| editor_error(EditorError::Launch))?;
+    drop(action_lock);
 
-    Ok(LaunchResult::Spawned)
+    let child = match spawn {
+        Ok(child) => child,
+        Err(EditorError::Exec(errno)) => {
+            return Ok(LaunchResult::Failed {
+                stage: LaunchStage::ExecFailed,
+                error: editor_error(EditorError::Exec(errno)),
+                errno,
+                details,
+            });
+        }
+        Err(error) => return Ok(LaunchResult::refused(editor_error(error), details)),
+    };
+
+    Ok(
+        match editor::observe_launch(child, Duration::from_secs(2)).await {
+            Ok(ObservedLaunch::Spawned { pid }) => LaunchResult::Spawned { pid, details },
+            Ok(ObservedLaunch::Exited { pid, code, signal }) => LaunchResult::Exited {
+                pid,
+                code,
+                signal,
+                details,
+            },
+            Err(error) => LaunchResult::Failed {
+                stage: LaunchStage::ObservationFailed,
+                error: IpcError::new(
+                    ErrorCode::EditorObservationFailed,
+                    "The editor process started, but DevOS could not observe its exit status.",
+                    false,
+                ),
+                errno: error.raw_os_error(),
+                details,
+            },
+        },
+    )
 }
 
-fn select_profile(parent: &gtk::ApplicationWindow, labels: &[String]) -> Option<Selection> {
+fn prepare_profile(
+    selection: Selection,
+    profiles: Vec<EditorProfile>,
+    details: &mut LaunchDetails,
+) -> Result<(EditorProfile, bool), EditorError> {
+    let (mut profile, save) = match selection {
+        Selection::Existing(index) => (
+            profiles
+                .into_iter()
+                .nth(index)
+                .ok_or(EditorError::Invalid)?,
+            false,
+        ),
+        Selection::New {
+            name,
+            path,
+            options,
+        } => {
+            let executable = editor::canonical_editor(&path)?;
+            details.executable = Some(executable.clone());
+            let name = name.trim();
+            if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
+                return Err(EditorError::Invalid);
+            }
+            (
+                EditorProfile {
+                    name: name.to_owned(),
+                    executable,
+                    args_template: editor::args_template(&options)?,
+                    executable_identity: String::new(),
+                },
+                true,
+            )
+        }
+    };
+    details.executable = Some(profile.executable.clone());
+    details.argv = Some(editor::launch_argv(
+        &profile.executable,
+        &profile.args_template,
+    )?);
+    let verified = VerifiedEditor::open(&profile.executable)?;
+    if save {
+        profile.executable_identity = verified.identity;
+    } else {
+        verified.require_identity(&profile.executable_identity)?;
+    }
+    Ok((profile, save))
+}
+
+fn select_profile(
+    parent: &gtk::ApplicationWindow,
+    labels: &[String],
+) -> Result<Option<Selection>, IpcError> {
+    let invalid = || editor_error(EditorError::Invalid);
     if !labels.is_empty() {
         let dialog = profile_dialog(parent, "Choose editor", "Continue");
         let choices = gtk::ComboBoxText::new();
@@ -177,13 +279,15 @@ fn select_profile(parent: &gtk::ApplicationWindow, labels: &[String]) -> Option<
         choices.set_active(Some(0));
         dialog.content_area().add(&choices);
         dialog.show_all();
-        let choice = (dialog.run() == ResponseType::Accept)
-            .then(|| choices.active())
-            .flatten();
+        let accepted = dialog.run() == ResponseType::Accept;
+        let choice = choices.active();
         dialog.close();
-        let index = choice? as usize;
+        if !accepted {
+            return Ok(None);
+        }
+        let index = choice.ok_or_else(invalid)? as usize;
         if index < labels.len() {
-            return Some(Selection::Existing(index));
+            return Ok(Some(Selection::Existing(index)));
         }
     }
 
@@ -198,11 +302,13 @@ fn select_profile(parent: &gtk::ApplicationWindow, labels: &[String]) -> Option<
     );
     chooser.set_modal(true);
     chooser.set_local_only(true);
-    let path = (chooser.run() == ResponseType::Accept)
-        .then(|| chooser.filename())
-        .flatten();
+    let accepted = chooser.run() == ResponseType::Accept;
+    let path = chooser.filename();
     chooser.close();
-    let path = path?;
+    if !accepted {
+        return Ok(None);
+    }
+    let path = path.ok_or_else(invalid)?;
 
     let dialog = profile_dialog(parent, "New editor profile", "Continue");
     let name = gtk::Entry::new();
@@ -223,21 +329,23 @@ fn select_profile(parent: &gtk::ApplicationWindow, labels: &[String]) -> Option<
     layout.add(&options_label);
     layout.add(&options);
     dialog.show_all();
-    let selected = if dialog.run() == ResponseType::Accept {
-        let buffer = options.buffer()?;
-        let options = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)?
-            .to_string();
-        Some(Selection::New {
-            name: name.text().to_string(),
-            path,
-            options,
-        })
+    let selection = if dialog.run() == ResponseType::Accept {
+        options
+            .buffer()
+            .and_then(|buffer| buffer.text(&buffer.start_iter(), &buffer.end_iter(), true))
+            .map(|options| {
+                Some(Selection::New {
+                    name: name.text().to_string(),
+                    path,
+                    options: options.to_string(),
+                })
+            })
+            .ok_or_else(invalid)
     } else {
-        None
+        Ok(None)
     };
     dialog.close();
-    selected
+    selection
 }
 
 fn profile_dialog(parent: &gtk::ApplicationWindow, title: &str, action: &str) -> Dialog {
@@ -269,14 +377,69 @@ fn editor_error(error: EditorError) -> IpcError {
             ErrorCode::PermissionDenied,
             "DevOS cannot execute this editor. Check its permissions and choose a regular, non-privileged executable.",
         ),
+        EditorError::Writable => (
+            ErrorCode::EditorWritable,
+            "The selected executable is group- or world-writable.",
+        ),
+        EditorError::SetId => (
+            ErrorCode::EditorSetId,
+            "The selected executable has setuid or setgid bits.",
+        ),
+        EditorError::FileCapabilities => (
+            ErrorCode::EditorFileCapabilities,
+            "The selected executable has Linux file capabilities.",
+        ),
+        EditorError::CapabilityCheck => (
+            ErrorCode::EditorCapabilityCheckFailed,
+            "DevOS could not verify the selected executable's file capabilities.",
+        ),
         EditorError::Changed => (
             ErrorCode::EditorChanged,
             "The approved executable changed. Choose the executable again to approve its current identity.",
         ),
-        EditorError::Launch => (
+        EditorError::Launch | EditorError::Exec(_) => (
             ErrorCode::EditorLaunchFailed,
             "DevOS could not start the selected editor.",
         ),
     };
     IpcError::new(code, message, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn writable_selection_returns_typed_refusal_with_known_details() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("group-writable");
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let mut details = LaunchDetails {
+            cwd: root.path().to_str().unwrap().to_owned(),
+            executable: None,
+            argv: None,
+            environment_names: None,
+        };
+        let selection = Selection::New {
+            name: "Fixture".into(),
+            path: path.clone(),
+            options: String::new(),
+        };
+        let Err(error) = prepare_profile(selection, Vec::new(), &mut details) else {
+            panic!("a group-writable editor must be refused");
+        };
+        let wire =
+            serde_json::to_value(LaunchResult::refused(editor_error(error), details)).unwrap();
+        assert_eq!(wire["outcome"], "failed");
+        assert_eq!(wire["stage"], "refusedBeforeExec");
+        assert_eq!(wire["error"]["code"], "EDITOR_WRITABLE");
+        assert_eq!(wire["details"]["executable"], path.to_str().unwrap());
+        assert_eq!(
+            wire["details"]["argv"],
+            serde_json::json!([path, "--", "."])
+        );
+        assert!(wire["details"]["environmentNames"].is_null());
+    }
 }
