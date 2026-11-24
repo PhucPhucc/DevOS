@@ -40,6 +40,7 @@ import { useListenerMonitor } from './listener-provider';
 import {
   approvalStatusMeta,
   DEFAULT_RENDERED_LOG_LINES,
+  describeServiceHealth,
   EARLIER_LOG_FETCH_LIMIT,
   emptyServiceRunLogsStatus,
   emptyServiceRunsStatus,
@@ -47,6 +48,7 @@ import {
   formatForceStopFeedback,
   formatOutcomeReason,
   formatRunStateBadge,
+  formatServiceHealthBadge,
   formatServiceMutationFeedback,
   groupRunsByService,
   hasTrackedSubdirectoryMismatch,
@@ -320,8 +322,18 @@ function buildServiceColumns({
       id: 'state',
       label: 'State',
       render: (service) => {
-        const badge = formatRunStateBadge(runsByService.get(service.id)?.[0]);
-        return <StatusIndicator label={badge.label} tone={badge.tone} />;
+        const latestRun = runsByService.get(service.id)?.[0];
+        const badge = formatRunStateBadge(latestRun);
+        const healthBadge = formatServiceHealthBadge(service, latestRun);
+        if (!healthBadge) {
+          return <StatusIndicator label={badge.label} tone={badge.tone} />;
+        }
+        return (
+          <div className="service-state-cell">
+            <StatusIndicator label={badge.label} tone={badge.tone} />
+            <StatusIndicator label={healthBadge.label} tone={healthBadge.tone} />
+          </div>
+        );
       },
     },
     {
@@ -474,6 +486,8 @@ function ServiceInspector({
   const meta = approvalStatusMeta[service.approvalStatus];
   const latestRun = serviceRuns[0];
   const latestBadge = formatRunStateBadge(latestRun);
+  const healthBadge = formatServiceHealthBadge(service, latestRun);
+  const healthDetail = describeServiceHealth(service, latestRun);
   const activeRun = Boolean(latestRun && isActiveRunState(latestRun.state));
   const hasRootMismatch = service.manifestSource === 'package.json' && service.relativeCwd !== '';
   const canDirectApprove = service.approvalStatus !== 'approved' && !hasRootMismatch;
@@ -679,6 +693,7 @@ function ServiceInspector({
           <div className="service-inspector-badges">
             <StatusIndicator label={meta.label} tone={meta.tone} />
             <StatusIndicator label={latestBadge.label} tone={latestBadge.tone} />
+            {healthBadge && <StatusIndicator label={healthBadge.label} tone={healthBadge.tone} />}
           </div>
         </div>
 
@@ -895,6 +910,24 @@ function ServiceInspector({
             </section>
           )}
 
+          {healthDetail?.kind === 'unhealthy' && (
+            <section
+              className="service-lifecycle-notice"
+              data-tone={healthDetail.tone}
+              aria-label="Health check status"
+            >
+              <h3><OctagonAlert size={14} aria-hidden="true" /> {healthDetail.title}</h3>
+              <p className="selectable">{healthDetail.detail}</p>
+              <p className="muted tabular selectable">
+                Consecutive failures: {healthDetail.consecutiveFailures}
+                {healthDetail.checkedAt && <> · Last checked <SampleTime time={healthDetail.checkedAt} /></>}
+                {healthDetail.degraded && healthDetail.lastHealthyAt && (
+                  <> · Degraded · Last healthy <SampleTime time={healthDetail.lastHealthyAt} /></>
+                )}
+              </p>
+            </section>
+          )}
+
           {latestRun?.escapedDescendantsWarning && (
             <section className="service-drift-box" aria-label="Escaped descendants warning">
               <h3><ShieldAlert size={14} aria-hidden="true" /> Escaped descendants detected</h3>
@@ -981,6 +1014,34 @@ function ServiceInspector({
             <dd className="selectable">{displayPath(service.verifiedCwd)}</dd>
             <dt>Health URL</dt>
             <dd className="selectable">{service.healthUrl ? displayPath(service.healthUrl) : 'Not configured'}</dd>
+            {healthDetail && (
+              <>
+                <dt>Health check</dt>
+                {healthDetail.kind === 'inactive' ? (
+                  <dd className="muted">Inactive (probed while service is running)</dd>
+                ) : healthDetail.kind === 'checking' ? (
+                  <dd>Checking… · awaiting first response</dd>
+                ) : healthDetail.kind === 'healthy' ? (
+                  <dd className="selectable">
+                    Healthy
+                    {healthDetail.httpStatus !== null && ` · HTTP ${healthDetail.httpStatus}`}
+                    {healthDetail.latencyMs !== null && ` · ${healthDetail.latencyMs} ms`}
+                    {' · Last checked '}
+                    <SampleTime time={healthDetail.checkedAt ?? undefined} />
+                  </dd>
+                ) : (
+                  <dd className="selectable">
+                    {healthDetail.reasonSummary}
+                    {` · ${healthDetail.consecutiveFailures} ${healthDetail.consecutiveFailures === 1 ? 'failure' : 'failures'}`}
+                    {' · Last checked '}
+                    <SampleTime time={healthDetail.checkedAt ?? undefined} />
+                    {healthDetail.lastHealthyAt && (
+                      <> · Last healthy <SampleTime time={healthDetail.lastHealthyAt} /></>
+                    )}
+                  </dd>
+                )}
+              </>
+            )}
             <dt>Script tracking</dt>
             <dd className="selectable">{service.manifestSource && service.manifestScriptName
               ? `${service.manifestSource} · scripts.${displayPath(service.manifestScriptName)}`

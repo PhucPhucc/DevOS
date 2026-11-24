@@ -8,8 +8,10 @@ import {
 } from '../src/features/services/listener-monitor';
 import { ServicesScreen } from '../src/features/services/services-page';
 import {
+  describeServiceHealth,
   formatForceStopFeedback,
   formatRunStateBadge,
+  formatServiceHealthBadge,
   formatServiceMutationFeedback,
   hasTrackedSubdirectoryMismatch,
   isNameOnlyServiceEdit,
@@ -37,6 +39,7 @@ import type {
   ServiceDefinition,
   ServiceLogEntry,
   ServiceRun,
+  ServiceRunHealth,
   ServiceRunList,
   ServiceRunLogs,
 } from '../src/ipc/services';
@@ -1450,5 +1453,294 @@ test('bounded log cache enforces 2000 entries per run, 5 LRU runs, and purges on
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
     client.clear();
+  }
+});
+
+test('Checkpoint 3d loopback health checks render truthful states across table, Details, and Logs without stale Healthy badges', () => {
+  const endpoints = ready(inventory([socket]));
+  const unconfiguredService: ServiceDefinition = {
+    ...baseService,
+    id: 's-no-health',
+    healthUrl: null,
+  };
+  const runningUnconfigured: ServiceRun = {
+    ...baseRun,
+    serviceId: unconfiguredService.id,
+    state: 'running',
+    health: null,
+  };
+
+  // 1. Unconfigured healthUrl: running process + listening socket never invent HTTP health badges or rows
+  expect(formatServiceHealthBadge(unconfiguredService, runningUnconfigured)).toBeNull();
+  expect(describeServiceHealth(unconfiguredService, runningUnconfigured)).toBeNull();
+
+  const unconfiguredMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [unconfiguredService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [runningUnconfigured] } }}
+    />,
+  );
+  expect(unconfiguredMarkup).toContain('Running');
+  expect(unconfiguredMarkup).toContain('<dt>Health URL</dt><dd class="selectable">Not configured</dd>');
+  expect(unconfiguredMarkup).not.toContain('<dt>Health check</dt>');
+  expect(unconfiguredMarkup).not.toContain('Healthy');
+  expect(unconfiguredMarkup).not.toContain('Checking…');
+  expect(unconfiguredMarkup).not.toContain('service-state-cell');
+
+  // 2. Idle, stopping, exited, failed, or unknown runs with healthUrl clear live health badges and show Inactive
+  const staleHealthyPayload: ServiceRunHealth = {
+    status: 'healthy',
+    checkedAt: '2026-11-25T02:00:02.000Z',
+    lastHealthyAt: '2026-11-25T02:00:02.000Z',
+    httpStatus: 200,
+    latencyMs: 9,
+    consecutiveFailures: 0,
+    failureReason: null,
+  };
+  expect(formatServiceHealthBadge(baseService, undefined)).toBeNull();
+  expect(describeServiceHealth(baseService, undefined)).toEqual({ kind: 'inactive' });
+
+  for (const nonProbingState of ['stopping', 'exited', 'failed', 'unknown'] as const) {
+    const nonProbingRun: ServiceRun = {
+      ...baseRun,
+      state: nonProbingState,
+      exitCode: nonProbingState === 'exited' ? 0 : nonProbingState === 'failed' ? 1 : null,
+      endedAt: nonProbingState === 'stopping' ? null : '2026-11-25T02:01:00.000Z',
+      health: staleHealthyPayload,
+    };
+    expect(formatServiceHealthBadge(baseService, nonProbingRun)).toBeNull();
+    expect(describeServiceHealth(baseService, nonProbingRun)).toEqual({ kind: 'inactive' });
+
+    const inactiveMarkup = renderToStaticMarkup(
+      <ServicesScreen
+        endpoints={endpoints}
+        owners={emptyFeed}
+        refresh={async () => {}}
+        services={{ data: [baseService] }}
+        runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [nonProbingRun] } }}
+      />,
+    );
+    expect(inactiveMarkup).toContain('<dt>Health check</dt><dd class="muted">Inactive (probed while service is running)</dd>');
+    expect(inactiveMarkup).not.toContain('>Healthy<');
+    expect(inactiveMarkup).not.toContain('HTTP 200');
+  }
+
+  // 3. Active starting/running run awaiting first probe -> Checking…
+  const checkingRun: ServiceRun = {
+    ...baseRun,
+    state: 'starting',
+    health: {
+      status: 'checking',
+      checkedAt: null,
+      lastHealthyAt: null,
+      httpStatus: null,
+      latencyMs: null,
+      consecutiveFailures: 0,
+      failureReason: null,
+    },
+  };
+  expect(formatServiceHealthBadge(baseService, checkingRun)).toEqual({ label: 'Checking…', tone: 'neutral' });
+  const checkingMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [checkingRun] } }}
+    />,
+  );
+  expect(checkingMarkup).toContain('service-state-cell');
+  expect(checkingMarkup).toContain('Starting…');
+  expect(checkingMarkup).toContain('Checking… · awaiting first response');
+  expect(checkingMarkup).not.toContain('aria-label="Health check status"');
+
+  // 4. Healthy (2xx) on both Details tab and pinned Logs tab header
+  const healthyRun: ServiceRun = {
+    ...baseRun,
+    state: 'running',
+    health: {
+      status: 'healthy',
+      checkedAt: '2026-11-25T02:00:02.000Z',
+      lastHealthyAt: '2026-11-25T02:00:02.000Z',
+      httpStatus: 200,
+      latencyMs: 14,
+      consecutiveFailures: 0,
+      failureReason: null,
+    },
+  };
+  expect(formatServiceHealthBadge(baseService, healthyRun)).toEqual({ label: 'Healthy', tone: 'success' });
+
+  const healthyDetailsMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [healthyRun] } }}
+    />,
+  );
+  expect(healthyDetailsMarkup).toContain('data-tone="success"');
+  expect(healthyDetailsMarkup).toContain('>Healthy<');
+  expect(healthyDetailsMarkup).toContain('Healthy · HTTP 200 · 14 ms · Last checked ');
+  expect(healthyDetailsMarkup).toContain('2026-11-25 02:00:02 UTC');
+  expect(healthyDetailsMarkup).not.toContain('aria-label="Health check status"');
+
+  const healthyLogsTabMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [healthyRun] } }}
+      logs={{ snapshotsByRunId: { [healthyRun.runId]: makeRunLogs({ entries: [makeLogEntry(1)] }) } }}
+      initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs' }}
+    />,
+  );
+  expect(healthyLogsTabMarkup).toContain('role="log"');
+  expect(healthyLogsTabMarkup).toContain('>Healthy<');
+
+  // 5. Booting Unreachable (connectionRefused / timedOut before first healthy response -> warning, not Degraded)
+  const bootingRefusedRun: ServiceRun = {
+    ...baseRun,
+    health: {
+      status: 'unhealthy',
+      checkedAt: '2026-11-25T02:00:01.000Z',
+      lastHealthyAt: null,
+      httpStatus: null,
+      latencyMs: 2,
+      consecutiveFailures: 2,
+      failureReason: 'connectionRefused',
+    },
+  };
+  expect(formatServiceHealthBadge(baseService, bootingRefusedRun)).toEqual({ label: 'Unreachable', tone: 'warning' });
+  expect(
+    formatServiceHealthBadge(baseService, {
+      ...bootingRefusedRun,
+      health: { ...bootingRefusedRun.health!, failureReason: 'timedOut' },
+    }),
+  ).toEqual({ label: 'Unreachable', tone: 'warning' });
+
+  const bootingMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [bootingRefusedRun] } }}
+    />,
+  );
+  expect(bootingMarkup).toContain('>Unreachable<');
+  expect(bootingMarkup).toContain('data-tone="warning" aria-label="Health check status"');
+  expect(bootingMarkup).toContain('Loopback endpoint unreachable');
+  expect(bootingMarkup).toContain('Connection refused · 2 failures · Last checked ');
+  expect(bootingMarkup).not.toContain('Degraded');
+
+  // 6. Regressed Unhealthy (HTTP 503 & connectionRefused after prior 2xx -> danger + Degraded · Last healthy + bidi-safe URL)
+  const bidiHealthService: ServiceDefinition = {
+    ...baseService,
+    healthUrl: 'https://localhost:8443/health\u202e',
+  };
+  const degradedHttpRun: ServiceRun = {
+    ...baseRun,
+    health: {
+      status: 'unhealthy',
+      checkedAt: '2026-11-25T02:05:10.000Z',
+      lastHealthyAt: '2026-11-25T02:04:50.000Z',
+      httpStatus: 503,
+      latencyMs: 28,
+      consecutiveFailures: 3,
+      failureReason: 'httpStatus',
+    },
+  };
+  expect(formatServiceHealthBadge(bidiHealthService, degradedHttpRun)).toEqual({ label: 'Unhealthy', tone: 'danger' });
+  expect(
+    formatServiceHealthBadge(baseService, {
+      ...degradedHttpRun,
+      health: { ...degradedHttpRun.health!, httpStatus: null, failureReason: 'connectionRefused' },
+    }),
+  ).toEqual({ label: 'Unhealthy', tone: 'danger' });
+
+  const degradedMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [bidiHealthService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [degradedHttpRun] } }}
+    />,
+  );
+  expect(degradedMarkup).toContain('>Unhealthy<');
+  expect(degradedMarkup).toContain('data-tone="danger" aria-label="Health check status"');
+  expect(degradedMarkup).toContain('Unhealthy HTTP status (503)');
+  expect(degradedMarkup).toContain('https://localhost:8443/health\\u{202e}');
+  expect(degradedMarkup).toContain('Consecutive failures: 3');
+  expect(degradedMarkup).toContain('Degraded · Last healthy ');
+  expect(degradedMarkup).toContain('2026-11-25 02:04:50 UTC');
+  expect(degradedMarkup).toContain('HTTP 503 · 3 failures · Last checked ');
+
+  // 7. Redirect blocked (HTTP 302 -> warning, never followed)
+  const redirectRun: ServiceRun = {
+    ...baseRun,
+    health: {
+      status: 'unhealthy',
+      checkedAt: '2026-11-25T02:06:00.000Z',
+      lastHealthyAt: null,
+      httpStatus: 302,
+      latencyMs: 5,
+      consecutiveFailures: 1,
+      failureReason: 'redirectBlocked',
+    },
+  };
+  expect(formatServiceHealthBadge(baseService, redirectRun)).toEqual({ label: 'Redirect blocked', tone: 'warning' });
+  const redirectMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [redirectRun] } }}
+    />,
+  );
+  expect(redirectMarkup).toContain('>Redirect blocked<');
+  expect(redirectMarkup).toContain('Redirect blocked (HTTP 302)');
+  expect(redirectMarkup).toContain('DevOS never follows health-check redirects');
+  expect(redirectMarkup).toContain('Redirect blocked (HTTP 302) · 1 failure · Last checked ');
+
+  // 8. TLS & malformed/connection failure variants render clear, specific diagnostics
+  const failureExpectations = [
+    ['tlsUntrusted', 'TLS certificate untrusted', 'verified TLS certificates'],
+    ['tlsUnavailable', 'System TLS backend unavailable', 'glib-networking'],
+    ['tlsError', 'TLS handshake failed', 'verified TLS connection'],
+    ['invalidHttpResponse', 'Invalid HTTP health response', 'HTTP/1.x status response'],
+    ['connectionFailed', 'Loopback health check failed', 'Could not complete the loopback health request'],
+  ] as const;
+  for (const [reason, expectedTitle, expectedDetail] of failureExpectations) {
+    const failureRun: ServiceRun = {
+      ...baseRun,
+      health: {
+        status: 'unhealthy',
+        checkedAt: '2026-11-25T02:07:00.000Z',
+        lastHealthyAt: null,
+        httpStatus: null,
+        latencyMs: null,
+        consecutiveFailures: 1,
+        failureReason: reason,
+      },
+    };
+    expect(formatServiceHealthBadge(baseService, failureRun)).toEqual({ label: 'Unhealthy', tone: 'danger' });
+    const failureMarkup = renderToStaticMarkup(
+      <ServicesScreen
+        endpoints={endpoints}
+        owners={emptyFeed}
+        refresh={async () => {}}
+        services={{ data: [baseService] }}
+        runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [failureRun] } }}
+      />,
+    );
+    expect(failureMarkup).toContain(expectedTitle);
+    expect(failureMarkup).toContain(expectedDetail);
   }
 });

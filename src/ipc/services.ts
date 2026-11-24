@@ -113,6 +113,29 @@ export type ServiceRunState =
   | 'failed'
   | 'unknown';
 
+export type ServiceHealthStatus = 'checking' | 'healthy' | 'unhealthy';
+
+export type HealthFailureReason =
+  | 'connectionRefused'
+  | 'timedOut'
+  | 'httpStatus'
+  | 'redirectBlocked'
+  | 'invalidHttpResponse'
+  | 'tlsUntrusted'
+  | 'tlsUnavailable'
+  | 'tlsError'
+  | 'connectionFailed';
+
+export type ServiceRunHealth = {
+  status: ServiceHealthStatus;
+  checkedAt: string | null;
+  lastHealthyAt: string | null;
+  httpStatus: number | null;
+  latencyMs: number | null;
+  consecutiveFailures: number;
+  failureReason: HealthFailureReason | null;
+};
+
 export type ServiceRun = {
   runId: string;
   serviceId: string;
@@ -125,6 +148,7 @@ export type ServiceRun = {
   forceStopAvailable: boolean;
   stopRetryAvailable?: boolean;
   escapedDescendantsWarning: boolean;
+  health?: ServiceRunHealth | null;
 };
 
 export type ServiceRunList = {

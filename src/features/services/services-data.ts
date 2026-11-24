@@ -10,6 +10,7 @@ import {
   type ApprovalStatus,
   type ForceStopResult,
   type GetServiceRunLogsInput,
+  type HealthFailureReason,
   type LogUnavailableReason,
   type ManifestReadStatus,
   type ProjectScripts,
@@ -17,11 +18,13 @@ import {
   type ServiceLogEntry,
   type ServiceMutationResult,
   type ServiceRun,
+  type ServiceRunHealth,
   type ServiceRunList,
   type ServiceRunLogs,
   type ServiceRunState,
 } from '../../ipc/services';
 import { normalizeIpcError, type IpcError } from '../../ipc/settings';
+import { displayPath } from '../workspace/workspace-data';
 
 export const serviceRunsKey = ['services', 'runs'] as const;
 export const serviceRunsStatusKey = ['services', 'runs', 'status'] as const;
@@ -283,6 +286,177 @@ export function formatRunStateBadge(run?: ServiceRun): {
     }
   }
   return runStateMeta[run.state];
+}
+
+export type ServiceHealthBadge = {
+  label: string;
+  tone: 'success' | 'warning' | 'danger' | 'neutral';
+};
+
+export type ServiceHealthDescription =
+  | { kind: 'inactive' }
+  | { kind: 'checking' }
+  | {
+      kind: 'healthy';
+      httpStatus: number | null;
+      latencyMs: number | null;
+      checkedAt: string | null;
+    }
+  | {
+      kind: 'unhealthy';
+      tone: 'warning' | 'danger';
+      title: string;
+      detail: string;
+      reasonSummary: string;
+      consecutiveFailures: number;
+      checkedAt: string | null;
+      lastHealthyAt: string | null;
+      degraded: boolean;
+    };
+
+export function isHealthProbeActiveForRun(
+  service: Pick<ServiceDefinition, 'healthUrl'>,
+  latestRun?: Pick<ServiceRun, 'state'>,
+): boolean {
+  return (
+    service.healthUrl !== null &&
+    Boolean(latestRun && (latestRun.state === 'starting' || latestRun.state === 'running'))
+  );
+}
+
+export function formatServiceHealthBadge(
+  service: Pick<ServiceDefinition, 'healthUrl'>,
+  latestRun?: Pick<ServiceRun, 'state' | 'health'>,
+): ServiceHealthBadge | null {
+  if (!isHealthProbeActiveForRun(service, latestRun)) {
+    return null;
+  }
+  const health = latestRun?.health ?? null;
+  if (!health || health.status === 'checking') {
+    return { label: 'Checking…', tone: 'neutral' };
+  }
+  if (health.status === 'healthy') {
+    return { label: 'Healthy', tone: 'success' };
+  }
+  if (health.failureReason === 'redirectBlocked') {
+    return { label: 'Redirect blocked', tone: 'warning' };
+  }
+  if (
+    (health.failureReason === 'connectionRefused' || health.failureReason === 'timedOut') &&
+    health.lastHealthyAt === null
+  ) {
+    return { label: 'Unreachable', tone: 'warning' };
+  }
+  return { label: 'Unhealthy', tone: 'danger' };
+}
+
+function formatHealthFailureCopy(
+  reason: HealthFailureReason | null,
+  escapedUrl: string,
+  httpStatus: number | null,
+  degraded: boolean,
+): { title: string; detail: string; reasonSummary: string } {
+  switch (reason) {
+    case 'connectionRefused':
+      return {
+        reasonSummary: 'Connection refused',
+        title: degraded ? 'Service degraded · connection refused' : 'Loopback endpoint unreachable',
+        detail: `Connection refused at ${escapedUrl}. The process is running, but no listener accepted the loopback connection.`,
+      };
+    case 'timedOut':
+      return {
+        reasonSummary: 'Timed out',
+        title: degraded ? 'Service degraded · health check timed out' : 'Health check timed out',
+        detail: `No HTTP response completed from ${escapedUrl} within the loopback probe timeout.`,
+      };
+    case 'httpStatus': {
+      const statusLabel = httpStatus !== null ? `HTTP ${httpStatus}` : 'Unhealthy HTTP status';
+      return {
+        reasonSummary: statusLabel,
+        title: httpStatus !== null ? `Unhealthy HTTP status (${httpStatus})` : 'Unhealthy HTTP status',
+        detail: `Endpoint ${escapedUrl} returned ${statusLabel} (expected HTTP 200–299).`,
+      };
+    }
+    case 'redirectBlocked': {
+      const redirectLabel =
+        httpStatus !== null ? `Redirect blocked (HTTP ${httpStatus})` : 'Redirect blocked';
+      return {
+        reasonSummary: redirectLabel,
+        title: redirectLabel,
+        detail: `Endpoint ${escapedUrl} returned ${httpStatus !== null ? `HTTP ${httpStatus}` : 'a redirect'}. DevOS never follows health-check redirects; configure the direct loopback target URL.`,
+      };
+    }
+    case 'invalidHttpResponse':
+      return {
+        reasonSummary: 'Invalid HTTP response',
+        title: 'Invalid HTTP health response',
+        detail: `Endpoint ${escapedUrl} closed the connection or returned data that is not a valid HTTP/1.x status response.`,
+      };
+    case 'tlsUntrusted':
+      return {
+        reasonSummary: 'TLS certificate untrusted',
+        title: 'TLS certificate untrusted',
+        detail: `Endpoint ${escapedUrl} presented an untrusted, self-signed, expired, or mismatched TLS certificate. DevOS requires verified TLS certificates.`,
+      };
+    case 'tlsUnavailable':
+      return {
+        reasonSummary: 'TLS support unavailable',
+        title: 'System TLS backend unavailable',
+        detail: `HTTPS health probing for ${escapedUrl} requires the host GIO TLS backend (glib-networking), which is unavailable in this environment.`,
+      };
+    case 'tlsError':
+      return {
+        reasonSummary: 'TLS error',
+        title: 'TLS handshake failed',
+        detail: `Could not establish a verified TLS connection with ${escapedUrl}.`,
+      };
+    case 'connectionFailed':
+    case null:
+      return {
+        reasonSummary: 'Connection failed',
+        title: 'Loopback health check failed',
+        detail: `Could not complete the loopback health request to ${escapedUrl}.`,
+      };
+  }
+}
+
+export function describeServiceHealth(
+  service: Pick<ServiceDefinition, 'healthUrl'>,
+  latestRun?: Pick<ServiceRun, 'state' | 'health'>,
+): ServiceHealthDescription | null {
+  if (service.healthUrl === null) {
+    return null;
+  }
+  if (!isHealthProbeActiveForRun(service, latestRun)) {
+    return { kind: 'inactive' };
+  }
+  const health: ServiceRunHealth | null = latestRun?.health ?? null;
+  if (!health || health.status === 'checking') {
+    return { kind: 'checking' };
+  }
+  if (health.status === 'healthy') {
+    return {
+      kind: 'healthy',
+      httpStatus: health.httpStatus,
+      latencyMs: health.latencyMs,
+      checkedAt: health.checkedAt,
+    };
+  }
+  const badge = formatServiceHealthBadge(service, latestRun);
+  const degraded = health.lastHealthyAt !== null;
+  const escapedUrl = displayPath(service.healthUrl);
+  const copy = formatHealthFailureCopy(health.failureReason, escapedUrl, health.httpStatus, degraded);
+  return {
+    kind: 'unhealthy',
+    tone: badge?.tone === 'warning' ? 'warning' : 'danger',
+    title: copy.title,
+    detail: copy.detail,
+    reasonSummary: copy.reasonSummary,
+    consecutiveFailures: Math.max(1, health.consecutiveFailures),
+    checkedAt: health.checkedAt,
+    lastHealthyAt: health.lastHealthyAt,
+    degraded,
+  };
 }
 
 const outcomeReasonText: Record<string, string> = {

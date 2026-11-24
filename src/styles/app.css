@@ -750,12 +750,13 @@ kbd {
 
 .services-owned-group .data-table th:nth-child(1) { width: 14%; }
 .services-owned-group .data-table th:nth-child(2) { width: 13%; }
-.services-owned-group .data-table th:nth-child(3) { width: 22%; }
+.services-owned-group .data-table th:nth-child(3) { width: 19%; }
 .services-owned-group .data-table th:nth-child(4) { width: 11%; }
 .services-owned-group .data-table th:nth-child(5) { width: 14%; }
-.services-owned-group .data-table th:nth-child(6) { width: 13%; }
+.services-owned-group .data-table th:nth-child(6) { width: 16%; }
 .services-owned-group .data-table th:nth-child(7) { width: 13%; }
 .service-command-preview { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.service-state-cell { display: grid; gap: 2px; justify-items: start; }
 .service-table-action { padding: 3px 8px; min-height: 26px; font-size: 12px; white-space: nowrap; }
 .service-supervisor-banner { padding: var(--space-2) var(--space-3); border-block-end: 1px solid var(--color-border); }
 
@@ -770,6 +771,7 @@ kbd {
   background: var(--color-surface-subtle); margin-block: var(--space-2);
 }
 .service-lifecycle-notice { border-color: var(--color-warning); }
+.service-lifecycle-notice[data-tone='danger'] { border-color: var(--color-danger); }
 .service-drift-box h3, .service-lifecycle-notice h3, .service-env-section h3, .service-suggestions h3 {
   display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 650;
 }

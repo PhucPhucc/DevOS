@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
-import { getServiceRunLogs, type ServiceRunLogs } from '../src/ipc/services';
+import {
+  getServiceRunLogs,
+  listServiceRuns,
+  type ServiceRunList,
+  type ServiceRunLogs,
+} from '../src/ipc/services';
 import { normalizeIpcError, type IpcError } from '../src/ipc/settings';
 import fixture from './fixtures/ipc/settings.json';
 
@@ -95,6 +100,55 @@ test('getServiceRunLogs passes top-level cursor arguments and normalizes IPC err
       message: 'DevOS could not complete the service definition request.',
       retryable: false,
     });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('listServiceRuns preserves canonical ServiceRunHealth wire fields', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const sampleRuns: ServiceRunList = {
+    supervisorAvailable: true,
+    supervisorIssue: null,
+    runs: [
+      {
+        runId: '11111111-2222-4333-8444-555555555555',
+        serviceId: 's1',
+        state: 'running',
+        startedAt: '2026-11-25T02:00:00.000Z',
+        endedAt: null,
+        exitCode: null,
+        signal: null,
+        outcomeReason: null,
+        forceStopAvailable: false,
+        escapedDescendantsWarning: false,
+        health: {
+          status: 'healthy',
+          checkedAt: '2026-11-25T02:00:02.000Z',
+          lastHealthyAt: '2026-11-25T02:00:02.000Z',
+          httpStatus: 200,
+          latencyMs: 11,
+          consecutiveFailures: 0,
+          failureReason: null,
+        },
+      },
+    ],
+  };
+
+  try {
+    mockIPC((cmd, payload) => {
+      if (cmd === 'list_service_runs') {
+        expect(payload).toEqual({});
+        return sampleRuns;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const result = await listServiceRuns();
+    expect(result).toEqual(sampleRuns);
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

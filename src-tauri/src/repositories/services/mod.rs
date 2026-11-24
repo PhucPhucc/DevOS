@@ -202,6 +202,7 @@ pub struct LaunchSpec {
     pub args: Vec<String>,
     pub cwd_fd: OwnedFd,
     pub env_pairs: Vec<(OsString, OsString)>,
+    pub health_url: Option<String>,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -1438,6 +1439,7 @@ fn prepare_launch_blocking(
         args,
         cwd_fd,
         env_pairs: exec_env.filtered_env_pairs(),
+        health_url: row.health_url,
     })
 }
 

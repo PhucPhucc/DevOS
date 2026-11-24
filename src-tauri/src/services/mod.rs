@@ -1,12 +1,16 @@
+pub mod health;
 pub mod logs;
 pub mod pidfd;
 pub mod shim;
 #[cfg(test)]
 mod tests;
 
-pub use self::logs::{
-    LogBufferStatus, LogQueryCursor, LogStream, LogUnavailableReason, MAX_RUN_LOG_BYTES,
-    ServiceLogEntryDto, ServiceRunLogsDto,
+pub use self::{
+    health::{HealthFailureReason, ServiceHealthDto, ServiceHealthStatus},
+    logs::{
+        LogBufferStatus, LogQueryCursor, LogStream, LogUnavailableReason, MAX_RUN_LOG_BYTES,
+        ServiceLogEntryDto, ServiceRunLogsDto,
+    },
 };
 
 use std::{
@@ -117,6 +121,7 @@ pub struct ServiceRunDto {
     pub force_stop_available: bool,
     pub stop_retry_available: bool,
     pub escaped_descendants_warning: bool,
+    pub health: Option<ServiceHealthDto>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -252,6 +257,9 @@ struct SupervisorInner {
     service_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     runs: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<RunRecord>>>>>,
     logs: logs::LogRetentionStore,
+    observer_lease: Arc<health::ObserverLease>,
+    health_prober: StdMutex<Arc<dyn health::HealthProber>>,
+    health_schedule: StdMutex<health::HealthProbeSchedule>,
     unflushed_terminal_runs: StdMutex<HashMap<String, ServiceRunDto>>,
     escaped_warnings: StdMutex<HashSet<String>>,
     eligible_force_stop_runs: StdMutex<HashSet<(String, String)>>,
@@ -320,6 +328,8 @@ struct RunRecord {
     observed_group_pids: HashSet<u32>,
     cancel_monitor_write: Option<OwnedFd>,
     cancel_log_readers_tx: Option<watch::Sender<bool>>,
+    health: Option<Arc<StdMutex<health::RunHealthState>>>,
+    cancel_health_probe_tx: Option<watch::Sender<bool>>,
     sigterm_tx: watch::Sender<u64>,
     sigterm_rx: watch::Receiver<u64>,
     done_tx: watch::Sender<bool>,
@@ -329,6 +339,13 @@ struct RunRecord {
 impl RunRecord {
     fn notify_sigterm_progress(&self) {
         self.sigterm_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn cancel_health_probe(&mut self) {
+        if let Some(cancel) = self.cancel_health_probe_tx.take() {
+            let _ = cancel.send(true);
+        }
+        self.health = None;
     }
 
     fn is_force_stop_ready(&self, now: tokio::time::Instant) -> bool {
@@ -352,6 +369,16 @@ impl RunRecord {
 
     fn to_dto(&self) -> ServiceRunDto {
         let now = tokio::time::Instant::now();
+        let health = if matches!(
+            self.state,
+            ServiceRunState::Starting | ServiceRunState::Running
+        ) {
+            self.health
+                .as_ref()
+                .map(|state| state.lock().unwrap().to_dto())
+        } else {
+            None
+        };
         ServiceRunDto {
             run_id: self.run_id.clone(),
             service_id: self.service_id.clone(),
@@ -364,6 +391,7 @@ impl RunRecord {
             force_stop_available: self.is_force_stop_ready(now),
             stop_retry_available: self.is_stop_retry_available(),
             escaped_descendants_warning: self.escaped_descendants_warning,
+            health,
         }
     }
 }
@@ -410,6 +438,7 @@ struct MonitorTarget {
     leader_pid: u32,
     leader_starttime: u64,
     cancel_log_readers_tx: watch::Sender<bool>,
+    cancel_health_probe_tx: Option<watch::Sender<bool>>,
     stdout_reader_handle: tokio::task::JoinHandle<()>,
     stderr_reader_handle: tokio::task::JoinHandle<()>,
 }
@@ -522,6 +551,9 @@ impl ServiceSupervisor {
             service_locks: StdMutex::new(HashMap::new()),
             runs: Arc::new(AsyncMutex::new(HashMap::new())),
             logs: logs::LogRetentionStore::default(),
+            observer_lease: Arc::new(health::ObserverLease::default()),
+            health_prober: StdMutex::new(Arc::new(health::LoopbackHttpProber::default())),
+            health_schedule: StdMutex::new(health::HealthProbeSchedule::default()),
             unflushed_terminal_runs: StdMutex::new(HashMap::new()),
             escaped_warnings: StdMutex::new(HashSet::new()),
             eligible_force_stop_runs: StdMutex::new(HashSet::new()),
@@ -701,6 +733,23 @@ impl ServiceSupervisor {
         self.inner.test_last_shim_pid.load(Ordering::SeqCst) as u32
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_health_prober_for_test(&self, prober: Arc<dyn health::HealthProber>) {
+        *self.inner.health_prober.lock().unwrap() = prober;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_health_schedule_for_test(&self, schedule: health::HealthProbeSchedule) {
+        *self.inner.health_schedule.lock().unwrap() = schedule;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_observer_lease_duration_for_test(&self, duration: Duration) {
+        self.inner
+            .observer_lease
+            .set_lease_duration_for_test(duration);
+    }
+
     pub async fn begin_close_check(&self) -> bool {
         loop {
             let notified = self.inner.shutdown_notify.notified();
@@ -821,8 +870,17 @@ impl ServiceSupervisor {
         .fetch_one(&self.inner.pool)
         .await?;
 
+        self.inner.observer_lease.refresh();
         let log_buffer = self.inner.logs.register_run(&service_id_str, &run_id);
         let (cancel_log_readers_tx, cancel_log_readers_rx) = watch::channel(false);
+        let (health_state, cancel_health_probe_tx, cancel_health_probe_rx) =
+            if spec.health_url.is_some() {
+                let state = Arc::new(StdMutex::new(health::RunHealthState::new_checking()));
+                let (tx, rx) = watch::channel(false);
+                (Some(state), Some(tx), Some(rx))
+            } else {
+                (None, None, None)
+            };
         let (done_tx, done_rx) = watch::channel(false);
         let (sigterm_tx, sigterm_rx) = watch::channel(0u64);
         let run_record = Arc::new(AsyncMutex::new(RunRecord {
@@ -849,6 +907,8 @@ impl ServiceSupervisor {
             observed_group_pids: HashSet::new(),
             cancel_monitor_write: None,
             cancel_log_readers_tx: Some(cancel_log_readers_tx.clone()),
+            health: health_state.clone(),
+            cancel_health_probe_tx: cancel_health_probe_tx.clone(),
             sigterm_tx,
             sigterm_rx,
             done_tx,
@@ -1203,6 +1263,7 @@ impl ServiceSupervisor {
                         leader_pid,
                         leader_starttime,
                         cancel_log_readers_tx,
+                        cancel_health_probe_tx,
                         stdout_reader_handle,
                         stderr_reader_handle,
                     },
@@ -1242,8 +1303,28 @@ impl ServiceSupervisor {
             record.pidfd = Some(Arc::clone(&pidfd));
             record.observed_group_pids.extend([leader_pid, shim_pid]);
             record.cancel_monitor_write = Some(cancel_write);
+            if record.pending_stop {
+                record.cancel_health_probe();
+            }
             record.pending_stop
         };
+
+        if !pending_stop
+            && let (Some(health_url), Some(health_state), Some(cancel_health_probe_rx)) =
+                (spec.health_url, health_state, cancel_health_probe_rx)
+        {
+            let prober = Arc::clone(&self.inner.health_prober.lock().unwrap());
+            let schedule = *self.inner.health_schedule.lock().unwrap();
+            let lease = Arc::clone(&self.inner.observer_lease);
+            tokio::spawn(health::run_health_probe_loop(
+                health_url,
+                health_state,
+                lease,
+                prober,
+                schedule,
+                cancel_health_probe_rx,
+            ));
+        }
 
         // Attach `monitor_run` immediately after exec so every error path retains
         // pidfd supervision and verifies full group exit before dropping ownership.
@@ -1259,6 +1340,7 @@ impl ServiceSupervisor {
                 leader_pid,
                 leader_starttime,
                 cancel_log_readers_tx,
+                cancel_health_probe_tx,
                 stdout_reader_handle,
                 stderr_reader_handle,
             },
@@ -1317,6 +1399,7 @@ impl ServiceSupervisor {
             let mut record = run_record.lock().await;
             if record.pending_stop && record.state.is_active() {
                 record.state = ServiceRunState::Stopping;
+                record.cancel_health_probe();
                 refresh_escaped_warning(&mut record, &self.inner.proc_root());
                 let _ = self.apply_sigterm_attempt(&mut record, &pidfd);
             } else if record.state == ServiceRunState::Starting {
@@ -1370,6 +1453,8 @@ impl ServiceSupervisor {
             observed_group_pids: HashSet::new(),
             cancel_monitor_write: None,
             cancel_log_readers_tx: None,
+            health: None,
+            cancel_health_probe_tx: None,
             sigterm_tx,
             sigterm_rx,
             done_tx,
@@ -1660,11 +1745,15 @@ impl ServiceSupervisor {
                 force_stop_available: false,
                 stop_retry_available: false,
                 escaped_descendants_warning,
+                health: None,
             },
         })
     }
 
     pub async fn list_runs(&self) -> Result<ServiceRunList, SupervisorError> {
+        if self.inner.available {
+            self.inner.observer_lease.refresh();
+        }
         self.flush_terminal_runs().await;
 
         let recent_rows: Vec<StoredRunRow> = sqlx::query_as(
@@ -1727,6 +1816,7 @@ impl ServiceSupervisor {
                     outcome_reason: row.outcome_reason,
                     force_stop_available: false,
                     stop_retry_available: false,
+                    health: None,
                 }
             };
             by_id.insert(dto.run_id.clone(), dto);
@@ -1859,6 +1949,7 @@ impl ServiceSupervisor {
             record.state = ServiceRunState::Unknown;
             record.outcome_reason = Some("left_running_on_exit".to_owned());
             record.graceful_stop_deadline = None;
+            record.cancel_health_probe();
             if let Some(cancel_logs) = record.cancel_log_readers_tx.take() {
                 let _ = cancel_logs.send(true);
             }
@@ -1993,6 +2084,7 @@ impl ServiceSupervisor {
                 (RollbackDbUpdate::None, record.done_rx.clone())
             } else {
                 record.state = ServiceRunState::Stopping;
+                record.cancel_health_probe();
                 refresh_escaped_warning(&mut record, &self.inner.proc_root());
                 let sigkill_result = self.send_group_signal(pidfd, libc::SIGKILL);
                 let db_update = match sigkill_result {
@@ -2127,6 +2219,7 @@ impl ServiceSupervisor {
             .await?;
             record.state = ServiceRunState::Stopping;
         }
+        record.cancel_health_probe();
         refresh_escaped_warning(record, &self.inner.proc_root());
 
         if let Some(pidfd) = record.pidfd.clone() {
@@ -2155,6 +2248,7 @@ impl ServiceSupervisor {
             }
             record.state = ServiceRunState::Stopping;
         }
+        record.cancel_health_probe();
         refresh_escaped_warning(record, &self.inner.proc_root());
 
         if let Some(pidfd) = record.pidfd.clone() {
@@ -2278,6 +2372,7 @@ impl ServiceSupervisor {
             record.ended_at = ended_at;
             record.outcome_reason = Some("spawn_failed".to_owned());
             record.graceful_stop_deadline = None;
+            record.cancel_health_probe();
             if record.ended_at.is_none() {
                 self.inner
                     .unflushed_terminal_runs
@@ -2329,9 +2424,15 @@ async fn monitor_run(
         leader_pid,
         leader_starttime,
         cancel_log_readers_tx,
+        cancel_health_probe_tx,
         stdout_reader_handle,
         stderr_reader_handle,
     } = target;
+    let stop_health_probe = || {
+        if let Some(ref tx) = cancel_health_probe_tx {
+            let _ = tx.send(true);
+        }
+    };
     let pidfd_raw = pidfd.as_raw_fd();
     let exited = tokio::task::spawn_blocking(move || {
         let _keep_read = &cancel_read;
@@ -2341,6 +2442,7 @@ async fn monitor_run(
     .unwrap_or(false);
 
     if !exited {
+        stop_health_probe();
         let _ = cancel_log_readers_tx.send(true);
         drop(status_read);
         return;
@@ -2351,6 +2453,7 @@ async fn monitor_run(
     {
         let mut record = run_record.lock().await;
         if record.state == ServiceRunState::Unknown {
+            stop_health_probe();
             let _ = cancel_log_readers_tx.send(true);
             drop(status_read);
             return;
@@ -2389,6 +2492,7 @@ async fn monitor_run(
         let liveness = {
             let mut record = run_record.lock().await;
             if record.state == ServiceRunState::Unknown || record.cancel_monitor_write.is_none() {
+                stop_health_probe();
                 let _ = cancel_log_readers_tx.send(true);
                 drop(held_status_read);
                 return;
@@ -2433,6 +2537,7 @@ async fn monitor_run(
         tokio::time::sleep(GROUP_POLL_INTERVAL).await;
     }
 
+    stop_health_probe();
     drain_and_join_log_readers(
         &cancel_log_readers_tx,
         stdout_reader_handle,
@@ -2518,6 +2623,7 @@ async fn monitor_run(
         record.pidfd = None;
         record.cancel_monitor_write = None;
         record.cancel_log_readers_tx = None;
+        record.cancel_health_probe();
 
         if !persisted {
             inner

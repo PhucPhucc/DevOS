@@ -5191,3 +5191,398 @@ fn service_logs_report_evicted_previous_session_left_running_supervisor_unavaila
         );
     });
 }
+
+async fn setup_project_and_service_with_health(
+    store: &SettingsRepository,
+    project_dir: &Path,
+    bin_dir: &Path,
+    name: &str,
+    executable: &str,
+    args: Vec<String>,
+    health_url: Option<String>,
+) -> (Uuid, Uuid) {
+    fs::create_dir_all(project_dir).unwrap();
+    let (_, project) = store
+        .projects()
+        .register(project_dir.to_owned())
+        .await
+        .unwrap();
+    let project_id: Uuid =
+        serde_json::from_value(serde_json::to_value(project).unwrap()["id"].clone()).unwrap();
+    let ServiceMutationResult::Saved { definition, .. } = store
+        .services()
+        .create_with_env_and_approval(
+            ServiceDefinitionInput {
+                project_id,
+                name: name.into(),
+                executable: executable.into(),
+                args,
+                relative_cwd: String::new(),
+                health_url,
+                manifest_source: None,
+                manifest_script_name: None,
+                converted_from_script: None,
+            },
+            test_exec_env(bin_dir),
+            async |_| Ok(true),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    let service_id = Uuid::parse_str(&definition.id).unwrap();
+    (project_id, service_id)
+}
+
+#[test]
+fn health_prober_tracks_checking_refused_healthy_degraded_and_clears_on_stop_or_exit() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::health::{HealthFailureReason, HealthProbeSchedule, ServiceHealthStatus};
+
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        // Reserve a free ephemeral loopback port and drop the listener so initial probes hit ECONNREFUSED.
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+
+        let (_, unconfigured_svc) = setup_project_and_service_with_health(
+            &store,
+            &fixture.path().join("proj-no-health"),
+            &bin_dir,
+            "NoHealthSvc",
+            &bin,
+            vec!["sleep".into(), "4000".into()],
+            None,
+        )
+        .await;
+
+        let (_, configured_svc) = setup_project_and_service_with_health(
+            &store,
+            &fixture.path().join("proj-with-health"),
+            &bin_dir,
+            "HealthSvc",
+            &bin,
+            vec!["sleep".into(), "10000".into()],
+            Some(format!("http://localhost:{port}/healthz")),
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+        supervisor.set_health_schedule_for_test(HealthProbeSchedule {
+            initial_delay: Duration::from_millis(60),
+            boot_interval: Duration::from_millis(35),
+            steady_interval: Duration::from_millis(35),
+            boot_refused_retries: 4,
+        });
+
+        // 1. Service without healthUrl always emits `health: None`.
+        let r_none = supervisor
+            .start_service_with_env(unconfigured_svc, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        assert_eq!(r_none.health, None);
+        let _ = supervisor
+            .stop_service(Uuid::parse_str(&r_none.run_id).unwrap())
+            .await
+            .unwrap();
+        let done_none = wait_for_run_terminal(&supervisor, &r_none.run_id).await;
+        assert_eq!(done_none.health, None);
+
+        // 2. Service with healthUrl starts in `Checking`.
+        let started = supervisor
+            .start_service_with_env(configured_svc, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let initial_health = started
+            .health
+            .expect("active run with healthUrl must emit Checking");
+        assert_eq!(initial_health.status, ServiceHealthStatus::Checking);
+        assert_eq!(initial_health.checked_at, None);
+        assert_eq!(initial_health.last_healthy_at, None);
+        assert_eq!(initial_health.consecutive_failures, 0);
+
+        // 3. Before port binds, transitions to Unhealthy(ConnectionRefused) with lastHealthyAt = None.
+        let mut refused_health = None;
+        for _ in 0..40 {
+            let list = supervisor.list_runs().await.unwrap();
+            let run = list
+                .runs
+                .into_iter()
+                .find(|r| r.run_id == started.run_id)
+                .unwrap();
+            if let Some(h) = run.health
+                && h.status == ServiceHealthStatus::Unhealthy
+            {
+                refused_health = Some(h);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let refused_health = refused_health.expect("expected ConnectionRefused health state");
+        assert_eq!(
+            refused_health.failure_reason,
+            Some(HealthFailureReason::ConnectionRefused)
+        );
+        assert_eq!(refused_health.last_healthy_at, None);
+        assert!(refused_health.consecutive_failures >= 1);
+
+        // 4. Bind real loopback HTTP listener returning 200 OK, then switchable to 503.
+        let status_code = Arc::new(AtomicU16::new(200));
+        let status_code_srv = Arc::clone(&status_code);
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let code = status_code_srv.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!("HTTP/1.1 {code} Test\r\nConnection: close\r\n\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut healthy_dto = None;
+        for _ in 0..50 {
+            let list = supervisor.list_runs().await.unwrap();
+            let run = list
+                .runs
+                .into_iter()
+                .find(|r| r.run_id == started.run_id)
+                .unwrap();
+            if let Some(h) = run.health
+                && h.status == ServiceHealthStatus::Healthy
+            {
+                healthy_dto = Some(h);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let healthy_dto = healthy_dto.expect("expected Healthy(200) state");
+        assert_eq!(healthy_dto.http_status, Some(200));
+        assert_eq!(healthy_dto.consecutive_failures, 0);
+        assert_eq!(healthy_dto.failure_reason, None);
+        assert!(healthy_dto.latency_ms.is_some());
+        let recorded_healthy_at = healthy_dto.last_healthy_at.clone().unwrap();
+
+        // 5. Switch server to 503 -> Degraded Unhealthy preserving lastHealthyAt + incrementing consecutiveFailures.
+        status_code.store(503, Ordering::SeqCst);
+        let mut degraded_dto = None;
+        for _ in 0..60 {
+            let list = supervisor.list_runs().await.unwrap();
+            let run = list
+                .runs
+                .into_iter()
+                .find(|r| r.run_id == started.run_id)
+                .unwrap();
+            if let Some(h) = run.health
+                && h.status == ServiceHealthStatus::Unhealthy
+                && h.consecutive_failures >= 2
+            {
+                degraded_dto = Some(h);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let degraded_dto = degraded_dto.expect("expected Degraded(503) state with >= 2 failures");
+        assert_eq!(
+            degraded_dto.failure_reason,
+            Some(HealthFailureReason::HttpStatus)
+        );
+        assert_eq!(degraded_dto.http_status, Some(503));
+        assert_eq!(
+            degraded_dto.last_healthy_at.as_deref(),
+            Some(recorded_healthy_at.as_str())
+        );
+
+        // 6. Stopping and terminal runs clear `health` to `None` (including reloaded DB history).
+        let stopped = supervisor
+            .stop_service(Uuid::parse_str(&started.run_id).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stopped.health, None);
+        let terminal = wait_for_run_terminal(&supervisor, &started.run_id).await;
+        assert_eq!(terminal.health, None);
+        server_task.abort();
+        drop(supervisor);
+
+        let reopened = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+        let historical = reopened
+            .list_runs()
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.run_id == started.run_id)
+            .unwrap();
+        assert_eq!(historical.health, None);
+    });
+}
+
+#[test]
+fn observer_lease_pauses_health_probes_when_unobserved_and_wakes_on_list_runs_and_stops_on_stopping()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::health::{
+        HealthProbeSchedule, HealthProber, OBSERVER_LEASE_DURATION, ProbeOutcome,
+        ServiceHealthStatus, VerifiedHealthTarget,
+    };
+
+    struct CountingProber {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl HealthProber for CountingProber {
+        fn probe<'a>(
+            &'a self,
+            _target: &'a VerifiedHealthTarget,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProbeOutcome> + Send + 'a>>
+        {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ProbeOutcome::Healthy {
+                    http_status: 200,
+                    latency_ms: 1,
+                }
+            })
+        }
+    }
+
+    assert_eq!(OBSERVER_LEASE_DURATION, Duration::from_secs(8));
+
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+        let marker = fixture.path().join("ignore-term.pid");
+
+        let (_, svc) = setup_project_and_service_with_health(
+            &store,
+            &fixture.path().join("proj-lease"),
+            &bin_dir,
+            "LeaseGatedSvc",
+            &bin,
+            vec![
+                "ignore-sigterm".into(),
+                marker.to_str().unwrap().to_owned(),
+                "10000".into(),
+            ],
+            Some("http://127.0.0.1:43123/health".into()),
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(120),
+            Probe::Linux,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        supervisor.set_health_prober_for_test(Arc::new(CountingProber {
+            calls: Arc::clone(&calls),
+        }));
+        supervisor.set_observer_lease_duration_for_test(Duration::from_millis(140));
+        supervisor.set_health_schedule_for_test(HealthProbeSchedule {
+            initial_delay: Duration::from_millis(10),
+            boot_interval: Duration::from_millis(30),
+            steady_interval: Duration::from_millis(30),
+            boot_refused_retries: 2,
+        });
+
+        let started = supervisor
+            .start_service_with_env(svc, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let _ = wait_for_file(&marker).await;
+
+        // Wait until at least 2 probes execute under the initial start_service observer lease.
+        for _ in 0..30 {
+            if calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+
+        // Let the 140ms observer lease expire without calling `list_runs()`, then verify 0 new probes fire.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let paused_count = calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            paused_count,
+            "unobserved health prober must park at 0 requests"
+        );
+
+        // Calling `list_runs()` refreshes the observer lease and immediately wakes the prober via Notify.
+        let list = supervisor.list_runs().await.unwrap();
+        let live_dto = list
+            .runs
+            .into_iter()
+            .find(|r| r.run_id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            live_dto.health.map(|h| h.status),
+            Some(ServiceHealthStatus::Healthy)
+        );
+        for _ in 0..30 {
+            if calls.load(Ordering::SeqCst) > paused_count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            calls.load(Ordering::SeqCst) > paused_count,
+            "list_runs must wake parked health prober"
+        );
+
+        // Entering `Stopping` (process ignores SIGTERM for 120ms grace window) immediately clears
+        // `health` to `None` and cancels further probes even while the process is still alive in `Stopping`.
+        let run_uuid = Uuid::parse_str(&started.run_id).unwrap();
+        let stopping_dto = supervisor.stop_service(run_uuid).await.unwrap();
+        assert_eq!(stopping_dto.state, ServiceRunState::Stopping);
+        assert_eq!(stopping_dto.health, None);
+        let count_after_stop = calls.load(Ordering::SeqCst);
+        let _ = supervisor.list_runs().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            count_after_stop,
+            "cancelled health prober must never probe in Stopping state"
+        );
+
+        let target = supervisor.prepare_force_stop(run_uuid).await.unwrap();
+        let _ = supervisor.commit_force_stop(&target).await.unwrap();
+        let terminal = wait_for_run_terminal(&supervisor, &started.run_id).await;
+        assert_eq!(terminal.health, None);
+    });
+}
