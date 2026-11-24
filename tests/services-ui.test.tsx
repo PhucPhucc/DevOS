@@ -6,7 +6,15 @@ import {
   emptyFeed, listenerKey, ListenerMonitor, processKey, type Feed,
 } from '../src/features/services/listener-monitor';
 import { ServicesScreen } from '../src/features/services/services-page';
+import {
+  formatServiceMutationFeedback,
+  hasTrackedSubdirectoryMismatch,
+  isNameOnlyServiceEdit,
+  matchesTrackedScriptCommand,
+} from '../src/features/services/services-data';
 import type { ListenerRow, ListenerSnapshot, ProcessSnapshot } from '../src/ipc/listeners';
+import type { ServiceDefinition } from '../src/ipc/services';
+import type { Project } from '../src/ipc/workspace';
 
 const stamp = '2026-11-23T00:00:00.000Z';
 const sources = ['tcp4', 'tcp6', 'udp4', 'udp6'] as const;
@@ -297,4 +305,239 @@ test('the endpoint cache preserves its last usable sample through a typed read f
   expect(data?.failure?.code).toBe('TIMEOUT');
   expect(data?.lastUsable?.sampledAt).toBe(stamp);
   monitor.setAttention('hidden');
+});
+
+const fixtureProject: Project = {
+  id: 'p1',
+  canonicalPath: '/tmp/web-app',
+  name: 'web-app',
+  createdAt: stamp,
+  rootState: 'available',
+  manifests: ['package.json'],
+};
+
+const baseService: ServiceDefinition = {
+  id: 's1',
+  projectId: 'p1',
+  projectName: 'web-app',
+  name: 'Frontend',
+  executable: 'bun',
+  resolvedExecutable: '/usr/bin/bun',
+  args: ['run', 'dev'],
+  relativeCwd: '',
+  verifiedCwd: '/tmp/web-app',
+  healthUrl: 'http://127.0.0.1:5173',
+  manifestSource: 'package.json',
+  manifestScriptName: 'dev',
+  approvedScriptPreview: 'vite --port 5173',
+  approvalStatus: 'approved',
+  approvedAt: stamp,
+  createdAt: stamp,
+  updatedAt: stamp,
+  scriptDrift: null,
+  envPreview: { passedNames: ['HOME', 'PATH'], filteredCount: 3 },
+};
+
+test('owned services render loading, error, empty, approved, drift, and unavailable states truthfully', () => {
+  const endpoints = ready(inventory([]));
+  expect(renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ isPending: true }} />,
+  )).toContain('Loading service definitions');
+
+  expect(renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ error: 'Storage busy', onRetry: () => {} }} />,
+  )).toContain('Storage busy');
+
+  expect(renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [] }} />,
+  )).toContain('No service definitions yet');
+
+  const approvedMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [baseService] }} />,
+  );
+  expect(approvedMarkup).toContain('Owned services');
+  expect(approvedMarkup).toContain('Approved');
+  expect(approvedMarkup).toContain('/usr/bin/bun');
+  expect(approvedMarkup).toContain('HOME, PATH');
+  expect(approvedMarkup).toContain('2 passed · 3 filtered');
+  expect(approvedMarkup).not.toContain('Running');
+  expect(approvedMarkup).not.toContain('Start');
+
+  const driftService: ServiceDefinition = {
+    ...baseService,
+    approvalStatus: 'scriptChanged',
+    scriptDrift: { approvedScript: 'vite --port 5173', currentScript: 'vite --port 4000', previewIdentical: false },
+  };
+  const driftMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [driftService] }} />,
+  );
+  expect(driftMarkup).toContain('Script changed');
+  expect(driftMarkup).toContain('vite --port 5173');
+  expect(driftMarkup).toContain('vite --port 4000');
+  expect(driftMarkup).toContain('package.json script string only');
+  expect(driftMarkup).toContain('Review &amp; approve');
+
+  const identicalPreviewDrift: ServiceDefinition = {
+    ...baseService,
+    approvalStatus: 'scriptChanged',
+    scriptDrift: { approvedScript: 'echo long…', currentScript: 'echo long…', previewIdentical: true },
+  };
+  const identicalMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [identicalPreviewDrift] }} />,
+  );
+  expect(identicalMarkup).toContain('1,024-character preview matches');
+
+  const mismatchService: ServiceDefinition = {
+    ...baseService,
+    relativeCwd: 'apps/sub',
+    verifiedCwd: '/tmp/web-app/apps/sub',
+    approvalStatus: 'needsReview',
+  };
+  const mismatchMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [mismatchService] }} />,
+  );
+  expect(mismatchMarkup).toContain('Needs review');
+  expect(mismatchMarkup).toContain('Edit to resolve');
+  expect(mismatchMarkup).toContain('registered project root');
+});
+
+test('create service inspector renders package.json suggestions, manual form, and cancel feedback', () => {
+  const endpoints = ready(inventory([]));
+  const markup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [] }}
+      projectChoices={[fixtureProject]}
+      selectedFormProjectId="p1"
+      formScripts={{
+        data: {
+          projectId: 'p1',
+          status: 'available',
+          runner: 'bun',
+          runnerSource: 'lockfile',
+          truncated: false,
+          suggestions: [{
+            scriptName: 'dev',
+            scriptDisplayName: 'dev',
+            scriptDisplay: 'vite --port 5173',
+            scriptSha256: 'abc',
+            suggestedExecutable: 'bun',
+            suggestedArgs: ['run', 'dev'],
+          }],
+        },
+      }}
+      initialMode={{ kind: 'create', projectId: 'p1' }}
+      mutationFeedback="Approval cancelled. Storage was left unchanged."
+    />,
+  );
+  expect(markup).toContain('Add service definition');
+  expect(markup).toContain('Suggested scripts');
+  expect(markup).toContain('vite --port 5173');
+  expect(markup).toContain('Review &amp; approve');
+  expect(markup).toContain('Approval cancelled. Storage was left unchanged.');
+});
+
+test('tracked command detection and name-only edit helpers preserve approval boundaries', () => {
+  expect(matchesTrackedScriptCommand('bun', ['run', 'dev'], 'dev')).toBe(true);
+  expect(matchesTrackedScriptCommand('/usr/bin/pnpm', ['run', 'dev'], 'dev')).toBe(true);
+  expect(matchesTrackedScriptCommand('sh', ['run', 'dev'], 'dev')).toBe(false);
+  expect(matchesTrackedScriptCommand('bun', ['exec', 'dev'], 'dev')).toBe(false);
+
+  expect(isNameOnlyServiceEdit(baseService, {
+    name: 'Renamed',
+    executable: 'bun',
+    args: ['run', 'dev'],
+    relativeCwd: '',
+    healthUrl: 'http://127.0.0.1:5173',
+    trackedScriptName: 'dev',
+  })).toBe(true);
+
+  expect(isNameOnlyServiceEdit(baseService, {
+    name: 'Renamed',
+    executable: 'bun',
+    args: ['run', 'dev'],
+    relativeCwd: 'apps/web',
+    healthUrl: 'http://127.0.0.1:5173',
+    trackedScriptName: 'dev',
+  })).toBe(false);
+
+  expect(hasTrackedSubdirectoryMismatch('dev', 'apps/sub')).toBe(true);
+  expect(hasTrackedSubdirectoryMismatch('dev', '')).toBe(false);
+  expect(hasTrackedSubdirectoryMismatch('dev', '.')).toBe(false);
+  expect(hasTrackedSubdirectoryMismatch(null, 'apps/sub')).toBe(false);
+});
+
+test('name-only rename preserves drift badge and avoids misleading approval feedback', () => {
+  const renamedDrift: ServiceDefinition = {
+    ...baseService,
+    name: 'Renamed Dev',
+    approvalStatus: 'scriptChanged',
+    scriptDrift: { approvedScript: 'vite --port 5173', currentScript: 'vite --port 4000', previewIdentical: false },
+  };
+  const feedback = formatServiceMutationFeedback({
+    outcome: 'saved',
+    definition: renamedDrift,
+    approvalGranted: false,
+  });
+  expect(feedback).toEqual({ feedback: 'Service name saved. Existing approval status was preserved.' });
+  expect(feedback.feedback).not.toContain('approved');
+
+  const markup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={ready(inventory([]))}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [renamedDrift] }}
+      mutationFeedback={feedback.feedback}
+    />,
+  );
+  expect(markup).toContain('Service name saved. Existing approval status was preserved.');
+  expect(markup).toContain('Script changed');
+});
+
+test('legacy project reverification prompts one-time Needs review re-approval and unavailable project status stays distinct', () => {
+  const endpoints = ready(inventory([]));
+  const legacyNeedsReview: ServiceDefinition = {
+    ...baseService,
+    approvalStatus: 'needsReview',
+    approvedScriptPreview: 'vite --port 5173',
+  };
+  const needsReviewMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [legacyNeedsReview] }}
+    />,
+  );
+  expect(needsReviewMarkup).toContain('Needs review');
+  expect(needsReviewMarkup).toContain('Review &amp; approve');
+  expect(needsReviewMarkup).not.toContain('Edit to resolve');
+  expect(needsReviewMarkup).toContain('project verification identity changed');
+  expect(needsReviewMarkup).toContain('Previously approved script preview:');
+  expect(needsReviewMarkup).toContain('vite --port 5173');
+
+  const unavailableService: ServiceDefinition = {
+    ...baseService,
+    approvalStatus: 'projectUnavailable',
+  };
+  const unavailableMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [unavailableService] }}
+    />,
+  );
+  expect(unavailableMarkup).toContain('Project unavailable');
+  expect(unavailableMarkup).toContain('could not be verified');
 });

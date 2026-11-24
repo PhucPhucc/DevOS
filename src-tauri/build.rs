@@ -6,6 +6,7 @@ fn main() {
         "update_settings",
         "register_project",
         "list_projects",
+        "reverify_project",
         "remove_project",
         "get_git_status",
         "list_editor_apps",
@@ -16,6 +17,12 @@ fn main() {
         "list_listeners",
         "get_listener_counts",
         "get_listener_processes",
+        "list_service_definitions",
+        "suggest_project_scripts",
+        "create_service_definition",
+        "update_service_definition",
+        "approve_service_definition",
+        "delete_service_definition",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

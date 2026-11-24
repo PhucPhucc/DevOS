@@ -1,7 +1,8 @@
 mod listeners;
+mod services;
 mod workspace;
 
-use std::io::ErrorKind;
+use std::{borrow::Cow, io::ErrorKind};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tauri::{
@@ -24,7 +25,7 @@ const SQLITE_READONLY: u32 = 8;
 const SQLITE_AUTH: u32 = 23;
 const SQLITE_PRIMARY_CODE_MASK: u32 = 0xff;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum ErrorCode {
     InvalidInput,
@@ -38,12 +39,18 @@ enum ErrorCode {
     UnsupportedPath,
     EditorAppUnavailable,
     EditorLaunchFailed,
+    ServiceNotFound,
+    ServiceNameConflict,
+    ExecutableNotFound,
+    CwdUnavailable,
+    InvalidHealthUrl,
+    ManifestUnavailable,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct IpcError {
     code: ErrorCode,
-    message: &'static str,
+    message: Cow<'static, str>,
     retryable: bool,
 }
 
@@ -51,7 +58,15 @@ impl IpcError {
     fn new(code: ErrorCode, message: &'static str, retryable: bool) -> Self {
         Self {
             code,
-            message,
+            message: Cow::Borrowed(message),
+            retryable,
+        }
+    }
+
+    fn owned(code: ErrorCode, message: String, retryable: bool) -> Self {
+        Self {
+            code,
+            message: Cow::Owned(message),
             retryable,
         }
     }
@@ -117,6 +132,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             update_settings,
             workspace::register_project,
             workspace::list_projects,
+            workspace::reverify_project,
             workspace::remove_project,
             workspace::get_git_status,
             editor::list_editor_apps,
@@ -126,7 +142,13 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             get_system_snapshot,
             listeners::list_listeners,
             listeners::get_listener_counts,
-            listeners::get_listener_processes
+            listeners::get_listener_processes,
+            services::list_service_definitions,
+            services::suggest_project_scripts,
+            services::create_service_definition,
+            services::update_service_definition,
+            services::approve_service_definition,
+            services::delete_service_definition
         ])
 }
 

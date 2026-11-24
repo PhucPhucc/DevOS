@@ -6,18 +6,64 @@ import { FilterBar } from '../../components/ui/filter-bar';
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
 import { StatusIndicator } from '../../components/ui/status-indicator';
-import type { Project } from '../../ipc/workspace';
+import type { IpcError } from '../../ipc/settings';
+import type { Project, RegisterResult, RemoveResult, ReverifyResult, WorkspaceAction } from '../../ipc/workspace';
 import { EditorLaunchControl, EditorPicker, useProjectEditor, type EditorAction } from './project-editor';
 import { ProjectGitStatus } from './project-git-status';
 import { displayPath, workspaceMutationOptions, workspaceProjects, workspaceSelection } from './workspace-data';
 
 const noProjects: Project[] = [];
-const rootLabels = {
+const rootLabels: Record<Project['rootState'], string> = {
   available: 'Folder available',
   missing: 'Folder missing',
   changed: 'Folder changed',
   denied: 'Access denied',
+  unavailable: 'Verification unavailable',
 };
+
+export type WorkspaceMutationState = {
+  isPending: boolean;
+  isError: boolean;
+  error: IpcError | null;
+  data?: RegisterResult | RemoveResult | ReverifyResult;
+  variables?: WorkspaceAction;
+  mutate: (action: WorkspaceAction) => void;
+};
+
+function workspaceMutationFeedback(
+  isPending: boolean,
+  variables: WorkspaceAction | undefined,
+  outcome: (RegisterResult | RemoveResult | ReverifyResult)['outcome'] | undefined,
+) {
+  if (isPending) {
+    switch (variables?.kind) {
+      case 'register':
+        return 'Registering project…';
+      case 'remove':
+        return 'Removing project…';
+      case 'reverify':
+        return 'Reverifying project folder…';
+      default:
+        return '';
+    }
+  }
+  switch (outcome) {
+    case 'alreadyRegistered':
+      return 'Project is already registered.';
+    case 'registered':
+      return 'Project registered.';
+    case 'removed':
+      return 'Project removed.';
+    case 'reverified':
+      return 'Project folder reverified. Saved editor and linked services were preserved.';
+    case 'cancelled':
+      return variables?.kind === 'reverify'
+        ? 'Folder reverification cancelled. Project state was left unchanged.'
+        : '';
+    default:
+      return '';
+  }
+}
 
 function RootStatus({ state }: { state: Project['rootState'] }) {
   return <StatusIndicator label={rootLabels[state]}
@@ -69,15 +115,17 @@ function InspectorHeader({ project, headingRef }: { project: Project; headingRef
   );
 }
 
-export function WorkspacePage({ selectedProjectId, onSelectProject, onCloseInspector }: {
+export function WorkspacePage({ selectedProjectId, onSelectProject, onCloseInspector, mutationOverride }: {
   selectedProjectId?: string;
   onSelectProject?: (id: string) => void;
   onCloseInspector?: () => void;
+  mutationOverride?: WorkspaceMutationState;
 } = {}) {
   const client = useQueryClient();
   const registerButton = useRef<HTMLButtonElement>(null);
   const registry = useQuery(workspaceProjects);
   const update = useMutation(workspaceMutationOptions(client, () => registerButton.current?.focus()));
+  const activeUpdate: WorkspaceMutationState = mutationOverride ?? update;
   const { request, choice, origin, clearChoice } = useProjectEditor();
 
   const [filter, setFilter] = useState('');
@@ -91,7 +139,7 @@ export function WorkspacePage({ selectedProjectId, onSelectProject, onCloseInspe
   const selectedId = selected?.id;
   const inspectorClosed = closedProjectId !== undefined;
   const claimRegistration = usePendingProjectRegistration();
-  const { mutate, isPending } = update;
+  const { mutate, isPending } = activeUpdate;
 
   useEffect(() => {
     if (registry.isPending || isPending || !claimRegistration?.()) return;
@@ -115,12 +163,7 @@ export function WorkspacePage({ selectedProjectId, onSelectProject, onCloseInspe
     }
   }, [selectedId, selectedProjectId, inspectorClosed]);
 
-  const outcome = update.data?.outcome;
-  const feedback = isPending
-    ? update.variables?.kind === 'register' ? 'Registering project…' : 'Removing project…'
-    : outcome === 'alreadyRegistered' ? 'Project is already registered.'
-      : outcome === 'registered' ? 'Project registered.'
-        : outcome === 'removed' ? 'Project removed.' : '';
+  const feedback = workspaceMutationFeedback(isPending, activeUpdate.variables, activeUpdate.data?.outcome);
   const launchTargetsSelection = request.variables?.projectId === selectedId;
   const pickerProject = choice && projects?.find(({ id }) => id === choice.projectId);
 
@@ -192,10 +235,10 @@ export function WorkspacePage({ selectedProjectId, onSelectProject, onCloseInspe
             disabled={registry.isFetching}>Try again</button>
         </div>
       )}
-      {update.isError && (
+      {activeUpdate.isError && activeUpdate.error && (
         <div className="error-message workspace-feedback" role="alert">
           <AlertCircle size={16} aria-hidden="true" />
-          <p>{update.error.message}</p>
+          <p className="selectable">{activeUpdate.error.message}</p>
         </div>
       )}
       <p className="workspace-feedback" role="status">{feedback}</p>
@@ -217,6 +260,39 @@ export function WorkspacePage({ selectedProjectId, onSelectProject, onCloseInspe
           <InspectorPane label={'Project details for ' + displayPath(selected.name)} onClose={closeInspector}>
             <div className="workspace-inspector-body" key={selected.id}>
               <InspectorHeader project={selected} headingRef={heading} />
+              {selected.rootState === 'changed' && selected.canReverify === true && (
+                <section className="workspace-inspector-section" aria-label="Folder verification">
+                  <h3>Legacy Btrfs folder verification</h3>
+                  <p className="muted">
+                    The folder at this path has the same filesystem inode and creation time, but its Btrfs device ID changed (for example, after a reboot). Reverify this exact folder to upgrade its identity while keeping this project’s saved editor and linked services.
+                  </p>
+                  <div>
+                    <button type="button" className="button primary-button"
+                      aria-label={'Reverify folder for ' + displayPath(selected.name)}
+                      aria-disabled={isPending}
+                      aria-busy={isPending && activeUpdate.variables?.kind === 'reverify' && activeUpdate.variables.projectId === selected.id ? true : undefined}
+                      onClick={() => { if (!isPending) mutate({ kind: 'reverify', projectId: selected.id }); }}>
+                      Reverify folder
+                    </button>
+                  </div>
+                </section>
+              )}
+              {selected.rootState === 'changed' && !selected.canReverify && (
+                <section className="workspace-inspector-section" aria-label="Folder verification">
+                  <h3>Folder identity changed</h3>
+                  <p className="muted">
+                    The folder at this path was replaced, moved, or uses a symbolic link, so its filesystem identity no longer matches the registered project. Restore the original folder at this path to regain access.
+                  </p>
+                </section>
+              )}
+              {selected.rootState === 'unavailable' && (
+                <section className="workspace-inspector-section" aria-label="Folder verification">
+                  <h3>Verification unavailable</h3>
+                  <p className="muted">
+                    DevOS could not verify this folder’s filesystem identity. Editor launch and Git status stay disabled until verification succeeds.
+                  </p>
+                </section>
+              )}
               <section className="workspace-inspector-section">
                 <h3>Editor</h3>
                 <EditorLaunchControl projectName={displayPath(selected.name)} canLaunch={selected.rootState === 'available'}

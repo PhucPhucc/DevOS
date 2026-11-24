@@ -135,6 +135,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("update_settings", json!({"motionPreference": "reduced"})),
         ("register_project", json!({})),
         ("list_projects", json!({})),
+        ("reverify_project", json!({"projectId": uuid::Uuid::nil()})),
         ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
         ("get_git_status", json!({"projectId": uuid::Uuid::nil()})),
         ("list_editor_apps", json!({"projectId": uuid::Uuid::nil()})),
@@ -146,6 +147,46 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         (
             "open_editor_and_remember",
             json!({"projectId": uuid::Uuid::nil(), "appId": "fixture.desktop"}),
+        ),
+        ("list_service_definitions", json!({})),
+        (
+            "suggest_project_scripts",
+            json!({"projectId": uuid::Uuid::nil()}),
+        ),
+        (
+            "create_service_definition",
+            json!({
+                "projectId": uuid::Uuid::nil(),
+                "name": "Dev",
+                "executable": "bun",
+                "args": ["run", "dev"],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null
+            }),
+        ),
+        (
+            "update_service_definition",
+            json!({
+                "serviceId": uuid::Uuid::nil(),
+                "name": "Dev",
+                "executable": "bun",
+                "args": ["run", "dev"],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null
+            }),
+        ),
+        (
+            "approve_service_definition",
+            json!({"serviceId": uuid::Uuid::nil()}),
+        ),
+        (
+            "delete_service_definition",
+            json!({"serviceId": uuid::Uuid::nil()}),
         ),
     ] {
         for (view, url) in [
@@ -256,11 +297,17 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
         folder.to_str().unwrap()
     );
     assert_eq!(listing["projects"][0]["rootState"], "available");
+    assert_eq!(listing["projects"][0]["canReverify"], false);
     assert_eq!(listing["projects"][0]["manifests"], json!(["package.json"]));
 
     for (command, request) in [
         ("register_project", json!({"canonicalPath": folder})),
         ("list_projects", json!({"canonicalPath": folder})),
+        (
+            "reverify_project",
+            json!({"projectId": project["id"], "path": folder}),
+        ),
+        ("reverify_project", json!({"projectId": 0})),
         (
             "get_git_status",
             json!({"projectId": project["id"], "path": folder}),
@@ -274,6 +321,14 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
         let result = invoke(&main, command, APP_ORIGIN, request).unwrap_err();
         assert_eq!(result["code"], "INVALID_INPUT");
     }
+    let absent_reverify = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(absent_reverify["code"], "PROJECT_NOT_FOUND");
     let absent = invoke(
         &main,
         "remove_project",
@@ -360,4 +415,274 @@ fn capability_reports_pending_and_denied_storage_with_safe_errors() {
     assert_eq!(denied["code"], "PERMISSION_DENIED");
     assert_eq!(denied["retryable"], false);
     assert!(!denied.to_string().contains("private path fixture"));
+}
+
+#[test]
+fn service_commands_validate_payloads_reject_extra_fields_and_report_missing_targets() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let folder = temporary.path().join("service-proj");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(
+        folder.join("package.json"),
+        r#"{"scripts":{"dev":"vite --port 5173"}}"#,
+    )
+    .unwrap();
+    let repository =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    let (_, project) = block_on(repository.projects().register(folder)).unwrap();
+    let project_id = serde_json::to_value(project).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    let empty = invoke(&main, "list_service_definitions", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(empty, json!({"services": []}));
+
+    let scripts = invoke(
+        &main,
+        "suggest_project_scripts",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap();
+    assert_eq!(scripts["status"], "available");
+    assert_eq!(scripts["runner"], "bun");
+    assert_eq!(scripts["suggestions"][0]["scriptName"], "dev");
+
+    // Reject unknown fields across all 6 service commands.
+    for (cmd, body) in [
+        ("list_service_definitions", json!({"extra": true})),
+        (
+            "suggest_project_scripts",
+            json!({"projectId": project_id, "extra": true}),
+        ),
+        (
+            "create_service_definition",
+            json!({
+                "projectId": project_id,
+                "name": "Dev",
+                "executable": "bun",
+                "args": [],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null,
+                "approved": true
+            }),
+        ),
+        (
+            "update_service_definition",
+            json!({
+                "serviceId": uuid::Uuid::nil(),
+                "name": "Dev",
+                "executable": "bun",
+                "args": [],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "approved": true
+            }),
+        ),
+        (
+            "approve_service_definition",
+            json!({"serviceId": uuid::Uuid::nil(), "extra": 1}),
+        ),
+        (
+            "delete_service_definition",
+            json!({"serviceId": uuid::Uuid::nil(), "confirmed": true}),
+        ),
+    ] {
+        assert_eq!(
+            invoke(&main, cmd, APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT",
+            "{cmd} accepted invalid/extra field"
+        );
+    }
+
+    // Reject non-loopback health URL without opening a dialog.
+    let bad_url = invoke(
+        &main,
+        "create_service_definition",
+        APP_ORIGIN,
+        json!({
+            "projectId": project_id,
+            "name": "Dev",
+            "executable": "/bin/sh",
+            "args": [],
+            "relativeCwd": "",
+            "healthUrl": "http://example.com/health",
+            "manifestSource": null,
+            "manifestScriptName": null,
+            "convertedFromScript": null
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_url["code"], "INVALID_HEALTH_URL");
+
+    // Missing project or service returns typed not-found codes.
+    let missing_scripts = invoke(
+        &main,
+        "suggest_project_scripts",
+        APP_ORIGIN,
+        json!({"projectId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(missing_scripts["code"], "PROJECT_NOT_FOUND");
+
+    let missing_delete = invoke(
+        &main,
+        "delete_service_definition",
+        APP_ORIGIN,
+        json!({"serviceId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(missing_delete["code"], "SERVICE_NOT_FOUND");
+
+    let missing_approve = invoke(
+        &main,
+        "approve_service_definition",
+        APP_ORIGIN,
+        json!({"serviceId": uuid::Uuid::nil()}),
+    )
+    .unwrap_err();
+    assert_eq!(missing_approve["code"], "SERVICE_NOT_FOUND");
+
+    // Direct IPC cannot bind a tracked package.json service to a subdirectory cwd.
+    let sub_dir = temporary.path().join("service-proj/apps/sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(
+        sub_dir.join("package.json"),
+        r#"{"scripts":{"dev":"next dev -p 3000"}}"#,
+    )
+    .unwrap();
+    let subdir_tracked = invoke(
+        &main,
+        "create_service_definition",
+        APP_ORIGIN,
+        json!({
+            "projectId": project_id,
+            "name": "SubTracked",
+            "executable": "bun",
+            "args": ["run", "dev"],
+            "relativeCwd": "apps/sub",
+            "healthUrl": null,
+            "manifestSource": "package.json",
+            "manifestScriptName": "dev",
+            "convertedFromScript": null
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(subdir_tracked["code"], "INVALID_INPUT");
+}
+
+#[test]
+fn reverify_ipc_rejects_ineligible_and_replaced_records_before_gtk() {
+    use sqlx::Connection;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let folder = temporary.path().join("reverify-proj");
+    std::fs::create_dir(&folder).unwrap();
+    let repository =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    let (_, project) = block_on(repository.projects().register(folder.clone())).unwrap();
+    let project_id = serde_json::to_value(project).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    // Available project is rejected before opening GTK picker.
+    let available_reverify = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap_err();
+    assert_eq!(available_reverify["code"], "INVALID_INPUT");
+
+    // Replaced folder on an established row is still ineligible.
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let replaced_established = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap_err();
+    assert_eq!(replaced_established["code"], "INVALID_INPUT");
+
+    // Established POSIX and established Btrfs rows with changed device ID in DB remain ineligible.
+    let db_path = temporary.path().join("app-data/storage/settings.sqlite3");
+    let mut conn = block_on(sqlx::SqliteConnection::connect(db_path.to_str().unwrap())).unwrap();
+    block_on(
+        sqlx::query(
+            "UPDATE projects
+             SET device = '999999', root_identity = 'posix:v1:dev=999999:ino=1:btime=none'
+             WHERE id = ?",
+        )
+        .bind(&project_id)
+        .execute(&mut conn),
+    )
+    .unwrap();
+    let posix_reverify = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap_err();
+    assert_eq!(posix_reverify["code"], "INVALID_INPUT");
+
+    block_on(
+        sqlx::query(
+            "UPDATE projects
+             SET device = '999999',
+                 root_identity = 'btrfs:v1:fsid=00000000000000000000000000000000:subvol=256:ino=1:btime=none'
+             WHERE id = ?",
+        )
+        .bind(&project_id)
+        .execute(&mut conn),
+    )
+    .unwrap();
+    let btrfs_reverify = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap_err();
+    assert_eq!(btrfs_reverify["code"], "INVALID_INPUT");
+
+    // Legacy row whose folder was replaced is rejected with PROJECT_ROOT_CHANGED before GTK opens.
+    block_on(
+        sqlx::query("UPDATE projects SET root_identity = NULL WHERE id = ?")
+            .bind(&project_id)
+            .execute(&mut conn),
+    )
+    .unwrap();
+    let replaced_legacy = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap_err();
+    assert_eq!(replaced_legacy["code"], "PROJECT_ROOT_CHANGED");
+    assert!(
+        !replaced_legacy["message"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("remove")
+    );
+    block_on(conn.close()).unwrap();
 }

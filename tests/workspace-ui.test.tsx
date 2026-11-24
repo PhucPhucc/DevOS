@@ -6,7 +6,8 @@ import { GitSample } from '../src/features/workspace/project-git-status';
 import { workspaceMutationOptions, workspaceProjects, workspaceSelection } from '../src/features/workspace/workspace-data';
 import { WorkspacePage } from '../src/features/workspace/workspace-page';
 import type { IpcError } from '../src/ipc/settings';
-import type { Project, RemoveResult } from '../src/ipc/workspace';
+import type { Project, RemoveResult, ReverifyResult } from '../src/ipc/workspace';
+import type { WorkspaceMutationState } from '../src/features/workspace/workspace-page';
 
 const project: Project = {
   id: '496fff6d-cf23-4f6c-9ec6-0e2008750001',
@@ -17,10 +18,10 @@ const project: Project = {
   manifests: ['Cargo.toml'],
 };
 
-function renderWorkspace(client: QueryClient, selectedProjectId?: string) {
+function renderWorkspace(client: QueryClient, selectedProjectId?: string, mutationOverride?: WorkspaceMutationState) {
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <WorkspacePage selectedProjectId={selectedProjectId} />
+      <WorkspacePage selectedProjectId={selectedProjectId} mutationOverride={mutationOverride} />
     </QueryClientProvider>,
   );
 }
@@ -150,6 +151,135 @@ test('remove sends only the project ID and keeps the row until native confirmati
         expect(renderWorkspace(client)).toContain('No registered projects');
       }
     }
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    client.clear();
+  }
+});
+
+test('unavailable root state renders warning label and disables editor and git actions', () => {
+  const client = new QueryClient();
+  const unavailableProject: Project = { ...project, rootState: 'unavailable' };
+  client.setQueryData(workspaceProjects.queryKey, { projects: [unavailableProject] });
+
+  const markup = renderWorkspace(client, unavailableProject.id);
+  expect(markup).toContain('Verification unavailable');
+  expect(markup).toContain('data-tone="warning"');
+  expect(markup).toContain('Git status requires access to the registered folder.');
+  expect(markup).toContain('aria-label="Open in editor" disabled=""');
+  expect(markup).not.toContain('Reverify folder');
+});
+
+test('changed project without reverify eligibility hides Reverify folder and shows replacement guidance', () => {
+  for (const canReverify of [false, undefined] as const) {
+    const client = new QueryClient();
+    const replacedProject: Project = { ...project, rootState: 'changed', canReverify };
+    client.setQueryData(workspaceProjects.queryKey, { projects: [replacedProject] });
+
+    const markup = renderWorkspace(client, replacedProject.id);
+    expect(markup).toContain('Folder changed');
+    expect(markup).toContain('Folder identity changed');
+    expect(markup).toContain('replaced, moved, or uses a symbolic link');
+    expect(markup).not.toContain('Reverify folder');
+    expect(markup).not.toContain('Remove and register again');
+    expect(markup).not.toContain('delete');
+    expect(markup).toContain('aria-label="Open in editor" disabled=""');
+  }
+});
+
+test('eligible legacy Btrfs changed project shows Reverify folder and handles pending, cancelled, error, and reverified states', async () => {
+  const client = new QueryClient();
+  const changedProject: Project = { ...project, rootState: 'changed', canReverify: true };
+  const reverifiedProject: Project = { ...project, rootState: 'available', canReverify: false };
+  client.setQueryData(workspaceProjects.queryKey, { projects: [changedProject] });
+  client.setQueryData(['services', 'definitions'], { services: [] });
+
+  const initialMarkup = renderWorkspace(client, changedProject.id);
+  expect(initialMarkup).toContain('Folder changed');
+  expect(initialMarkup).toContain('Legacy Btrfs folder verification');
+  expect(initialMarkup).toContain('Btrfs device ID changed');
+  expect(initialMarkup).toContain('Reverify folder');
+  expect(initialMarkup).toContain('aria-label="Open in editor" disabled=""');
+
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const invalidated: string[][] = [];
+  const originalInvalidate = client.invalidateQueries.bind(client);
+  client.invalidateQueries = ((filters?: { queryKey?: unknown }) => {
+    if (Array.isArray(filters?.queryKey)) {
+      invalidated.push(filters.queryKey.map(String));
+    }
+    return originalInvalidate(filters as Parameters<QueryClient['invalidateQueries']>[0]);
+  }) as QueryClient['invalidateQueries'];
+
+  try {
+    const observer = new MutationObserver(client, workspaceMutationOptions(client, () => {}));
+
+    // Pending and cancelled
+    const cancelResponse = Promise.withResolvers<ReverifyResult>();
+    const cancelInvoked = Promise.withResolvers<{ command: string; payload: unknown }>();
+    mockIPC((command, payload) => {
+      cancelInvoked.resolve({ command, payload });
+      return cancelResponse.promise;
+    });
+    const cancelledRun = observer.mutate({ kind: 'reverify', projectId: changedProject.id });
+    expect(await cancelInvoked.promise).toEqual({ command: 'reverify_project', payload: { projectId: changedProject.id } });
+    const pendingMarkup = renderWorkspace(client, changedProject.id, observer.getCurrentResult());
+    expect(pendingMarkup).toContain('Reverifying project folder…');
+    expect(pendingMarkup).toContain('aria-busy="true"');
+
+    cancelResponse.resolve({ outcome: 'cancelled' });
+    await expect(cancelledRun).resolves.toEqual({ outcome: 'cancelled' });
+    const cancelledMarkup = renderWorkspace(client, changedProject.id, observer.getCurrentResult());
+    expect(cancelledMarkup).toContain('Folder reverification cancelled. Project state was left unchanged.');
+    expect(cancelledMarkup).toContain('Folder changed');
+    expect(cancelledMarkup).toContain('Reverify folder');
+    expect(invalidated).toEqual([]);
+
+    // Distinct recovery errors: wrong folder, folder replaced/symlink, concurrent conflict
+    const recoveryErrors: IpcError[] = [
+      {
+        code: 'PROJECT_ROOT_CHANGED',
+        message: `The selected folder does not match this project's registered path. Select this exact folder again: ${changedProject.canonicalPath}`,
+        retryable: true,
+      },
+      {
+        code: 'PROJECT_ROOT_CHANGED',
+        message: 'The folder at the registered path was replaced or uses a symbolic link (its inode or creation time no longer matches). Restore the original folder before reverifying.',
+        retryable: false,
+      },
+      {
+        code: 'UNAVAILABLE',
+        message: 'This project record changed while reverification was in progress. Refresh Workspace to view the latest status.',
+        retryable: true,
+      },
+    ];
+    for (const recoveryError of recoveryErrors) {
+      mockIPC(() => Promise.reject(recoveryError));
+      await expect(observer.mutate({ kind: 'reverify', projectId: changedProject.id })).rejects.toEqual(recoveryError);
+      const errorMarkup = renderWorkspace(client, changedProject.id, observer.getCurrentResult());
+      expect(errorMarkup).toContain('role="alert"');
+      expect(errorMarkup).toContain(recoveryError.message.replaceAll("'", '&#x27;'));
+      expect(errorMarkup).toContain('Folder changed');
+      expect(invalidated).toEqual([]);
+    }
+
+    // Reverified state updates cache and invalidates workspace & service definitions
+    mockIPC(() => Promise.resolve({ outcome: 'reverified', project: reverifiedProject } satisfies ReverifyResult));
+    await expect(observer.mutate({ kind: 'reverify', projectId: changedProject.id })).resolves.toEqual({
+      outcome: 'reverified',
+      project: reverifiedProject,
+    });
+    const reverifiedMarkup = renderWorkspace(client, changedProject.id, observer.getCurrentResult());
+    expect(reverifiedMarkup).toContain('Project folder reverified. Saved editor and linked services were preserved.');
+    expect(reverifiedMarkup).toContain('Folder available');
+    expect(reverifiedMarkup).not.toContain('Reverify folder');
+    expect(invalidated).toEqual([
+      ['services', 'definitions'],
+      ['workspace', 'projects'],
+    ]);
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

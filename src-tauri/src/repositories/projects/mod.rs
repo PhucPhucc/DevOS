@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use root::{RootIdentity, VerifiedRoot, selected_path};
+pub(crate) use root::Probe;
+#[cfg(test)]
+pub(crate) use root::{DirStat, FilesystemProbe, RootProbe, linux_stat_dir};
+use root::{RootIdentity, VerifiedRoot, parse_btrfs_v1, selected_path};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -17,6 +20,7 @@ pub enum RootState {
     Missing,
     Changed,
     Denied,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -39,7 +43,19 @@ pub struct Project {
     name: String,
     created_at: String,
     root_state: RootState,
+    can_reverify: bool,
     manifests: Option<Vec<Manifest>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReverifySnapshot {
+    pub id: String,
+    pub canonical_path: String,
+    pub device: String,
+    pub inode: String,
+    pub birth_time: Option<String>,
+    pub observed_device: String,
+    pub observed_root_identity: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,12 +66,25 @@ pub enum ProjectError {
     UnsupportedPath,
     #[error("project directory is {0:?}")]
     Root(RootState),
+    #[error("project is not eligible for legacy Btrfs reverification")]
+    ReverifyIneligible,
+    #[error("selected folder does not match registered project path")]
+    ReverifyWrongFolder { expected_path: String },
+    #[error("project record changed during reverification")]
+    ReverifyConflict,
     #[error("directory could not be verified")]
     Filesystem,
     #[error("directory task did not complete")]
     Task,
     #[error("project database operation failed")]
     Database(#[from] sqlx::Error),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdentityMatch {
+    Match,
+    Changed,
+    Unavailable,
 }
 
 #[derive(sqlx::FromRow)]
@@ -66,9 +95,29 @@ pub(crate) struct StoredProject {
     device: String,
     inode: String,
     birth_time: Option<String>,
+    root_identity: Option<String>,
 }
 
 impl StoredProject {
+    pub(crate) fn from_parts(
+        id: String,
+        canonical_path: String,
+        device: String,
+        inode: String,
+        birth_time: Option<String>,
+        root_identity: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            canonical_path,
+            created_at: String::new(),
+            device,
+            inode,
+            birth_time,
+            root_identity,
+        }
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -77,31 +126,115 @@ impl StoredProject {
         Path::new(&self.canonical_path)
     }
 
-    fn inspect(self) -> Result<Project, ProjectError> {
-        let (state, manifests) = match VerifiedRoot::open(&self.canonical_path) {
-            Ok(root) if self.matches(&root.identity) => (RootState::Available, root.manifests()),
-            Ok(_) => (RootState::Changed, None),
-            Err(ProjectError::Root(state)) => (state, None),
-            Err(error) => return Err(error),
-        };
-        Ok(self.project(state, manifests))
+    pub(crate) fn canonical_path(&self) -> &str {
+        &self.canonical_path
     }
 
-    fn matches(&self, identity: &RootIdentity) -> bool {
-        self.device == identity.device
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
+
+    pub(crate) fn inode(&self) -> &str {
+        &self.inode
+    }
+
+    pub(crate) fn birth_time(&self) -> Option<&str> {
+        self.birth_time.as_deref()
+    }
+
+    pub(crate) fn root_identity(&self) -> Option<&str> {
+        self.root_identity.as_deref()
+    }
+
+    fn inspect_with_probe(self, probe: &Probe) -> Result<Project, ProjectError> {
+        let (state, manifests, can_reverify) =
+            match VerifiedRoot::open_with_probe(&self.canonical_path, probe) {
+                Ok(root) => match self.match_identity(&root.identity) {
+                    IdentityMatch::Match => (RootState::Available, root.manifests(), false),
+                    IdentityMatch::Changed => (
+                        RootState::Changed,
+                        None,
+                        self.is_eligible_for_reverify(&root.identity),
+                    ),
+                    IdentityMatch::Unavailable => (RootState::Unavailable, None, false),
+                },
+                Err(ProjectError::Root(state)) => (state, None, false),
+                Err(error) => return Err(error),
+            };
+        Ok(self.project(state, manifests, can_reverify))
+    }
+
+    fn is_eligible_for_reverify(&self, identity: &RootIdentity) -> bool {
+        self.root_identity.is_none()
+            && identity.root_identity.starts_with("btrfs:v1:")
+            && parse_btrfs_v1(&identity.root_identity).is_some()
             && self.inode == identity.inode
             && self.birth_time == identity.birth_time
+            && self.device != identity.device
+    }
+
+    fn match_identity(&self, identity: &RootIdentity) -> IdentityMatch {
+        match self.root_identity.as_deref() {
+            None => {
+                if self.device == identity.device
+                    && self.inode == identity.inode
+                    && self.birth_time == identity.birth_time
+                {
+                    IdentityMatch::Match
+                } else {
+                    IdentityMatch::Changed
+                }
+            }
+            Some(stored) if stored.starts_with("btrfs:v1:") => {
+                let Some(stored_parsed) = parse_btrfs_v1(stored) else {
+                    return IdentityMatch::Unavailable;
+                };
+                if !identity.root_identity.starts_with("btrfs:v1:") {
+                    return IdentityMatch::Changed;
+                }
+                let Some(fresh_parsed) = parse_btrfs_v1(&identity.root_identity) else {
+                    return IdentityMatch::Unavailable;
+                };
+                if stored_parsed == fresh_parsed {
+                    IdentityMatch::Match
+                } else {
+                    IdentityMatch::Changed
+                }
+            }
+            Some(stored) if stored.starts_with("posix:v1:") => {
+                if stored == identity.root_identity
+                    && self.device == identity.device
+                    && self.inode == identity.inode
+                    && self.birth_time == identity.birth_time
+                {
+                    IdentityMatch::Match
+                } else {
+                    IdentityMatch::Changed
+                }
+            }
+            Some(_) => IdentityMatch::Unavailable,
+        }
     }
 
     pub(crate) fn verified_root(&self) -> Result<OwnedFd, ProjectError> {
-        let root = VerifiedRoot::open(&self.canonical_path)?;
-        if !self.matches(&root.identity) {
-            return Err(ProjectError::Root(RootState::Changed));
-        }
-        Ok(root.into_fd())
+        self.verified_root_with_probe(&Probe::Linux)
     }
 
-    fn project(self, root_state: RootState, manifests: Option<Vec<Manifest>>) -> Project {
+    pub(crate) fn verified_root_with_probe(&self, probe: &Probe) -> Result<OwnedFd, ProjectError> {
+        let root = VerifiedRoot::open_with_probe(&self.canonical_path, probe)?;
+        match self.match_identity(&root.identity) {
+            IdentityMatch::Match => Ok(root.into_fd()),
+            IdentityMatch::Changed => Err(ProjectError::Root(RootState::Changed)),
+            IdentityMatch::Unavailable => Err(ProjectError::Root(RootState::Unavailable)),
+        }
+    }
+
+    fn project(
+        self,
+        root_state: RootState,
+        manifests: Option<Vec<Manifest>>,
+        can_reverify: bool,
+    ) -> Project {
         let name = Path::new(&self.canonical_path)
             .file_name()
             .and_then(|name| name.to_str())
@@ -113,6 +246,7 @@ impl StoredProject {
             name,
             created_at: self.created_at,
             root_state,
+            can_reverify,
             manifests,
         }
     }
@@ -137,17 +271,26 @@ impl ProjectEditorTarget {
 
 pub struct ProjectRepository<'a> {
     pool: &'a SqlitePool,
+    probe: Probe,
 }
 
 impl<'a> ProjectRepository<'a> {
     pub(super) fn new(pool: &'a SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            probe: Probe::Linux,
+        }
+    }
+
+    pub(crate) fn with_probe(pool: &'a SqlitePool, probe: Probe) -> Self {
+        Self { pool, probe }
     }
 
     pub async fn register(&self, path: PathBuf) -> Result<(bool, Project), ProjectError> {
+        let probe = self.probe.clone();
         let (path, root, manifests) = tauri::async_runtime::spawn_blocking(move || {
             let path = selected_path(&path)?;
-            let root = VerifiedRoot::open(&path)?;
+            let root = VerifiedRoot::open_with_probe(&path, &probe)?;
             let manifests = root.manifests();
             Ok::<_, ProjectError>((path, root, manifests))
         })
@@ -156,8 +299,8 @@ impl<'a> ProjectRepository<'a> {
 
         let mut transaction = self.pool.begin().await?;
         let inserted = sqlx::query(
-            "INSERT INTO projects (id, canonical_path, device, inode, birth_time, created_at)
-             VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            "INSERT INTO projects (id, canonical_path, device, inode, birth_time, root_identity, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(canonical_path) DO NOTHING",
         )
         .bind(Uuid::new_v4().to_string())
@@ -165,6 +308,7 @@ impl<'a> ProjectRepository<'a> {
         .bind(&root.identity.device)
         .bind(&root.identity.inode)
         .bind(&root.identity.birth_time)
+        .bind(&root.identity.root_identity)
         .execute(&mut *transaction)
         .await?
         .rows_affected()
@@ -174,11 +318,147 @@ impl<'a> ProjectRepository<'a> {
             .bind(&path)
             .fetch_one(&mut *transaction)
             .await?;
-        if !row.matches(&root.identity) {
-            return Err(ProjectError::Root(RootState::Changed));
+        match row.match_identity(&root.identity) {
+            IdentityMatch::Match => {}
+            IdentityMatch::Changed => return Err(ProjectError::Root(RootState::Changed)),
+            IdentityMatch::Unavailable => return Err(ProjectError::Root(RootState::Unavailable)),
         }
         transaction.commit().await?;
-        Ok((inserted, row.project(RootState::Available, manifests)))
+        Ok((
+            inserted,
+            row.project(RootState::Available, manifests, false),
+        ))
+    }
+
+    pub(crate) async fn prepare_reverify(
+        &self,
+        id: Uuid,
+    ) -> Result<ReverifySnapshot, ProjectError> {
+        let stored = self.stored_project(id).await?;
+        if stored.root_identity.is_some() {
+            return Err(ProjectError::ReverifyIneligible);
+        }
+        let probe = self.probe.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let root = VerifiedRoot::open_with_probe(&stored.canonical_path, &probe)?;
+            if root.identity.inode != stored.inode || root.identity.birth_time != stored.birth_time
+            {
+                return Err(ProjectError::Root(RootState::Changed));
+            }
+            if !stored.is_eligible_for_reverify(&root.identity) {
+                return Err(ProjectError::ReverifyIneligible);
+            }
+            Ok(ReverifySnapshot {
+                id: stored.id,
+                canonical_path: stored.canonical_path,
+                device: stored.device,
+                inode: stored.inode,
+                birth_time: stored.birth_time,
+                observed_device: root.identity.device,
+                observed_root_identity: root.identity.root_identity,
+            })
+        })
+        .await
+        .map_err(|_| ProjectError::Task)?
+    }
+
+    pub(crate) async fn commit_reverify(
+        &self,
+        snapshot: ReverifySnapshot,
+        chosen_path: PathBuf,
+    ) -> Result<Project, ProjectError> {
+        let probe = self.probe.clone();
+        let expected_path = snapshot.canonical_path.clone();
+        let expected_device = snapshot.device.clone();
+        let expected_inode = snapshot.inode.clone();
+        let expected_birth_time = snapshot.birth_time.clone();
+        let expected_id = snapshot.id.clone();
+        let expected_observed_device = snapshot.observed_device.clone();
+        let expected_observed_root_identity = snapshot.observed_root_identity.clone();
+
+        let (fresh_device, fresh_root_identity, manifests) =
+            tauri::async_runtime::spawn_blocking(move || {
+                let chosen = selected_path(&chosen_path)?;
+                if chosen != expected_path {
+                    return Err(ProjectError::ReverifyWrongFolder { expected_path });
+                }
+                let root = VerifiedRoot::open_with_probe(&expected_path, &probe)?;
+                if root.identity.inode != expected_inode
+                    || root.identity.birth_time != expected_birth_time
+                {
+                    return Err(ProjectError::Root(RootState::Changed));
+                }
+                let stored = StoredProject::from_parts(
+                    expected_id,
+                    expected_path,
+                    expected_device,
+                    expected_inode,
+                    expected_birth_time,
+                    None,
+                );
+                if !stored.is_eligible_for_reverify(&root.identity) {
+                    return Err(ProjectError::ReverifyIneligible);
+                }
+                if root.identity.root_identity != expected_observed_root_identity
+                    || root.identity.device != expected_observed_device
+                {
+                    return Err(ProjectError::Root(RootState::Changed));
+                }
+                let manifests = root.manifests();
+                Ok::<_, ProjectError>((
+                    root.identity.device,
+                    root.identity.root_identity,
+                    manifests,
+                ))
+            })
+            .await
+            .map_err(|_| ProjectError::Task)??;
+
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE projects
+             SET device = ?, root_identity = ?
+             WHERE id = ?
+               AND canonical_path = ?
+               AND device = ?
+               AND inode = ?
+               AND birth_time IS ?
+               AND root_identity IS NULL",
+        )
+        .bind(&fresh_device)
+        .bind(&fresh_root_identity)
+        .bind(&snapshot.id)
+        .bind(&snapshot.canonical_path)
+        .bind(&snapshot.device)
+        .bind(&snapshot.inode)
+        .bind(&snapshot.birth_time)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+                .bind(&snapshot.id)
+                .fetch_one(&mut *transaction)
+                .await?;
+            transaction.rollback().await?;
+            return Err(if exists == 0 {
+                ProjectError::NotFound
+            } else {
+                ProjectError::ReverifyConflict
+            });
+        }
+        let updated: StoredProject = sqlx::query_as("SELECT * FROM projects WHERE id = ?")
+            .bind(&snapshot.id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(ProjectError::NotFound)?;
+        transaction.commit().await?;
+        Ok(updated.project(RootState::Available, manifests, false))
+    }
+
+    #[cfg(test)]
+    pub async fn reverify(&self, id: Uuid, chosen_path: PathBuf) -> Result<Project, ProjectError> {
+        let snapshot = self.prepare_reverify(id).await?;
+        self.commit_reverify(snapshot, chosen_path).await
     }
 
     pub async fn list(&self) -> Result<Vec<Project>, ProjectError> {
@@ -186,8 +466,11 @@ impl<'a> ProjectRepository<'a> {
             sqlx::query_as("SELECT * FROM projects ORDER BY created_at, id")
                 .fetch_all(self.pool)
                 .await?;
+        let probe = self.probe.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            rows.into_iter().map(StoredProject::inspect).collect()
+            rows.into_iter()
+                .map(|row| row.inspect_with_probe(&probe))
+                .collect()
         })
         .await
         .map_err(|_| ProjectError::Task)?
@@ -212,14 +495,28 @@ impl<'a> ProjectRepository<'a> {
     }
 
     pub(crate) async fn open_registered_root(&self, id: Uuid) -> Result<OwnedFd, ProjectError> {
-        let row: StoredProject = sqlx::query_as("SELECT * FROM projects WHERE id = ?")
+        let row = self.stored_project(id).await?;
+        let probe = self.probe.clone();
+        tauri::async_runtime::spawn_blocking(move || row.verified_root_with_probe(&probe))
+            .await
+            .map_err(|_| ProjectError::Task)?
+    }
+
+    pub(crate) async fn stored_project(&self, id: Uuid) -> Result<StoredProject, ProjectError> {
+        sqlx::query_as("SELECT * FROM projects WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(self.pool)
             .await?
-            .ok_or(ProjectError::NotFound)?;
-        tauri::async_runtime::spawn_blocking(move || row.verified_root())
-            .await
-            .map_err(|_| ProjectError::Task)?
+            .ok_or(ProjectError::NotFound)
+    }
+
+    pub(crate) async fn service_count(&self, id: Uuid) -> Result<i64, ProjectError> {
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM service_definitions WHERE project_id = ?")
+                .bind(id.to_string())
+                .fetch_one(self.pool)
+                .await?,
+        )
     }
 
     pub(crate) async fn editor_target(

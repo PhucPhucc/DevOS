@@ -747,3 +747,66 @@ kbd {
     grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
   }
 }
+
+.services-owned-group .data-table th:nth-child(1) { width: 18%; }
+.services-owned-group .data-table th:nth-child(2) { width: 18%; }
+.services-owned-group .data-table th:nth-child(3) { width: 32%; }
+.services-owned-group .data-table th:nth-child(4) { width: 14%; }
+.services-owned-group .data-table th:nth-child(5) { width: 18%; }
+.service-command-preview { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.service-inspector-header { display: grid; gap: var(--space-1); justify-items: start; margin-block-end: var(--space-2); padding-inline-end: 32px; }
+.service-inspector-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-end: var(--space-3); }
+.service-delete-button { color: var(--color-danger); }
+
+.service-drift-box, .service-env-section, .service-suggestions {
+  display: grid; gap: var(--space-2); padding: var(--space-2);
+  border: 1px solid var(--color-border); border-radius: var(--radius-control);
+  background: var(--color-surface-subtle); margin-block: var(--space-2);
+}
+.service-drift-box h3, .service-env-section h3, .service-suggestions h3 {
+  display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 650;
+}
+.service-env-names {
+  max-height: 120px; overflow: auto; padding: var(--space-1);
+  background: var(--color-canvas); border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-control); font-size: 12px; overflow-wrap: anywhere;
+}
+
+.service-form { display: grid; gap: var(--space-2); margin-block-start: var(--space-2); }
+.service-field { display: grid; gap: 4px; font-size: 13px; }
+.service-field > span { color: var(--color-muted); font-weight: 600; }
+.service-field input, .service-field select, .service-arg-row input {
+  width: 100%; min-width: 0; padding: 6px 8px;
+  border: 1px solid var(--interaction-border); border-radius: var(--radius-control);
+  background: var(--color-canvas); color: var(--color-foreground); font-size: 13px;
+}
+.service-suggestions-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.service-suggestion-list { display: grid; gap: 4px; max-height: 180px; overflow: auto; }
+.service-suggestion-button {
+  display: grid; gap: 2px; width: 100%; padding: 6px 8px; text-align: start;
+  border: 1px solid var(--color-border); border-radius: var(--radius-control);
+  background: var(--color-surface); cursor: pointer;
+}
+.service-suggestion-button:hover { background: var(--color-hover); }
+.service-suggestion-button[data-active] { background: var(--color-active); border-color: var(--color-border-selected); }
+.service-suggestion-name { font-size: 13px; font-weight: 600; }
+.service-suggestion-cmd { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.service-tracking-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2);
+  padding: 6px 8px; border: 1px solid var(--color-border); border-radius: var(--radius-control);
+  background: var(--color-surface-subtle); font-size: 12px;
+}
+.service-tracking-warning {
+  display: grid; gap: var(--space-1);
+  padding: 6px 8px; border: 1px solid var(--color-warning); border-radius: var(--radius-control);
+  color: var(--color-warning); font-size: 12px;
+}
+.service-mismatch-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.service-args-fieldset { display: grid; gap: 6px; padding: var(--space-2); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.service-args-fieldset legend { padding-inline: 4px; color: var(--color-muted); font-size: 12px; }
+.service-arg-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1); }
+.service-form-feedback { color: var(--color-muted); font-size: 13px; }
+.service-form-error { color: var(--color-danger); font-size: 13px; }
+.service-form-actions { display: flex; justify-content: end; gap: var(--space-2); margin-block-start: var(--space-2); }

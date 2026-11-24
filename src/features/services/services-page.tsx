@@ -1,6 +1,6 @@
 import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Info } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Info, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { ToolbarSlot } from '../../app/toolbar-context';
 import { CapabilityBanner } from '../../components/ui/capability-banner';
 import { DataTable, navigateTableRows, visibleTableRowButtons, type DataColumn } from '../../components/ui/data-table';
@@ -11,9 +11,34 @@ import { StatusIndicator } from '../../components/ui/status-indicator';
 import type {
   ListenerIssueCode, ListenerRow, ListenerSnapshot, ProcessAttribution, ProcessSnapshot,
 } from '../../ipc/listeners';
+import {
+  approveServiceDefinition,
+  createServiceDefinition,
+  deleteServiceDefinition,
+  updateServiceDefinition,
+  type CreateServiceInput,
+  type ProjectScripts,
+  type ServiceDefinition,
+  type ServiceDeleteResult,
+  type ServiceMutationResult,
+  type UpdateServiceInput,
+} from '../../ipc/services';
+import type { IpcError } from '../../ipc/settings';
+import type { Project } from '../../ipc/workspace';
+import { displayPath, workspaceProjects } from '../workspace/workspace-data';
 import type { Feed } from './listener-monitor';
 import { useListenerMonitor } from './listener-provider';
-import { workspaceProjects } from '../workspace/workspace-data';
+import {
+  approvalStatusMeta,
+  formatCommandPreview,
+  formatServiceMutationFeedback,
+  hasTrackedSubdirectoryMismatch,
+  isNameOnlyServiceEdit,
+  manifestStatusText,
+  matchesTrackedScriptCommand,
+  projectScriptsQuery,
+  serviceDefinitionsQuery,
+} from './services-data';
 
 const issueText: Record<ListenerIssueCode, string> = {
   SOURCE_MISSING: 'Kernel data is missing',
@@ -38,6 +63,25 @@ const ownerLabel = { mine: 'Current user', other: 'Other user', unknown: 'Unknow
 
 type PortEntry = { row: ListenerRow; process?: ProcessAttribution; projectName?: string; reason?: string };
 type FeedStatus = { label: string; tone?: 'success' | 'warning' | 'danger'; warning?: string };
+
+export type ServicesFeedState = {
+  data?: readonly ServiceDefinition[];
+  isPending?: boolean;
+  error?: string;
+  onRetry?: () => void;
+};
+
+export type ProjectScriptsState = {
+  data?: ProjectScripts;
+  isPending?: boolean;
+  error?: string;
+};
+
+export type ServicesInspectorMode =
+  | { kind: 'service'; serviceId: string }
+  | { kind: 'socket'; socketId: string }
+  | { kind: 'create'; projectId?: string }
+  | { kind: 'edit'; serviceId: string };
 
 function SampleTime({ time }: { time?: string }) {
   return time ? <time dateTime={time}>{time.slice(0, 19).replace('T', ' ')} UTC</time> : <span>No sample yet</span>;
@@ -108,6 +152,33 @@ function groupPorts(rows: readonly ListenerRow[], processes: ProcessSnapshot['pr
   return { projectPorts, myOther, system };
 }
 
+const serviceColumns: readonly DataColumn<ServiceDefinition>[] = [
+  { id: 'name', label: 'Service', render: (service) => <span>{displayPath(service.name)}</span> },
+  { id: 'project', label: 'Project', render: (service) => <span>{displayPath(service.projectName)}</span> },
+  {
+    id: 'command',
+    label: 'Command',
+    render: (service) => (
+      <code className="service-command-preview" title={formatCommandPreview(service.executable, service.args)}>
+        {formatCommandPreview(service.executable, service.args)}
+      </code>
+    ),
+  },
+  {
+    id: 'cwd',
+    label: 'Folder',
+    render: (service) => <code>{service.relativeCwd ? displayPath(service.relativeCwd) : '.'}</code>,
+  },
+  {
+    id: 'approval',
+    label: 'Approval',
+    render: (service) => {
+      const meta = approvalStatusMeta[service.approvalStatus];
+      return <StatusIndicator label={meta.label} tone={meta.tone} />;
+    },
+  },
+];
+
 const socketColumns: readonly DataColumn<PortEntry>[] = [
   { id: 'port', label: 'Port', render: ({ row }) => <span className="tabular">Port {row.localPort}</span> },
   { id: 'scope', label: 'Project / Scope', render: ({ row, projectName, reason }) => (
@@ -167,6 +238,398 @@ function SocketInspector({ entry, owners, onClose }: {
   );
 }
 
+function ServiceInspector({
+  service,
+  pending,
+  feedback,
+  error,
+  onApprove,
+  onEdit,
+  onDelete,
+  onClose,
+}: {
+  service: ServiceDefinition;
+  pending?: boolean;
+  feedback?: string;
+  error?: string;
+  onApprove?: (serviceId: string) => void;
+  onEdit?: (service: ServiceDefinition) => void;
+  onDelete?: (serviceId: string) => void;
+  onClose: () => void;
+}) {
+  const meta = approvalStatusMeta[service.approvalStatus];
+  const hasRootMismatch = service.manifestSource === 'package.json' && service.relativeCwd !== '';
+  const canDirectApprove = service.approvalStatus !== 'approved' && !hasRootMismatch;
+  return (
+    <InspectorPane label={'Service details for ' + displayPath(service.name)} onClose={onClose}>
+      <div className="service-inspector-header">
+        <h2>{displayPath(service.name)}</h2>
+        <p className="muted">{displayPath(service.projectName)}</p>
+        <StatusIndicator label={meta.label} tone={meta.tone} />
+      </div>
+
+      <div className="service-inspector-actions">
+        {canDirectApprove && (
+          <button type="button" className="button primary-button" disabled={pending}
+            onClick={() => onApprove?.(service.id)}>Review &amp; approve</button>
+        )}
+        <button type="button" className={hasRootMismatch ? 'button primary-button' : 'button secondary-button'}
+          disabled={pending} onClick={() => onEdit?.(service)}>
+          {hasRootMismatch ? 'Edit to resolve' : 'Edit'}
+        </button>
+        <button type="button" className="button secondary-button service-delete-button" disabled={pending}
+          onClick={() => onDelete?.(service.id)}>
+          <Trash2 size={14} aria-hidden="true" />Delete
+        </button>
+      </div>
+
+      {feedback && <p className="service-form-feedback" role="status">{feedback}</p>}
+      {error && <p className="service-form-error" role="alert">{error}</p>}
+
+      {service.approvalStatus === 'scriptChanged' && service.scriptDrift && (
+        <section className="service-drift-box" aria-label="Script change detected">
+          <h3><ShieldAlert size={14} aria-hidden="true" /> Script changed since approval</h3>
+          <p className="muted">The script hash covers the package.json script string only, not imported files or dependencies.</p>
+          {service.scriptDrift.previewIdentical && (
+            <p className="muted">
+              The 1,024-character preview matches, so the change occurs later in the script. Open Review &amp; approve to inspect the complete current script.
+            </p>
+          )}
+          <dl className="socket-details">
+            <dt>Approved script preview</dt>
+            <dd className="selectable"><code>{service.scriptDrift.approvedScript}</code></dd>
+            <dt>Current script preview</dt>
+            <dd className="selectable"><code>{service.scriptDrift.currentScript}</code></dd>
+          </dl>
+        </section>
+      )}
+
+      {service.approvalStatus !== 'approved' && service.approvalStatus !== 'scriptChanged' && (
+        <section className="service-drift-box" aria-label="Approval notice">
+          <h3><ShieldAlert size={14} aria-hidden="true" /> {meta.label}</h3>
+          <p className="selectable">
+            {hasRootMismatch
+              ? 'Tracked package.json scripts must run in the registered project root (.). Edit this service to use the project root or convert it to a manual command before approval.'
+              : meta.detail}
+          </p>
+          {service.approvedScriptPreview && (
+            <p className="muted selectable">Previously approved script preview: <code>{service.approvedScriptPreview}</code></p>
+          )}
+        </section>
+      )}
+
+      <dl className="socket-details tabular">
+        <dt>Approval</dt>
+        <dd>{meta.label} · <SampleTime time={service.approvedAt} /></dd>
+        <dt>Resolved executable</dt>
+        <dd className="selectable">{service.resolvedExecutable ? displayPath(service.resolvedExecutable) : 'Unavailable'}</dd>
+        <dt>Executable</dt>
+        <dd className="selectable">{displayPath(service.executable)}</dd>
+        <dt>Arguments</dt>
+        <dd className="selectable">{service.args.length
+          ? service.args.map((arg, idx) => `[${idx}] ${displayPath(arg)}`).join(' ')
+          : 'None'}</dd>
+        <dt>Working folder</dt>
+        <dd className="selectable">{displayPath(service.verifiedCwd)}</dd>
+        <dt>Health URL</dt>
+        <dd className="selectable">{service.healthUrl ? displayPath(service.healthUrl) : 'Not configured'}</dd>
+        <dt>Script tracking</dt>
+        <dd className="selectable">{service.manifestSource && service.manifestScriptName
+          ? `${service.manifestSource} · scripts.${displayPath(service.manifestScriptName)}`
+          : 'Manual command'}</dd>
+        <dt>Environment</dt>
+        <dd>{service.envPreview.passedNames.length} passed · {service.envPreview.filteredCount} filtered (values never shown; .env files not read)</dd>
+      </dl>
+
+      <section className="service-env-section" aria-label="Passed environment variable names">
+        <h3>Environment variable names passed</h3>
+        <div className="service-env-names selectable">
+          <code>{service.envPreview.passedNames.length ? service.envPreview.passedNames.join(', ') : '(none)'}</code>
+        </div>
+      </section>
+    </InspectorPane>
+  );
+}
+
+function ServiceFormInspector({
+  mode,
+  existing,
+  projects,
+  scripts,
+  selectedProjectId,
+  onSelectProject,
+  pending,
+  feedback,
+  error,
+  onSubmitCreate,
+  onSubmitUpdate,
+  onCancel,
+}: {
+  mode: 'create' | 'edit';
+  existing?: ServiceDefinition;
+  projects: readonly Project[];
+  scripts?: ProjectScriptsState;
+  selectedProjectId: string;
+  onSelectProject: (projectId: string) => void;
+  pending?: boolean;
+  feedback?: string;
+  error?: string;
+  onSubmitCreate?: (input: CreateServiceInput) => void;
+  onSubmitUpdate?: (input: UpdateServiceInput) => void;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState(existing?.name ?? '');
+  const [executable, setExecutable] = useState(existing?.executable ?? '');
+  const [args, setArgs] = useState<string[]>(existing?.args ?? []);
+  const [relativeCwd, setRelativeCwd] = useState(existing?.relativeCwd ?? '');
+  const [healthUrl, setHealthUrl] = useState(existing?.healthUrl ?? '');
+  const [trackedScriptName, setTrackedScriptName] = useState<string | null>(
+    existing?.manifestSource === 'package.json' ? existing.manifestScriptName : null,
+  );
+  const [convertedFromScript, setConvertedFromScript] = useState<string | null>(null);
+
+  const project = projects.find((entry) => entry.id === selectedProjectId);
+  const trackedSubdirMismatch = hasTrackedSubdirectoryMismatch(trackedScriptName, relativeCwd);
+  const nameOnly = Boolean(
+    mode === 'edit' && existing && !trackedSubdirMismatch && isNameOnlyServiceEdit(existing, {
+      name, executable, args, relativeCwd, healthUrl, trackedScriptName,
+    }),
+  );
+
+  function applySuggestion(scriptName: string, suggestedExec: string, suggestedArgs: string[]) {
+    if (!name.trim()) setName(scriptName);
+    setExecutable(suggestedExec);
+    setArgs([...suggestedArgs]);
+    setRelativeCwd('');
+    setTrackedScriptName(scriptName);
+    setConvertedFromScript(null);
+  }
+
+  function updateCommand(nextExecutable: string, nextArgs: string[]) {
+    setExecutable(nextExecutable);
+    setArgs(nextArgs);
+    if (trackedScriptName && !matchesTrackedScriptCommand(nextExecutable, nextArgs, trackedScriptName)) {
+      setConvertedFromScript(trackedScriptName);
+      setTrackedScriptName(null);
+    }
+  }
+
+  function convertToManual() {
+    if (!trackedScriptName) return;
+    setConvertedFromScript(trackedScriptName);
+    setTrackedScriptName(null);
+  }
+
+  function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (pending) return;
+    const trimmedHealth = healthUrl.trim();
+    const normalizedHealth = trimmedHealth ? trimmedHealth : null;
+    const manifestSource = trackedScriptName ? 'package.json' as const : null;
+
+    if (mode === 'create') {
+      if (!selectedProjectId) return;
+      onSubmitCreate?.({
+        projectId: selectedProjectId,
+        name,
+        executable,
+        args,
+        relativeCwd,
+        healthUrl: normalizedHealth,
+        manifestSource,
+        manifestScriptName: trackedScriptName,
+        convertedFromScript,
+      });
+    } else if (existing) {
+      onSubmitUpdate?.({
+        serviceId: existing.id,
+        name,
+        executable,
+        args,
+        relativeCwd,
+        healthUrl: normalizedHealth,
+        manifestSource,
+        manifestScriptName: trackedScriptName,
+      });
+    }
+  }
+
+  return (
+    <InspectorPane label={mode === 'create' ? 'Add service definition' : 'Edit service definition'} onClose={onCancel}>
+      <h2>{mode === 'create' ? 'Add service definition' : 'Edit service definition'}</h2>
+
+      <form className="service-form" onSubmit={handleSubmit}>
+        <label className="service-field">
+          <span>Project</span>
+          {mode === 'create' ? (
+            <select value={selectedProjectId} disabled={pending || !projects.length}
+              onChange={(event) => {
+                onSelectProject(event.target.value);
+                setTrackedScriptName(null);
+                setConvertedFromScript(null);
+              }}>
+              {projects.length === 0 && <option value="">No registered projects</option>}
+              {projects.map((item) => (
+                <option key={item.id} value={item.id}>{displayPath(item.name)}</option>
+              ))}
+            </select>
+          ) : (
+            <input type="text" value={displayPath(existing?.projectName ?? project?.name ?? '')} readOnly />
+          )}
+        </label>
+
+        {mode === 'create' && selectedProjectId && (
+          <section className="service-suggestions" aria-label="Suggested scripts from package.json">
+            <div className="service-suggestions-head">
+              <h3>Suggested scripts</h3>
+              {scripts?.data && (
+                <span className="muted tabular">
+                  Runner: <code>{scripts.data.runner}</code> ({scripts.data.runnerSource})
+                </span>
+              )}
+            </div>
+            {scripts?.isPending && <p className="muted" role="status">Reading package.json…</p>}
+            {scripts?.error && <p className="service-form-error" role="alert">{scripts.error}</p>}
+            {scripts?.data && scripts.data.status !== 'available' && (
+              <p className="muted">{manifestStatusText[scripts.data.status]}</p>
+            )}
+            {scripts?.data && scripts.data.status === 'available' && scripts.data.suggestions.length === 0 && (
+              <p className="muted">No scripts found in package.json. Enter a command manually below.</p>
+            )}
+            {scripts?.data && scripts.data.truncated && (
+              <p className="muted">Showing the first 128 scripts from package.json.</p>
+            )}
+            {scripts?.data && scripts.data.suggestions.length > 0 && (
+              <ul className="service-suggestion-list">
+                {scripts.data.suggestions.map((suggestion) => {
+                  const active = trackedScriptName === suggestion.scriptName;
+                  return (
+                    <li key={suggestion.scriptName}>
+                      <button type="button" className="service-suggestion-button"
+                        data-active={active || undefined} disabled={pending}
+                        onClick={() => applySuggestion(
+                          suggestion.scriptName,
+                          suggestion.suggestedExecutable,
+                          suggestion.suggestedArgs,
+                        )}>
+                        <span className="service-suggestion-name">{suggestion.scriptDisplayName}</span>
+                        <code className="service-suggestion-cmd muted">{suggestion.scriptDisplay}</code>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
+
+        <label className="service-field">
+          <span>Service name</span>
+          <input type="text" required maxLength={80} placeholder="Frontend dev server" value={name}
+            disabled={pending} onChange={(event) => setName(event.target.value)} />
+        </label>
+
+        {trackedScriptName && (
+          <div className="service-tracking-banner">
+            <p>Tracking <code>package.json</code> · <code>scripts.{displayPath(trackedScriptName)}</code></p>
+            <button type="button" className="button secondary-button" disabled={pending} onClick={convertToManual}>
+              Convert to manual command
+            </button>
+          </div>
+        )}
+
+        {convertedFromScript && !trackedScriptName && (
+          <p className="service-tracking-warning" role="status">
+            Script tracking disabled: converted from <code>scripts.{displayPath(convertedFromScript)}</code> to a manual command. This change will be shown in the native approval dialog.
+          </p>
+        )}
+
+        <label className="service-field">
+          <span>Executable</span>
+          <input type="text" required placeholder="bun or /usr/bin/python3" value={executable}
+            disabled={pending} onChange={(event) => updateCommand(event.target.value, args)} />
+        </label>
+
+        <fieldset className="service-args-fieldset">
+          <legend>Arguments (argv)</legend>
+          {args.length === 0 && <p className="muted">No arguments</p>}
+          {args.map((arg, index) => (
+            <div className="service-arg-row" key={index}>
+              <input type="text" aria-label={`Argument ${index}`} value={arg} disabled={pending}
+                onChange={(event) => {
+                  const next = [...args];
+                  next[index] = event.target.value;
+                  updateCommand(executable, next);
+                }} />
+              <button type="button" className="button secondary-button" disabled={pending}
+                aria-label={`Remove argument ${index}`}
+                onClick={() => updateCommand(executable, args.filter((_, idx) => idx !== index))}>
+                Remove
+              </button>
+            </div>
+          ))}
+          <button type="button" className="button secondary-button" disabled={pending || args.length >= 64}
+            onClick={() => updateCommand(executable, [...args, ''])}>
+            + Add argument
+          </button>
+        </fieldset>
+
+        <label className="service-field">
+          <span>Working folder (relative to project root)</span>
+          <input type="text" placeholder=". or apps/web"
+            value={trackedScriptName && !trackedSubdirMismatch ? '.' : relativeCwd}
+            disabled={pending || (Boolean(trackedScriptName) && !trackedSubdirMismatch)}
+            onChange={(event) => setRelativeCwd(event.target.value)} />
+          {trackedScriptName && !trackedSubdirMismatch && (
+            <span className="muted">
+              Tracked package.json scripts run in the registered project root (<code>.</code>). Convert to a manual command to use a subdirectory.
+            </span>
+          )}
+        </label>
+
+        {trackedSubdirMismatch && (
+          <div className="service-tracking-warning" role="alert">
+            <p>
+              Tracked <code>package.json</code> scripts cannot use subdirectory <code>{displayPath(relativeCwd)}</code> because script suggestions come from the project root.
+            </p>
+            <div className="service-mismatch-actions">
+              <button type="button" className="button secondary-button" disabled={pending}
+                onClick={() => setRelativeCwd('')}>Use project root (.)</button>
+              <button type="button" className="button secondary-button" disabled={pending}
+                onClick={convertToManual}>Convert to manual command</button>
+            </div>
+          </div>
+        )}
+
+        <label className="service-field">
+          <span>Loopback health URL (optional)</span>
+          <input type="url" placeholder="http://127.0.0.1:5173/health" value={healthUrl} disabled={pending}
+            onChange={(event) => setHealthUrl(event.target.value)} />
+        </label>
+
+        {nameOnly && (
+          <p className="muted" role="status">
+            Name-only edit preserves the existing approval record without re-approval.
+          </p>
+        )}
+
+        {feedback && <p className="service-form-feedback" role="status">{feedback}</p>}
+        {error && <p className="service-form-error" role="alert">{error}</p>}
+
+        <div className="service-form-actions">
+          <button type="button" className="button secondary-button" disabled={pending} onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="submit" className="button primary-button"
+            disabled={pending || trackedSubdirMismatch || (mode === 'create' && !selectedProjectId)}>
+            {nameOnly ? 'Save service name' : 'Review & approve…'}
+          </button>
+        </div>
+      </form>
+    </InspectorPane>
+  );
+}
+
 function ScopeInfo({ endpoints, owners }: { endpoints: Feed<ListenerSnapshot>; owners: Feed<ProcessSnapshot> }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -203,8 +666,31 @@ function ScopeInfo({ endpoints, owners }: { endpoints: Feed<ListenerSnapshot>; o
 }
 
 const noListeners: ListenerRow[] = [];
+const noProjects: Project[] = [];
 
-export function ServicesScreen({ endpoints, owners, refresh, projects, registryFailed = false, search = '', onSearch }: {
+export function ServicesScreen({
+  endpoints,
+  owners,
+  refresh,
+  projects,
+  registryFailed = false,
+  search = '',
+  onSearch,
+  services,
+  projectChoices = noProjects,
+  selectedFormProjectId,
+  onSelectFormProject,
+  formScripts,
+  initialMode,
+  mutationPending = false,
+  mutationFeedback,
+  mutationError,
+  onCreateService,
+  onUpdateService,
+  onApproveService,
+  onDeleteService,
+  onClearFeedback,
+}: {
   endpoints: Feed<ListenerSnapshot>;
   owners: Feed<ProcessSnapshot>;
   refresh: () => Promise<void>;
@@ -212,15 +698,28 @@ export function ServicesScreen({ endpoints, owners, refresh, projects, registryF
   registryFailed?: boolean;
   search?: string;
   onSearch?: (value: string) => void;
+  services?: ServicesFeedState;
+  projectChoices?: readonly Project[];
+  selectedFormProjectId?: string;
+  onSelectFormProject?: (projectId: string) => void;
+  formScripts?: ProjectScriptsState;
+  initialMode?: ServicesInspectorMode | null;
+  mutationPending?: boolean;
+  mutationFeedback?: string;
+  mutationError?: string;
+  onCreateService?: (input: CreateServiceInput) => Promise<ServiceMutationResult>;
+  onUpdateService?: (input: UpdateServiceInput) => Promise<ServiceMutationResult>;
+  onApproveService?: (serviceId: string) => Promise<ServiceMutationResult>;
+  onDeleteService?: (serviceId: string) => Promise<ServiceDeleteResult>;
+  onClearFeedback?: () => void;
 }) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mode, setMode] = useState<ServicesInspectorMode | null | undefined>(initialMode);
   const [inspectorClosed, setInspectorClosed] = useState(false);
   const region = useRef<HTMLDivElement>(null);
-  const chooseRow = useCallback((id: string) => {
-    setSelectedId(id);
-    setInspectorClosed(false);
-  }, []);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const returnFocusToAdd = useRef(false);
 
+  const ownedServices = services?.data;
   const query = search.trim();
   const port = Number(query);
   const valid = /^\d+$/.test(query) && port >= 1 && port <= 65_535;
@@ -233,9 +732,51 @@ export function ServicesScreen({ endpoints, owners, refresh, projects, registryF
     processes, projects, registryFailed, attributionActive,
   ), [listeners, query, valid, port, processes, projects, registryFailed, attributionActive]);
   const matches = projectPorts.length + myOther.length + system.length;
-  const selected = projectPorts.find(({ row }) => row.id === selectedId) ??
-    myOther.find(({ row }) => row.id === selectedId) ?? system.find(({ row }) => row.id === selectedId) ??
-    projectPorts[0] ?? myOther[0] ?? system[0];
+
+  const defaultSocket = projectPorts[0] ?? myOther[0] ?? system[0];
+  const activeMode: ServicesInspectorMode | null = inspectorClosed ? null : (
+    mode !== undefined ? mode : (
+      ownedServices?.length
+        ? { kind: 'service', serviceId: ownedServices[0].id }
+        : defaultSocket ? { kind: 'socket', socketId: defaultSocket.row.id } : null
+    )
+  );
+
+  const selectedService = activeMode?.kind === 'service' || activeMode?.kind === 'edit'
+    ? ownedServices?.find((item) => item.id === activeMode.serviceId)
+    : undefined;
+  const selectedSocket = activeMode?.kind === 'socket'
+    ? (projectPorts.find(({ row }) => row.id === activeMode.socketId)
+      ?? myOther.find(({ row }) => row.id === activeMode.socketId)
+      ?? system.find(({ row }) => row.id === activeMode.socketId)
+      ?? defaultSocket)
+    : undefined;
+
+  const selectedServiceId = activeMode?.kind === 'service' ? selectedService?.id ?? '' : '';
+  const selectedSocketId = activeMode?.kind === 'socket' ? selectedSocket?.row.id ?? '' : '';
+
+  const chooseService = useCallback((id: string) => {
+    returnFocusToAdd.current = false;
+    onClearFeedback?.();
+    setMode({ kind: 'service', serviceId: id });
+    setInspectorClosed(false);
+  }, [onClearFeedback]);
+
+  const chooseSocket = useCallback((id: string) => {
+    returnFocusToAdd.current = false;
+    onClearFeedback?.();
+    setMode({ kind: 'socket', socketId: id });
+    setInspectorClosed(false);
+  }, [onClearFeedback]);
+
+  const openCreateForm = useCallback(() => {
+    returnFocusToAdd.current = true;
+    onClearFeedback?.();
+    const defaultProjectId = selectedFormProjectId || projectChoices[0]?.id || '';
+    if (defaultProjectId && !selectedFormProjectId) onSelectFormProject?.(defaultProjectId);
+    setMode({ kind: 'create', projectId: defaultProjectId });
+    setInspectorClosed(false);
+  }, [onClearFeedback, onSelectFormProject, projectChoices, selectedFormProjectId]);
 
   const active = endpoints.active;
   const listener = listenerStatus(endpoints);
@@ -247,27 +788,114 @@ export function ServicesScreen({ endpoints, owners, refresh, projects, registryF
     ? (listeners.length === 1 ? '1 listening socket' : listeners.length + ' listening sockets')
     : listeners.length + (listeners.length === 1 ? ' observed socket' : ' observed sockets');
   const matchCount = matches === 1 ? '1 matching socket' : matches + ' matching sockets';
-  const badge = query ? (valid && (matches > 0 || complete) ? matchCount : undefined)
+  const listenerBadge = query ? (valid && (matches > 0 || complete) ? matchCount : undefined)
     : shown ? listenerCount : undefined;
+  const serviceCount = ownedServices?.length
+    ? (ownedServices.length === 1 ? '1 service' : `${ownedServices.length} services`)
+    : undefined;
+  const badge = serviceCount && listenerBadge
+    ? `${serviceCount} · ${listenerBadge}`
+    : listenerBadge ?? serviceCount;
+
   const warning = listener.warning ?? attribution.warning;
   const invalidPort = Boolean(query && !valid);
-  const searchFeedback = invalidPort ? 'Enter a port from 1 to 65535.' : badge ?? 'No verified matches to display';
+  const searchFeedback = invalidPort ? 'Enter a port from 1 to 65535.' : listenerBadge ?? 'No verified matches to display';
   const notice = warning ?? (invalidPort ? searchFeedback : undefined);
 
   function closeInspector() {
+    if (activeMode?.kind === 'edit' && selectedService) {
+      setMode({ kind: 'service', serviceId: selectedService.id });
+      return;
+    }
     setInspectorClosed(true);
+    if (returnFocusToAdd.current) {
+      returnFocusToAdd.current = false;
+      addButton.current?.focus();
+      return;
+    }
     if (!region.current) return;
     const buttons = visibleTableRowButtons(region.current);
     (buttons.find((button) => button.getAttribute('aria-current') === 'true') ?? buttons[0] ?? region.current).focus();
   }
 
+  const resolvedCreateProjectId = selectedFormProjectId || (activeMode?.kind === 'create' ? activeMode.projectId : undefined) || projectChoices[0]?.id || '';
+
+  const inspectorNode = activeMode?.kind === 'create' ? (
+    <ServiceFormInspector
+      key={'create:' + resolvedCreateProjectId}
+      mode="create"
+      projects={projectChoices}
+      scripts={formScripts}
+      selectedProjectId={resolvedCreateProjectId}
+      onSelectProject={(projectId) => onSelectFormProject?.(projectId)}
+      pending={mutationPending}
+      feedback={mutationFeedback}
+      error={mutationError}
+      onSubmitCreate={(input) => {
+        void onCreateService?.(input).then((result) => {
+          if (result.outcome === 'saved') {
+            returnFocusToAdd.current = false;
+            setMode({ kind: 'service', serviceId: result.definition.id });
+          }
+        });
+      }}
+      onCancel={closeInspector}
+    />
+  ) : activeMode?.kind === 'edit' && selectedService ? (
+    <ServiceFormInspector
+      key={'edit:' + selectedService.id}
+      mode="edit"
+      existing={selectedService}
+      projects={projectChoices}
+      selectedProjectId={selectedService.projectId}
+      onSelectProject={() => {}}
+      pending={mutationPending}
+      feedback={mutationFeedback}
+      error={mutationError}
+      onSubmitUpdate={(input) => {
+        void onUpdateService?.(input).then((result) => {
+          if (result.outcome === 'saved') {
+            setMode({ kind: 'service', serviceId: result.definition.id });
+          }
+        });
+      }}
+      onCancel={closeInspector}
+    />
+  ) : activeMode?.kind === 'service' && selectedService ? (
+    <ServiceInspector
+      service={selectedService}
+      pending={mutationPending}
+      feedback={mutationFeedback}
+      error={mutationError}
+      onApprove={(serviceId) => { void onApproveService?.(serviceId); }}
+      onEdit={(service) => {
+        onClearFeedback?.();
+        setMode({ kind: 'edit', serviceId: service.id });
+      }}
+      onDelete={(serviceId) => {
+        void onDeleteService?.(serviceId).then((result) => {
+          if (result.outcome === 'deleted') {
+            setMode(undefined);
+            setInspectorClosed(true);
+          }
+        });
+      }}
+      onClose={closeInspector}
+    />
+  ) : activeMode?.kind === 'socket' && selectedSocket ? (
+    <SocketInspector entry={selectedSocket} owners={owners} onClose={closeInspector} />
+  ) : null;
+
   return (
     <>
       <ToolbarSlot title="Services" badge={badge}>
+        <button ref={addButton} type="button" className="button primary-button" onClick={openCreateForm}>
+          <Plus size={15} aria-hidden="true" /> Add service
+        </button>
         <RefreshButton label="Refresh ports" aria-disabled={!active} onRefresh={refresh} />
       </ToolbarSlot>
 
-      <section className="services-workbench" aria-label="Listening ports">
+      <section className="services-workbench" aria-label="Services and listening ports">
         <FilterBar search={{
           id: 'port-search',
           label: 'Find a port',
@@ -296,28 +924,48 @@ export function ServicesScreen({ endpoints, owners, refresh, projects, registryF
         </div>
 
         <div className="services-panes" onKeyDown={(event) => {
-          if (event.key === 'Escape' && selected && !inspectorClosed) {
+          if (event.key === 'Escape' && inspectorNode) {
             event.preventDefault();
             closeInspector();
           }
         }}>
-          <SplitPane inspector={selected && !inspectorClosed && (
-            <SocketInspector entry={selected} owners={owners} onClose={closeInspector} />
-          )}>
-            <div className="services-groups" role="region" aria-label="Listening socket groups" tabIndex={0}
+          <SplitPane inspector={inspectorNode}>
+            <div className="services-groups" role="region" aria-label="Owned services and listening socket groups" tabIndex={0}
               ref={region} onKeyDown={navigateTableRows}>
+              {services && (
+                <details className="services-group services-owned-group" open>
+                  <summary>Owned services <span className="muted tabular">({ownedServices?.length ?? 0})</span></summary>
+                  {services.isPending && !ownedServices ? (
+                    <p className="services-empty muted" role="status">Loading service definitions…</p>
+                  ) : services.error && !ownedServices ? (
+                    <div className="services-empty">
+                      <p className="service-form-error" role="alert">{services.error}</p>
+                      {services.onRetry && (
+                        <button type="button" className="button secondary-button" onClick={services.onRetry}>Try again</button>
+                      )}
+                    </div>
+                  ) : ownedServices && ownedServices.length > 0 ? (
+                    <DataTable label="Owned services" columns={serviceColumns} rows={ownedServices}
+                      getRowId={(service) => service.id}
+                      selection={{ id: selectedServiceId, onSelect: chooseService }} />
+                  ) : (
+                    <p className="services-empty muted">No service definitions yet. Click Add service to define a project command.</p>
+                  )}
+                </details>
+              )}
+
               {query && matches === 0 ? (
                 <p className="services-empty muted">{valid && complete ? 'No listening sockets on that port' : 'No verified matches to display'}</p>
               ) : (
                 <>
                   <SocketGroup key={'projects:' + query} label="Project dev servers" rows={projectPorts} open
-                    selectedId={selected?.row.id ?? ''} onSelect={chooseRow}
+                    selectedId={selectedSocketId} onSelect={chooseSocket}
                     empty={complete && !listeners.length ? 'No listening ports in the last sample'
                       : owners.latest ? 'No listening ports matched to registered projects' : 'Waiting for process attribution'} />
                   <SocketGroup key={'other:' + query} label="My other ports" rows={myOther} open={Boolean(query && myOther.length)}
-                    selectedId={selected?.row.id ?? ''} onSelect={chooseRow} empty="No other matching ports" />
+                    selectedId={selectedSocketId} onSelect={chooseSocket} empty="No other matching ports" />
                   <SocketGroup key={'system:' + query} label="System / other users" rows={system} open={Boolean(query && system.length)}
-                    selectedId={selected?.row.id ?? ''} onSelect={chooseRow} empty="No matching system or other-user ports" />
+                    selectedId={selectedSocketId} onSelect={chooseSocket} empty="No matching system or other-user ports" />
                 </>
               )}
             </div>
@@ -330,10 +978,157 @@ export function ServicesScreen({ endpoints, owners, refresh, projects, registryF
 
 export function ServicesPage() {
   const [search, setSearch] = useState('');
+  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [feedback, setFeedback] = useState<string>();
+  const [errorMessage, setErrorMessage] = useState<string>();
+
+  const client = useQueryClient();
+  const monitor = useListenerMonitor();
   const registry = useQuery(workspaceProjects);
-  const projects = useMemo(() => registry.data && new Map(registry.data.projects
-    .filter((project) => project.rootState === 'available')
-    .map(({ id, name }) => [id, name])), [registry.data]);
-  return <ServicesScreen {...useListenerMonitor()} projects={projects}
-    registryFailed={registry.isError} search={search} onSearch={setSearch} />;
+  const serviceDefs = useQuery(serviceDefinitionsQuery);
+
+  const availableProjects = useMemo(
+    () => (registry.data?.projects ?? []).filter((project) => project.rootState === 'available'),
+    [registry.data],
+  );
+  const activeProjectId = availableProjects.some((p) => p.id === selectedProjectId)
+    ? selectedProjectId
+    : (availableProjects[0]?.id ?? '');
+
+  const scriptsQuery = useQuery({
+    ...projectScriptsQuery(activeProjectId),
+    enabled: Boolean(activeProjectId),
+  });
+
+  const projectsMap = useMemo(
+    () => registry.data && new Map(availableProjects.map(({ id, name }) => [id, name])),
+    [availableProjects, registry.data],
+  );
+
+  function handleMutationOutcome(result: ServiceMutationResult) {
+    const next = formatServiceMutationFeedback(result);
+    setFeedback(next.feedback);
+    setErrorMessage(next.error);
+  }
+
+  const createMutation = useMutation<ServiceMutationResult, IpcError, CreateServiceInput>({
+    networkMode: 'always',
+    retry: false,
+    mutationFn: createServiceDefinition,
+    onMutate: () => {
+      setFeedback(undefined);
+      setErrorMessage(undefined);
+    },
+    onSuccess: async (result) => {
+      handleMutationOutcome(result);
+      if (result.outcome === 'saved') {
+        await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
+      }
+    },
+    onError: (err) => setErrorMessage(err.message),
+  });
+
+  const updateMutation = useMutation<ServiceMutationResult, IpcError, UpdateServiceInput>({
+    networkMode: 'always',
+    retry: false,
+    mutationFn: updateServiceDefinition,
+    onMutate: () => {
+      setFeedback(undefined);
+      setErrorMessage(undefined);
+    },
+    onSuccess: async (result) => {
+      handleMutationOutcome(result);
+      if (result.outcome === 'saved') {
+        await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
+      }
+    },
+    onError: (err) => setErrorMessage(err.message),
+  });
+
+  const approveMutation = useMutation<ServiceMutationResult, IpcError, string>({
+    networkMode: 'always',
+    retry: false,
+    mutationFn: approveServiceDefinition,
+    onMutate: () => {
+      setFeedback(undefined);
+      setErrorMessage(undefined);
+    },
+    onSuccess: async (result) => {
+      handleMutationOutcome(result);
+      if (result.outcome === 'saved') {
+        await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
+      }
+    },
+    onError: (err) => setErrorMessage(err.message),
+  });
+
+  const deleteMutation = useMutation<ServiceDeleteResult, IpcError, string>({
+    networkMode: 'always',
+    retry: false,
+    mutationFn: deleteServiceDefinition,
+    onMutate: () => {
+      setFeedback(undefined);
+      setErrorMessage(undefined);
+    },
+    onSuccess: async (result) => {
+      if (result.outcome === 'cancelled') {
+        setFeedback('Deletion cancelled.');
+        return;
+      }
+      setFeedback('Service definition deleted.');
+      await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
+    },
+    onError: (err) => setErrorMessage(err.message),
+  });
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([
+      monitor.refresh(),
+      serviceDefs.refetch(),
+      registry.refetch(),
+    ]);
+  }, [monitor, registry, serviceDefs]);
+
+  const mutationPending =
+    createMutation.isPending ||
+    updateMutation.isPending ||
+    approveMutation.isPending ||
+    deleteMutation.isPending;
+
+  return (
+    <ServicesScreen
+      endpoints={monitor.endpoints}
+      owners={monitor.owners}
+      refresh={refreshAll}
+      projects={projectsMap}
+      registryFailed={registry.isError}
+      search={search}
+      onSearch={setSearch}
+      services={{
+        data: serviceDefs.data?.services,
+        isPending: serviceDefs.isPending,
+        error: serviceDefs.error?.message,
+        onRetry: () => { void serviceDefs.refetch(); },
+      }}
+      projectChoices={availableProjects}
+      selectedFormProjectId={activeProjectId}
+      onSelectFormProject={setSelectedProjectId}
+      formScripts={{
+        data: scriptsQuery.data,
+        isPending: scriptsQuery.isPending,
+        error: scriptsQuery.error?.message,
+      }}
+      mutationPending={mutationPending}
+      mutationFeedback={feedback}
+      mutationError={errorMessage}
+      onCreateService={(input) => createMutation.mutateAsync(input)}
+      onUpdateService={(input) => updateMutation.mutateAsync(input)}
+      onApproveService={(id) => approveMutation.mutateAsync(id)}
+      onDeleteService={(id) => deleteMutation.mutateAsync(id)}
+      onClearFeedback={() => {
+        setFeedback(undefined);
+        setErrorMessage(undefined);
+      }}
+    />
+  );
 }

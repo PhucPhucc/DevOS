@@ -51,6 +51,13 @@ pub(super) enum RemoveResult {
     Cancelled,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub(super) enum ReverifyResult {
+    Reverified { project: Project },
+    Cancelled,
+}
+
 #[tauri::command]
 pub(super) async fn register_project<R: Runtime>(
     webview: Webview<R>,
@@ -108,6 +115,67 @@ pub(super) async fn list_projects<R: Runtime>(
 }
 
 #[tauri::command]
+pub(super) async fn reverify_project<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+    dialogs: State<'_, ProjectDialogs>,
+) -> Result<ReverifyResult, IpcError> {
+    let input = validate::<ProjectRequest, _>(&webview, request)?;
+    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let state = storage_state(&webview)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?.projects();
+    reverify_with_picker(repository, input.project_id, async |initial_path| {
+        on_main_window(&webview, move |parent| {
+            let chooser = FileChooserDialog::with_buttons(
+                Some("Reverify project folder"),
+                Some(parent),
+                FileChooserAction::SelectFolder,
+                &[
+                    ("Cancel", ResponseType::Cancel),
+                    ("Reverify", ResponseType::Accept),
+                ],
+            );
+            chooser.set_modal(true);
+            chooser.set_local_only(true);
+            chooser.set_default_response(ResponseType::Cancel);
+            if !chooser.set_filename(&initial_path)
+                && let Some(parent_dir) = std::path::Path::new(&initial_path).parent()
+            {
+                let _ = chooser.set_current_folder(parent_dir);
+            }
+            let result = if chooser.run() == ResponseType::Accept {
+                chooser.filename().map(Some).ok_or_else(unsupported_path)
+            } else {
+                Ok(None::<PathBuf>)
+            };
+            chooser.close();
+            result
+        })
+        .await
+    })
+    .await
+}
+
+async fn reverify_with_picker(
+    repository: crate::repositories::projects::ProjectRepository<'_>,
+    project_id: Uuid,
+    pick_folder: impl AsyncFnOnce(String) -> Result<Option<PathBuf>, IpcError>,
+) -> Result<ReverifyResult, IpcError> {
+    let snapshot = repository
+        .prepare_reverify(project_id)
+        .await
+        .map_err(reverify_error)?;
+    let Some(chosen) = pick_folder(snapshot.canonical_path.clone()).await? else {
+        return Ok(ReverifyResult::Cancelled);
+    };
+    let project = repository
+        .commit_reverify(snapshot, chosen)
+        .await
+        .map_err(reverify_error)?;
+    Ok(ReverifyResult::Reverified { project })
+}
+
+#[tauri::command]
 pub(super) async fn get_git_status<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
@@ -141,8 +209,19 @@ pub(super) async fn remove_project<R: Runtime>(
         .registered_path(input.project_id)
         .await
         .map_err(project_error)?;
+    let service_count = repository
+        .service_count(input.project_id)
+        .await
+        .map_err(project_error)?;
+    let services_note = match service_count {
+        0 => "No saved service definitions are attached to this project.".to_owned(),
+        1 => "1 saved service definition and its run history will also be removed.".to_owned(),
+        count => {
+            format!("{count} saved service definitions and their run history will also be removed.")
+        }
+    };
     let description = format!(
-        "Remove this folder from the Workspace registry? Its files will stay on disk.\n\n{}",
+        "Remove this folder from the Workspace registry? Its files will stay on disk.\n\n{services_note}\n\n{}",
         display_path(&target)
     );
     let confirmed = on_main_window(&webview, move |parent| {
@@ -269,6 +348,29 @@ pub(super) fn project_error(error: ProjectError) -> IpcError {
             "DevOS cannot access this folder. Check its directory permissions.",
             false,
         ),
+        ProjectError::Root(RootState::Unavailable) => IpcError::new(
+            ErrorCode::Unavailable,
+            "DevOS could not verify this project folder's filesystem identity.",
+            false,
+        ),
+        ProjectError::ReverifyWrongFolder { expected_path } => IpcError::owned(
+            ErrorCode::ProjectRootChanged,
+            format!(
+                "The selected folder does not match this project's registered path. Select this exact folder again: {}",
+                display_path(&expected_path)
+            ),
+            true,
+        ),
+        ProjectError::ReverifyConflict => IpcError::new(
+            ErrorCode::Unavailable,
+            "This project record changed while reverification was in progress. Refresh Workspace to view the latest status.",
+            true,
+        ),
+        ProjectError::ReverifyIneligible => IpcError::new(
+            ErrorCode::InvalidInput,
+            "This project does not require legacy Btrfs folder reverification.",
+            false,
+        ),
         ProjectError::Filesystem => IpcError::new(
             ErrorCode::Unavailable,
             "DevOS could not verify the project folder.",
@@ -281,9 +383,83 @@ pub(super) fn project_error(error: ProjectError) -> IpcError {
     }
 }
 
+fn reverify_error(error: ProjectError) -> IpcError {
+    match error {
+        ProjectError::ReverifyWrongFolder { expected_path } => IpcError::owned(
+            ErrorCode::ProjectRootChanged,
+            format!(
+                "The selected folder does not match this project's registered path. Select this exact folder again: {}",
+                display_path(&expected_path)
+            ),
+            true,
+        ),
+        ProjectError::Root(RootState::Changed) => IpcError::new(
+            ErrorCode::ProjectRootChanged,
+            "The folder at the registered path was replaced or uses a symbolic link (its inode or creation time no longer matches). Restore the original folder before reverifying.",
+            false,
+        ),
+        ProjectError::ReverifyConflict => IpcError::new(
+            ErrorCode::Unavailable,
+            "This project record changed while reverification was in progress. Refresh Workspace to view the latest status.",
+            true,
+        ),
+        ProjectError::ReverifyIneligible => IpcError::new(
+            ErrorCode::InvalidInput,
+            "This project does not require legacy Btrfs folder reverification.",
+            false,
+        ),
+        ProjectError::NotFound => IpcError::new(
+            ErrorCode::ProjectNotFound,
+            "This project is no longer registered.",
+            false,
+        ),
+        other => project_error(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::display_path;
+    use std::{
+        fs,
+        os::fd::OwnedFd,
+        sync::{Arc, Mutex},
+    };
+
+    use tauri::async_runtime::block_on;
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    use super::{ErrorCode, ReverifyResult, display_path, reverify_error, reverify_with_picker};
+    use crate::repositories::{
+        projects::{
+            DirStat, FilesystemProbe, Probe, ProjectError, ProjectRepository, RootProbe,
+            linux_stat_dir,
+        },
+        settings::SettingsRepository,
+    };
+
+    struct BtrfsReverifyTestProbe {
+        device: Arc<Mutex<String>>,
+    }
+
+    impl RootProbe for BtrfsReverifyTestProbe {
+        fn stat_dir(&self, _path: &str, fd: &OwnedFd) -> Result<DirStat, ProjectError> {
+            let mut stat = linux_stat_dir(fd)?;
+            stat.device = self.device.lock().unwrap().clone();
+            Ok(stat)
+        }
+
+        fn probe_filesystem(
+            &self,
+            _path: &str,
+            _fd: &OwnedFd,
+        ) -> Result<FilesystemProbe, ProjectError> {
+            Ok(FilesystemProbe::Btrfs {
+                fsid: [0x22; 16],
+                subvol_id: 256,
+            })
+        }
+    }
 
     #[test]
     fn confirmation_path_escapes_controls_bidi_and_literal_backslashes() {
@@ -291,5 +467,92 @@ mod tests {
             display_path("/tmp/%s<&>\\name\n\u{202e}"),
             r"/tmp/%s<&>\\name\u{a}\u{202e}"
         );
+    }
+
+    #[test]
+    fn reverify_picker_cancellation_and_guidance_avoid_delete_reregister_advice() {
+        block_on(async {
+            let fixture = tempdir().unwrap();
+            let project_dir = fixture.path().join("proj");
+            let other_dir = fixture.path().join("other");
+            fs::create_dir(&project_dir).unwrap();
+            fs::create_dir(&other_dir).unwrap();
+
+            let device = Arc::new(Mutex::new("46".to_owned()));
+            let probe = Probe::Custom(Arc::new(BtrfsReverifyTestProbe {
+                device: Arc::clone(&device),
+            }));
+            let store = SettingsRepository::open(&fixture.path().join("app-data"))
+                .await
+                .unwrap();
+            let projects = ProjectRepository::with_probe(store.pool(), probe);
+            let (_, registered) = projects.register(project_dir.clone()).await.unwrap();
+            let id = serde_json::from_value::<Uuid>(
+                serde_json::to_value(&registered).unwrap()["id"].clone(),
+            )
+            .unwrap();
+            sqlx::query("UPDATE projects SET root_identity = NULL WHERE id = ?")
+                .bind(id.to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            *device.lock().unwrap() = "55".to_owned();
+
+            let outcome = reverify_with_picker(
+                ProjectRepository::with_probe(
+                    store.pool(),
+                    Probe::Custom(Arc::new(BtrfsReverifyTestProbe {
+                        device: Arc::clone(&device),
+                    })),
+                ),
+                id,
+                async |initial_path| {
+                    assert_eq!(initial_path, project_dir.to_str().unwrap());
+                    Ok(None)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, ReverifyResult::Cancelled));
+
+            let stored = projects.stored_project(id).await.unwrap();
+            assert_eq!(stored.device(), "46");
+            assert!(stored.root_identity().is_none());
+
+            // Wrong folder error names exact registered path, is retryable, and never suggests remove/delete.
+            let wrong_err = reverify_with_picker(
+                ProjectRepository::with_probe(
+                    store.pool(),
+                    Probe::Custom(Arc::new(BtrfsReverifyTestProbe {
+                        device: Arc::clone(&device),
+                    })),
+                ),
+                id,
+                async |_| Ok(Some(other_dir.clone())),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(matches!(wrong_err.code, ErrorCode::ProjectRootChanged));
+            assert!(wrong_err.retryable);
+            assert!(wrong_err.message.contains(project_dir.to_str().unwrap()));
+            assert!(!wrong_err.message.to_lowercase().contains("remove"));
+            assert!(!wrong_err.message.to_lowercase().contains("delete"));
+
+            // Replaced folder and conflict errors have clear guidance with no remove/delete text.
+            let replaced_err = reverify_error(ProjectError::Root(super::RootState::Changed));
+            assert!(matches!(replaced_err.code, ErrorCode::ProjectRootChanged));
+            assert!(!replaced_err.retryable);
+            assert!(!replaced_err.message.to_lowercase().contains("remove"));
+            assert!(!replaced_err.message.to_lowercase().contains("delete"));
+
+            let conflict_err = reverify_error(ProjectError::ReverifyConflict);
+            assert!(matches!(conflict_err.code, ErrorCode::Unavailable));
+            assert!(conflict_err.retryable);
+
+            let ineligible_err = reverify_error(ProjectError::ReverifyIneligible);
+            assert!(matches!(ineligible_err.code, ErrorCode::InvalidInput));
+            assert!(!ineligible_err.retryable);
+        });
     }
 }

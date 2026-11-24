@@ -43,6 +43,52 @@ async fn open_phase_zero(app_data: &Path, migrations: &Path) -> SettingsReposito
         .unwrap()
 }
 
+async fn insert_legacy_project(
+    pool: &sqlx::SqlitePool,
+    id: uuid::Uuid,
+    folder: &Path,
+    editor_app_id: Option<&str>,
+) {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+
+    let stat = rustix::fs::stat(folder).unwrap();
+    let birth_time = match statx(CWD, folder, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME) {
+        Ok(info) if info.stx_mask & StatxFlags::BTIME.bits() != 0 => Some(format!(
+            "{}:{:09}",
+            info.stx_btime.tv_sec, info.stx_btime.tv_nsec
+        )),
+        _ => None,
+    };
+    if let Some(app_id) = editor_app_id {
+        sqlx::query(
+            "INSERT INTO projects (id, canonical_path, device, inode, birth_time, created_at, editor_app_id)
+             VALUES (?, ?, ?, ?, ?, '2026-11-24T00:00:00.000Z', ?)",
+        )
+        .bind(id.to_string())
+        .bind(folder.to_str().unwrap())
+        .bind(stat.st_dev.to_string())
+        .bind(stat.st_ino.to_string())
+        .bind(birth_time)
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    } else {
+        sqlx::query(
+            "INSERT INTO projects (id, canonical_path, device, inode, birth_time, created_at)
+             VALUES (?, ?, ?, ?, ?, '2026-11-24T00:00:00.000Z')",
+        )
+        .bind(id.to_string())
+        .bind(folder.to_str().unwrap())
+        .bind(stat.st_dev.to_string())
+        .bind(stat.st_ino.to_string())
+        .bind(birth_time)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 #[test]
 fn fresh_store_migrates_without_writing_a_default_row() {
     block_on(async {
@@ -126,9 +172,10 @@ fn versioned_upgrade_preserves_preference() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 6);
         assert_eq!(upgraded.get().await.unwrap(), saved);
         assert!(upgraded.projects().list().await.unwrap().is_empty());
+        assert!(upgraded.services().list().await.unwrap().is_empty());
         upgraded.pool.close().await;
     });
 }
@@ -161,9 +208,8 @@ fn project_editor_migration_preserves_registry_and_legacy_profiles() {
             .unwrap();
         let folder = fixture.path().join("project");
         fs::create_dir(&folder).unwrap();
-        let (_, project) = old.projects().register(folder).await.unwrap();
-        let id: uuid::Uuid =
-            serde_json::from_value(serde_json::to_value(project).unwrap()["id"].clone()).unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_legacy_project(&old.pool, id, &folder, None).await;
         sqlx::query(
             "INSERT INTO editor_profiles VALUES ('Fixture', '/usr/bin/true', '[]', 'legacy-identity')",
         )
@@ -183,6 +229,174 @@ fn project_editor_migration_preserves_registry_and_legacy_profiles() {
                 .await
                 .unwrap();
         assert_eq!(legacy, ("/usr/bin/true".into(), "legacy-identity".into()));
+    });
+}
+
+#[test]
+fn v4_to_v5_upgrade_preserves_projects_and_adds_service_tables() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let migrations = fixture.path().join("v4-migrations");
+        fs::create_dir(&migrations).unwrap();
+        for (name, sql) in [
+            ("0001_create_settings.sql", INITIAL_MIGRATION),
+            (
+                "0002_create_projects.sql",
+                include_str!("../../../migrations/0002_create_projects.sql"),
+            ),
+            (
+                "0003_create_editor_profiles.sql",
+                include_str!("../../../migrations/0003_create_editor_profiles.sql"),
+            ),
+            (
+                "0004_add_project_editor_app_id.sql",
+                include_str!("../../../migrations/0004_add_project_editor_app_id.sql"),
+            ),
+        ] {
+            fs::write(migrations.join(name), sql).unwrap();
+        }
+        let migrator = Migrator::new(migrations).await.unwrap();
+        let app_data = isolated_app_data(&fixture);
+        let old = SettingsRepository::open_with_migrator(&app_data, &migrator)
+            .await
+            .unwrap();
+        let saved_pref = old
+            .set_motion_preference(MotionPreference::Reduced)
+            .await
+            .unwrap();
+        let folder = fixture.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let project_id = uuid::Uuid::new_v4();
+        insert_legacy_project(&old.pool, project_id, &folder, None).await;
+        old.projects()
+            .save_editor_app(project_id, "code.desktop")
+            .await
+            .unwrap();
+        old.pool.close().await;
+
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 6);
+        assert_eq!(upgraded.get().await.unwrap(), saved_pref);
+        assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
+        assert_eq!(
+            upgraded
+                .projects()
+                .editor_target(project_id)
+                .await
+                .unwrap()
+                .app_id
+                .as_deref(),
+            Some("code.desktop")
+        );
+        assert!(upgraded.services().list().await.unwrap().is_empty());
+        upgraded.pool.close().await;
+    });
+}
+
+#[test]
+fn v5_to_v6_upgrade_preserves_projects_services_runs_and_legacy_null_root_identity() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let migrations = fixture.path().join("v5-migrations");
+        fs::create_dir(&migrations).unwrap();
+        for (name, sql) in [
+            ("0001_create_settings.sql", INITIAL_MIGRATION),
+            (
+                "0002_create_projects.sql",
+                include_str!("../../../migrations/0002_create_projects.sql"),
+            ),
+            (
+                "0003_create_editor_profiles.sql",
+                include_str!("../../../migrations/0003_create_editor_profiles.sql"),
+            ),
+            (
+                "0004_add_project_editor_app_id.sql",
+                include_str!("../../../migrations/0004_add_project_editor_app_id.sql"),
+            ),
+            (
+                "0005_create_services.sql",
+                include_str!("../../../migrations/0005_create_services.sql"),
+            ),
+        ] {
+            fs::write(migrations.join(name), sql).unwrap();
+        }
+        let migrator = Migrator::new(migrations).await.unwrap();
+        let app_data = isolated_app_data(&fixture);
+        let old = SettingsRepository::open_with_migrator(&app_data, &migrator)
+            .await
+            .unwrap();
+
+        let folder = fixture.path().join("legacy-v5-project");
+        fs::create_dir(&folder).unwrap();
+        let project_id = uuid::Uuid::new_v4();
+        insert_legacy_project(&old.pool, project_id, &folder, Some("code.desktop")).await;
+
+        let service_id = uuid::Uuid::new_v4();
+        let run_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO service_definitions (
+                id, project_id, name, executable, args_json, relative_cwd,
+                approval_digest, approved_at, created_at, updated_at
+             ) VALUES (?, ?, 'Dev', '/bin/sh', '[]', '', 'legacy-digest', 't', 't', 't')",
+        )
+        .bind(service_id.to_string())
+        .bind(project_id.to_string())
+        .execute(&old.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO service_runs (id, service_id, state, started_at)
+             VALUES (?, ?, 'exited', '2026-11-24T00:00:00.000Z')",
+        )
+        .bind(run_id.to_string())
+        .bind(service_id.to_string())
+        .execute(&old.pool)
+        .await
+        .unwrap();
+        old.pool.close().await;
+
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 6);
+
+        let root_identity: Option<String> =
+            sqlx::query_scalar("SELECT root_identity FROM projects WHERE id = ?")
+                .bind(project_id.to_string())
+                .fetch_one(&upgraded.pool)
+                .await
+                .unwrap();
+        assert!(root_identity.is_none());
+        assert_eq!(
+            upgraded
+                .projects()
+                .editor_target(project_id)
+                .await
+                .unwrap()
+                .app_id
+                .as_deref(),
+            Some("code.desktop")
+        );
+        let svc_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM service_definitions WHERE id = ?")
+                .bind(service_id.to_string())
+                .fetch_one(&upgraded.pool)
+                .await
+                .unwrap();
+        let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM service_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(svc_count, 1);
+        assert_eq!(run_count, 1);
+        upgraded.pool.close().await;
     });
 }
 

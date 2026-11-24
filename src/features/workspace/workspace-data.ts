@@ -1,8 +1,8 @@
 import { mutationOptions, queryOptions, type QueryClient } from '@tanstack/react-query';
 import type { IpcError } from '../../ipc/settings';
 import {
-  listProjects, registerProject, removeProject,
-  type Project, type RegisterResult, type RemoveResult, type WorkspaceAction,
+  listProjects, registerProject, removeProject, reverifyProject,
+  type Project, type RegisterResult, type RemoveResult, type ReverifyResult, type WorkspaceAction,
 } from '../../ipc/workspace';
 
 export function displayPath(value: string) {
@@ -37,10 +37,19 @@ export const workspaceProjects = queryOptions<{ projects: Project[] }, IpcError>
 
 export function workspaceMutationOptions(client: QueryClient, onRemoved: () => void) {
   const { queryKey } = workspaceProjects;
-  return mutationOptions<RegisterResult | RemoveResult, IpcError, WorkspaceAction>({
+  return mutationOptions<RegisterResult | RemoveResult | ReverifyResult, IpcError, WorkspaceAction>({
     networkMode: 'always',
     retry: false,
-    mutationFn: (action) => action.kind === 'register' ? registerProject() : removeProject(action.projectId),
+    mutationFn: (action) => {
+      switch (action.kind) {
+        case 'register':
+          return registerProject();
+        case 'remove':
+          return removeProject(action.projectId);
+        case 'reverify':
+          return reverifyProject(action.projectId);
+      }
+    },
     onSuccess: async (result, action) => {
       if (result.outcome === 'cancelled') return;
       await client.cancelQueries({ queryKey });
@@ -57,7 +66,12 @@ export function workspaceMutationOptions(client: QueryClient, onRemoved: () => v
         }
         return previous;
       });
-      if (result.outcome === 'removed') onRemoved();
+      if (result.outcome === 'removed') {
+        onRemoved();
+      }
+      if (result.outcome === 'removed' || result.outcome === 'reverified') {
+        await client.invalidateQueries({ queryKey: ['services', 'definitions'] });
+      }
       await client.invalidateQueries({ queryKey });
     },
   });

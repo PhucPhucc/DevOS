@@ -5,7 +5,7 @@ mod tests;
 
 use std::{path::Path, time::Duration};
 
-use super::projects::ProjectRepository;
+use super::{projects::ProjectRepository, services::ServiceRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::{
     SqlitePool,
@@ -53,8 +53,17 @@ pub struct SettingsRepository {
 }
 
 impl SettingsRepository {
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub fn projects(&self) -> ProjectRepository<'_> {
         ProjectRepository::new(&self.pool)
+    }
+
+    pub fn services(&self) -> ServiceRepository<'_> {
+        ServiceRepository::new(&self.pool)
     }
 
     pub async fn open(app_data_dir: &Path) -> Result<Self, SettingsError> {

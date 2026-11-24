@@ -6,17 +6,25 @@ export type Project = {
   canonicalPath: string;
   name: string;
   createdAt: string;
-  rootState: 'available' | 'missing' | 'changed' | 'denied';
+  rootState: 'available' | 'missing' | 'changed' | 'denied' | 'unavailable';
+  canReverify?: boolean;
   manifests: Array<'Cargo.toml' | 'package.json' | 'pyproject.toml' | 'go.mod'> | null;
 };
 
-export type WorkspaceAction = { kind: 'register' } | { kind: 'remove'; projectId: string };
+export type WorkspaceAction =
+  | { kind: 'register' }
+  | { kind: 'remove'; projectId: string }
+  | { kind: 'reverify'; projectId: string };
 
 export type RegisterResult =
   | { outcome: 'registered' | 'alreadyRegistered'; project: Project }
   | { outcome: 'cancelled' };
 
 export type RemoveResult = { outcome: 'removed' | 'cancelled' };
+
+export type ReverifyResult =
+  | { outcome: 'reverified'; project: Project }
+  | { outcome: 'cancelled' };
 export type EditorApp = {
   id: string;
   name: string;
@@ -52,6 +60,7 @@ type Commands = {
   register_project: { args: Record<string, never>; result: RegisterResult };
   list_projects: { args: Record<string, never>; result: { projects: Project[] } };
   remove_project: { args: { projectId: string }; result: RemoveResult };
+  reverify_project: { args: { projectId: string }; result: ReverifyResult };
   get_git_status: { args: { projectId: string }; result: GitStatus };
   list_editor_apps: { args: { projectId: string }; result: EditorApps };
   open_editor_once: { args: { projectId: string; appId: string }; result: OpenEditorResult };
@@ -77,6 +86,10 @@ export function registerProject() {
 
 export function removeProject(projectId: string) {
   return invokeWorkspace('remove_project', { projectId });
+}
+
+export function reverifyProject(projectId: string) {
+  return invokeWorkspace('reverify_project', { projectId });
 }
 
 export function getGitStatus(projectId: string) {

@@ -16,6 +16,15 @@ Migration `0003_create_editor_profiles.sql` created the legacy `editor_profiles`
 
 Migration `0004_add_project_editor_app_id.sql` adds a nullable installed desktop ID to `projects`. Only **Always for this project** writes it after a successful desktop handoff. **Open once** leaves the saved value in place. New and upgraded projects start without a choice. Unregistering removes the preference with the project row.
 
+Migration `0006_add_project_root_identity.sql` adds a nullable `root_identity TEXT` column to `projects` without altering migrations `0001`–`0005`. Btrfs project roots store `btrfs:v1:fsid=<32hex>:subvol=<treeid>:ino=<ino>:btime=<btime_or_none>` (derived from the open directory descriptor via `fstatfs` and `BTRFS_IOC_FS_INFO`/`BTRFS_IOC_GET_SUBVOL_INFO`) so ephemeral `st_dev` changes across reboots remain verified; non-Btrfs roots store `posix:v1:dev=<dev>:ino=<ino>:btime=<btime_or_none>`. Legacy rows with `root_identity IS NULL` continue `(device, inode, birth_time)` checks until explicitly reverified via `reverify_project`, which updates `device` and `root_identity` in place while preserving `id`, `created_at`, `editor_app_id`, `service_definitions`, and `service_runs`.
+
+## Phase 3 services schema
+
+Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` and `service_runs` with foreign keys (`ON DELETE CASCADE` from `projects` to `service_definitions`, and from `service_definitions` to `service_runs`):
+
+- `service_definitions`: `id` (UUID PK), `project_id`, `name`, `executable`, `args_json` (validated JSON array), `relative_cwd`, `health_url` (nullable), `manifest_source` (`'package.json'` or null), `manifest_script_name`, `approved_script_sha256`, `approved_script_preview`, `approval_digest`, `approved_at`, `created_at`, `updated_at`, with `UNIQUE(project_id, name)` and a check constraint coupling manifest columns.
+- `service_runs`: `id` (run UUID PK), `service_id`, `state` (`CHECK` in `'starting'`, `'running'`, `'stopping'`, `'exited'`, `'failed'`, `'unknown'`), `started_at`, `ended_at`, `exit_code`, `signal`, `outcome_reason`, indexed on `(service_id, started_at DESC)`. Persisted PIDs are omitted intentionally.
+
 ## Planned entities
 | Table | Fields (logical) | Constraints |
 |---|---|---|

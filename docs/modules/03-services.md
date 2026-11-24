@@ -1,9 +1,9 @@
 # Localhost & Services
 
-Status: Phase 2 checkpoint 2b-2 implemented for review. Owned service lifecycle is planned.
+Status: Phase 3 checkpoint 3a (service definitions, package.json script suggestions, and native GTK approval) implemented for review. Owned process lifecycle, bounded logs, and loopback health checks remain planned for Checkpoints 3b–3d.
 
 ## Scope
-Read-only listener list first; later approved service definitions, owned runs, logs and loopback health checks.
+Read-only listener list (Phase 2); approved service definitions with package.json script suggestions and native one-time approval (Checkpoint 3a); later owned runs, bounded logs, and loopback health checks.
 
 ## Sampling
 
@@ -26,7 +26,16 @@ Loopback displays **This computer only**. Wildcards display **Reachable on the n
 - `get_listener_counts({})` returns the same timestamp and table coverage with counts and typed issues.
 - `get_listener_processes({})` returns its own UTC timestamp, nullable PID and process label keyed by socket identity, a nullable `projectId`, and a typed `projectMatchReason` when a match cannot be verified.
 
-The local `main` webview is granted these three commands. Each request accepts only an empty object. Table and descriptor scans have byte or entry limits and deadlines. Incomplete tables distinguish an observed count from an exact count.
+The local `main` webview is granted these three listener commands plus the six Checkpoint 3a service definition commands below (and Workspace's `reverify_project` updates service-definition state via `['services', 'definitions']` invalidation). Each request accepts only an empty object or its strict camelCase schema (`deny_unknown_fields`). Table and descriptor scans have byte or entry limits and deadlines. Incomplete tables distinguish an observed count from an exact count.
+
+### Checkpoint 3a service definition contract
+
+- `list_service_definitions({})` returns `services`, evaluating live project root identity (`rootState === 'unavailable'` and non-available roots surface as `Project unavailable` and are excluded from project suggestions/attribution), verified `relative_cwd`, resolved executable, `package.json` script drift/removal/unreadable status, approval digest match, and environment variable name preview (`passedNames` and `filteredCount`, never values). Service approval digests bind stable `btrfs:v1:` `root_identity` when present (preserving approvals across Btrfs `st_dev` changes on reboot) and `(device, inode, birth_time)` for legacy `root_identity IS NULL` rows, so reverifying a legacy project preserves definitions/runs and triggers a one-time `Needs review` prompt requiring native re-approval.
+- `suggest_project_scripts({ projectId })` reads `package.json` from the verified registered project root via `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, `O_NONBLOCK`, regular files only, 256 KiB cap, 128-script cap), infers the runner from regular lockfiles (`bun.lock`/`bun.lockb` → `pnpm-lock.yaml` → `yarn.lock` → `package-lock.json`, defaulting to `bun`), escapes control/bidi characters for display, and hashes original script text with SHA-256.
+- `create_service_definition({ ... })` validates the name, executable, `argv` array, `relativeCwd`, loopback-only HTTP(S) `healthUrl` (no userinfo), and manifest binding (tracked `package.json` services must run in the registered project root; subdirectories are available for manual commands); opens a native GTK approval modal attached to the main window showing the resolved executable, every `argv` entry, verified `cwd`, health URL, complete escaped current `package.json` script (never falling back to a bounded preview; missing full script text fails with `MANIFEST_UNAVAILABLE` before approval), and sorted passed env variable names; and revalidates the reviewed snapshot before persisting.
+- `update_service_definition({ ... })` performs a name-only update (`approvalGranted: false`) without opening the approval dialog or renewing approval/clearing drift; any change to execution or manifest fields requires native GTK re-approval (`approvalGranted: true`) and post-dialog snapshot revalidation.
+- `approve_service_definition({ serviceId })` re-evaluates the stored definition against current files and `package.json`, detects changes by SHA-256 hash even past the 1,024-character preview limit, requires complete current script text when `manifest_source` is set (failing with `MANIFEST_UNAVAILABLE` before approval if unavailable), labels any stored previous script as a preview while displaying the complete current script in a scrollable plain-text view (noting the hash covers the `package.json` script string only), and persists after native confirmation and revalidation.
+- `delete_service_definition({ serviceId })` requires native GTK confirmation (defaulting to Cancel) naming the service, project name, and full registered project path, and explaining that run history will be deleted. `remove_project` coordinates with the same dialog lock and reports the exact number of saved service definitions that will cascade-delete.
 
 ## Data and dependencies
 Foundation required. Persist configuration only using DATABASE.md; obtain live status from native adapters. Overview depends on actual workspace and metrics implementations. Service and container modules follow PROCESS_MANAGEMENT.md and PERMISSIONS.md. No new dependency without justification.

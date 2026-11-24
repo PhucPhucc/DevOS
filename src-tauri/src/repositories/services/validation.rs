@@ -1,0 +1,364 @@
+use std::{
+    ffi::OsStr,
+    fs,
+    os::fd::AsFd,
+    path::{Component, Path, PathBuf},
+};
+
+use rustix::{
+    fs::{FileType, Mode, OFlags, ResolveFlags, openat2, stat},
+    io::Errno,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tauri::Url;
+
+use super::ServiceError;
+
+pub const MAX_SERVICE_NAME_CHARS: usize = 80;
+pub const MAX_EXECUTABLE_BYTES: usize = 512;
+pub const MAX_ARGS_COUNT: usize = 64;
+pub const MAX_ARG_BYTES: usize = 1024;
+pub const MAX_RELATIVE_CWD_BYTES: usize = 512;
+pub const MAX_HEALTH_URL_BYTES: usize = 512;
+pub const ALLOWED_PACKAGE_RUNNERS: &[&str] = &["bun", "pnpm", "yarn", "npm"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub enum ManifestSource {
+    #[serde(rename = "package.json")]
+    PackageJson,
+}
+
+impl ManifestSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PackageJson => "package.json",
+        }
+    }
+}
+
+pub fn has_forbidden_control_or_bidi(value: &str) -> bool {
+    value.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+            )
+    })
+}
+
+pub fn display_text(value: &str) -> String {
+    let mut display = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => display.push_str("\\\\"),
+            '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' => {
+                display.extend(character.escape_unicode());
+            }
+            _ if character.is_control() => display.extend(character.escape_unicode()),
+            _ => display.push(character),
+        }
+    }
+    display
+}
+
+pub fn validate_name(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_SERVICE_NAME_CHARS
+        || has_forbidden_control_or_bidi(trimmed)
+    {
+        return Err(ServiceError::InvalidInput(
+            "Service name must be 1–80 printable characters without control characters.",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_executable_input(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_EXECUTABLE_BYTES
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || has_forbidden_control_or_bidi(trimmed)
+    {
+        return Err(ServiceError::InvalidInput(
+            "Executable must be a valid command name or absolute path.",
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        let mut normalized = PathBuf::from("/");
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(segment) => normalized.push(segment),
+                _ => {
+                    return Err(ServiceError::InvalidInput(
+                        "Absolute executable path cannot contain relative or parent segments.",
+                    ));
+                }
+            }
+        }
+        if normalized == Path::new("/") {
+            return Err(ServiceError::InvalidInput(
+                "Executable path cannot be the filesystem root.",
+            ));
+        }
+        return normalized
+            .into_os_string()
+            .into_string()
+            .map_err(|_| ServiceError::InvalidInput("Executable path must be valid UTF-8."));
+    }
+
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_owned()),
+        _ => Err(ServiceError::InvalidInput(
+            "Executable must be a single command name or an absolute path.",
+        )),
+    }
+}
+
+pub fn resolve_executable(
+    executable: &str,
+    path_env: Option<&OsStr>,
+) -> Result<String, ServiceError> {
+    let path = Path::new(executable);
+    if path.is_absolute() {
+        return check_executable_file(path).ok_or(ServiceError::ExecutableNotFound);
+    }
+
+    let Some(path_env) = path_env else {
+        return Err(ServiceError::ExecutableNotFound);
+    };
+    for directory in std::env::split_paths(path_env) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = directory.join(executable);
+        if let Some(resolved) = check_executable_file(&candidate) {
+            return Ok(resolved);
+        }
+    }
+    Err(ServiceError::ExecutableNotFound)
+}
+
+fn check_executable_file(candidate: &Path) -> Option<String> {
+    let metadata = stat(candidate).ok()?;
+    if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    if (metadata.st_mode & 0o111) == 0 {
+        return None;
+    }
+    let canonical = fs::canonicalize(candidate).ok()?;
+    canonical.into_os_string().into_string().ok()
+}
+
+pub fn validate_args(args: &[String]) -> Result<Vec<String>, ServiceError> {
+    if args.len() > MAX_ARGS_COUNT {
+        return Err(ServiceError::InvalidInput(
+            "Service arguments exceed the 64-item limit.",
+        ));
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.len() > MAX_ARG_BYTES || arg.contains('\0') {
+            return Err(ServiceError::InvalidInput(
+                "Each argument must be at most 1024 bytes without NUL characters.",
+            ));
+        }
+        out.push(arg.clone());
+    }
+    Ok(out)
+}
+
+pub fn validate_relative_cwd(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(String::new());
+    }
+    if trimmed.len() > MAX_RELATIVE_CWD_BYTES
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || has_forbidden_control_or_bidi(trimmed)
+    {
+        return Err(ServiceError::InvalidInput(
+            "Working folder must be a relative path beneath the project root.",
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(ServiceError::InvalidInput(
+            "Working folder must be relative to the registered project root.",
+        ));
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(segment) => normalized.push(segment),
+            _ => {
+                return Err(ServiceError::InvalidInput(
+                    "Working folder cannot contain '.' or '..' segments.",
+                ));
+            }
+        }
+    }
+    normalized
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ServiceError::InvalidInput("Working folder must be valid UTF-8."))
+}
+
+pub fn verify_cwd_beneath_root(
+    root_fd: impl AsFd,
+    project_canonical_path: &str,
+    relative_cwd: &str,
+) -> Result<String, ServiceError> {
+    if relative_cwd.is_empty() {
+        return Ok(project_canonical_path.to_owned());
+    }
+    openat2(
+        root_fd,
+        relative_cwd,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|error| match error {
+        Errno::ACCESS | Errno::PERM => ServiceError::CwdPermissionDenied,
+        _ => ServiceError::CwdUnavailable,
+    })?;
+    Ok(format!("{project_canonical_path}/{relative_cwd}"))
+}
+
+pub fn validate_health_url(raw: Option<&str>) -> Result<Option<String>, ServiceError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_HEALTH_URL_BYTES || has_forbidden_control_or_bidi(raw) {
+        return Err(ServiceError::InvalidHealthUrl);
+    }
+    let url = Url::parse(raw).map_err(|_| ServiceError::InvalidHealthUrl)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ServiceError::InvalidHealthUrl);
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(ServiceError::InvalidHealthUrl);
+    }
+    if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        return Err(ServiceError::InvalidHealthUrl);
+    }
+    if url.port_or_known_default().is_none() {
+        return Err(ServiceError::InvalidHealthUrl);
+    }
+    Ok(Some(url.into()))
+}
+
+pub fn validate_manifest_binding(
+    manifest_source: Option<ManifestSource>,
+    manifest_script_name: Option<&str>,
+    executable: &str,
+    args: &[String],
+    relative_cwd: &str,
+) -> Result<Option<(ManifestSource, String)>, ServiceError> {
+    match (manifest_source, manifest_script_name) {
+        (None, None) => Ok(None),
+        (Some(ManifestSource::PackageJson), Some(script_name)) => {
+            if !relative_cwd.is_empty() {
+                return Err(ServiceError::InvalidInput(
+                    "Tracked package.json scripts must run in the registered project root. Convert to a manual command to use a subdirectory.",
+                ));
+            }
+            if script_name.is_empty() || script_name.contains('\0') {
+                return Err(ServiceError::InvalidInput(
+                    "Manifest script name cannot be empty.",
+                ));
+            }
+            let runner = Path::new(executable)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(ServiceError::InvalidInput(
+                    "Tracked package.json scripts must use bun, pnpm, yarn, or npm.",
+                ))?;
+            if !ALLOWED_PACKAGE_RUNNERS.contains(&runner) {
+                return Err(ServiceError::InvalidInput(
+                    "Tracked package.json scripts must use bun, pnpm, yarn, or npm.",
+                ));
+            }
+            if args.len() != 2 || args[0] != "run" || args[1] != script_name {
+                return Err(ServiceError::InvalidInput(
+                    "Tracked package.json service arguments must be [\"run\", scriptName].",
+                ));
+            }
+            Ok(Some((ManifestSource::PackageJson, script_name.to_owned())))
+        }
+        _ => Err(ServiceError::InvalidInput(
+            "Manifest source and script name must both be provided or both omitted.",
+        )),
+    }
+}
+
+pub struct ApprovalDigestInput<'a> {
+    pub project_id: &'a str,
+    pub project_device: &'a str,
+    pub project_inode: &'a str,
+    pub project_birth_time: Option<&'a str>,
+    pub project_root_identity: Option<&'a str>,
+    pub executable: &'a str,
+    pub resolved_executable: &'a str,
+    pub args: &'a [String],
+    pub relative_cwd: &'a str,
+    pub verified_cwd: &'a str,
+    pub health_url: Option<&'a str>,
+    pub manifest_source: Option<ManifestSource>,
+    pub manifest_script_name: Option<&'a str>,
+    pub script_sha256: Option<&'a str>,
+}
+
+pub fn compute_approval_digest(input: &ApprovalDigestInput<'_>) -> String {
+    let payload = match input
+        .project_root_identity
+        .filter(|identity| identity.starts_with("btrfs:v1:"))
+    {
+        Some(btrfs_identity) => json!([
+            input.project_id,
+            btrfs_identity,
+            input.executable,
+            input.resolved_executable,
+            input.args,
+            input.relative_cwd,
+            input.verified_cwd,
+            input.health_url,
+            input.manifest_source.map(ManifestSource::as_str),
+            input.manifest_script_name,
+            input.script_sha256,
+        ]),
+        None => json!([
+            input.project_id,
+            input.project_device,
+            input.project_inode,
+            input.project_birth_time,
+            input.executable,
+            input.resolved_executable,
+            input.args,
+            input.relative_cwd,
+            input.verified_cwd,
+            input.health_url,
+            input.manifest_source.map(ManifestSource::as_str),
+            input.manifest_script_name,
+            input.script_sha256,
+        ]),
+    };
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    format!("{digest:x}")
+}

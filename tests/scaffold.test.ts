@@ -40,7 +40,7 @@ test('the selected capability grants only the declared commands to the main webv
   expect(capability).not.toHaveProperty('remote');
   expect(capability.permissions).toEqual([
     'allow-get-capabilities', 'allow-get-settings', 'allow-update-settings',
-    'allow-register-project', 'allow-list-projects', 'allow-remove-project',
+    'allow-register-project', 'allow-list-projects', 'allow-reverify-project', 'allow-remove-project',
     'allow-get-git-status',
     'allow-list-editor-apps',
     'allow-open-editor-once',
@@ -50,6 +50,12 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-list-listeners',
     'allow-get-listener-counts',
     'allow-get-listener-processes',
+    'allow-list-service-definitions',
+    'allow-suggest-project-scripts',
+    'allow-create-service-definition',
+    'allow-update-service-definition',
+    'allow-approve-service-definition',
+    'allow-delete-service-definition',
   ]);
 });
 

@@ -10,6 +10,7 @@
     "allow-update-settings",
     "allow-register-project",
     "allow-list-projects",
+    "allow-reverify-project",
     "allow-remove-project",
     "allow-get-git-status",
     "allow-list-editor-apps",
@@ -19,6 +20,12 @@
     "allow-get-system-snapshot",
     "allow-list-listeners",
     "allow-get-listener-counts",
-    "allow-get-listener-processes"
+    "allow-get-listener-processes",
+    "allow-list-service-definitions",
+    "allow-suggest-project-scripts",
+    "allow-create-service-definition",
+    "allow-update-service-definition",
+    "allow-approve-service-definition",
+    "allow-delete-service-definition"
   ]
 }
