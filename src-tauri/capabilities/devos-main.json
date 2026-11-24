@@ -26,6 +26,10 @@
     "allow-create-service-definition",
     "allow-update-service-definition",
     "allow-approve-service-definition",
-    "allow-delete-service-definition"
+    "allow-delete-service-definition",
+    "allow-start-service",
+    "allow-stop-service",
+    "allow-force-stop-service",
+    "allow-list-service-runs"
   ]
 }

@@ -4,7 +4,7 @@ use gtk::{
     prelude::*,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Runtime, State, Webview, ipc::Request};
+use tauri::{Manager, Runtime, State, Webview, ipc::Request};
 use uuid::Uuid;
 
 use super::{
@@ -12,11 +12,16 @@ use super::{
     storage_state,
     workspace::{ProjectDialogs, dialog_busy, on_main_window, project_error, validate},
 };
-use crate::repositories::services::{
-    ReviewedServiceSnapshot, ServiceDefinitionDto, ServiceDefinitionInput, ServiceDeleteResult,
-    ServiceError, ServiceMutationResult, ServiceUpdateInput, ensure_approvable_snapshot,
-    manifest::{ManifestReadStatus, ProjectScriptsDto},
-    validation::{ManifestSource, display_text},
+use crate::{
+    repositories::services::{
+        ReviewedServiceSnapshot, ServiceDefinitionDto, ServiceDefinitionInput, ServiceDeleteResult,
+        ServiceError, ServiceMutationResult, ServiceUpdateInput, ensure_approvable_snapshot,
+        manifest::{ManifestReadStatus, ProjectScriptsDto},
+        validation::{ManifestSource, display_text},
+    },
+    services::{
+        ForceStopResult, ServiceRunDto, ServiceRunList, ServiceSupervisor, SupervisorError,
+    },
 };
 
 #[derive(Deserialize)]
@@ -29,6 +34,12 @@ struct ProjectIdRequest {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ServiceIdRequest {
     service_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RunIdRequest {
+    run_id: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +110,13 @@ pub(super) async fn create_service_definition<R: Runtime>(
     let input = validate::<CreateServiceRequest, _>(&webview, request)?;
     let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let _project_guard = supervisor
+        .acquire_project_mutation_guard(input.project_id)
+        .await
+        .map_err(supervisor_error)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
 
     repository
@@ -140,33 +158,51 @@ pub(super) async fn update_service_definition<R: Runtime>(
     let input = validate::<UpdateServiceRequest, _>(&webview, request)?;
     let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    supervisor
+        .ensure_profile_owner()
+        .map_err(supervisor_error)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
+    let update_input = ServiceUpdateInput {
+        service_id: input.service_id,
+        name: input.name,
+        executable: input.executable,
+        args: input.args,
+        relative_cwd: input.relative_cwd,
+        health_url: input.health_url,
+        manifest_source: input.manifest_source,
+        manifest_script_name: input.manifest_script_name,
+    };
+    let _lifecycle_guard = if repository
+        .is_execution_edit(&update_input)
+        .await
+        .map_err(service_error)?
+    {
+        Some(
+            supervisor
+                .acquire_service_mutation_guard(input.service_id)
+                .await
+                .map_err(supervisor_error)?,
+        )
+    } else {
+        None
+    };
 
     repository
-        .update_with_approval(
-            ServiceUpdateInput {
-                service_id: input.service_id,
-                name: input.name,
-                executable: input.executable,
-                args: input.args,
-                relative_cwd: input.relative_cwd,
-                health_url: input.health_url,
-                manifest_source: input.manifest_source,
-                manifest_script_name: input.manifest_script_name,
-            },
-            async |snapshot| {
-                let snapshot = snapshot.clone();
-                on_main_window(&webview, move |parent| {
-                    Ok(show_approval_dialog(
-                        parent,
-                        "Approve updated service definition",
-                        &snapshot,
-                    ))
-                })
-                .await
-                .map_err(|_| ServiceError::Task)?
-            },
-        )
+        .update_with_approval(update_input, async |snapshot| {
+            let snapshot = snapshot.clone();
+            on_main_window(&webview, move |parent| {
+                Ok(show_approval_dialog(
+                    parent,
+                    "Approve updated service definition",
+                    &snapshot,
+                ))
+            })
+            .await
+            .map_err(|_| ServiceError::Task)?
+        })
         .await
         .map_err(service_error)
 }
@@ -180,6 +216,12 @@ pub(super) async fn approve_service_definition<R: Runtime>(
     let input = validate::<ServiceIdRequest, _>(&webview, request)?;
     let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    supervisor
+        .ensure_profile_owner()
+        .map_err(supervisor_error)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
 
     repository
@@ -208,6 +250,13 @@ pub(super) async fn delete_service_definition<R: Runtime>(
     let input = validate::<ServiceIdRequest, _>(&webview, request)?;
     let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let _lifecycle_guard = supervisor
+        .acquire_service_mutation_guard(input.service_id)
+        .await
+        .map_err(supervisor_error)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
 
     let target = repository
@@ -242,6 +291,117 @@ pub(super) async fn delete_service_definition<R: Runtime>(
         .await
         .map_err(service_error)?;
     Ok(ServiceDeleteResult::Deleted)
+}
+
+#[tauri::command]
+pub(super) async fn start_service<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<ServiceRunDto, IpcError> {
+    let input = validate::<ServiceIdRequest, _>(&webview, request)?;
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    supervisor
+        .start_service(input.service_id)
+        .await
+        .map_err(supervisor_error)
+}
+
+#[tauri::command]
+pub(super) async fn stop_service<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<ServiceRunDto, IpcError> {
+    let input = validate::<RunIdRequest, _>(&webview, request)?;
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    supervisor
+        .stop_service(input.run_id)
+        .await
+        .map_err(supervisor_error)
+}
+
+#[tauri::command]
+pub(super) async fn force_stop_service<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+    dialogs: State<'_, ProjectDialogs>,
+) -> Result<ForceStopResult, IpcError> {
+    let input = validate::<RunIdRequest, _>(&webview, request)?;
+    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let target = supervisor
+        .prepare_force_stop(input.run_id)
+        .await
+        .map_err(supervisor_error)?;
+    let description = format!(
+        "Force stop service \"{}\" in project \"{}\"?\n\nRun ID: {}\n\nDevOS will send SIGKILL to the service process group. Unsaved work in child processes may be lost.",
+        display_text(&target.service_name),
+        display_text(&target.project_name),
+        display_text(&target.run_id),
+    );
+    let confirmed = on_main_window(&webview, move |parent| {
+        let dialog = MessageDialog::builder()
+            .transient_for(parent)
+            .modal(true)
+            .message_type(MessageType::Warning)
+            .buttons(ButtonsType::None)
+            .title("Force stop service")
+            .text("Force stop running service?")
+            .secondary_text(description)
+            .build();
+        dialog.add_button("Cancel", ResponseType::Cancel);
+        dialog.add_button("Force stop", ResponseType::Accept);
+        dialog.set_default_response(ResponseType::Cancel);
+        let confirmed = dialog.run() == ResponseType::Accept;
+        dialog.close();
+        Ok(confirmed)
+    })
+    .await?;
+
+    if !confirmed {
+        return Ok(ForceStopResult::Cancelled);
+    }
+    supervisor
+        .commit_force_stop(&target)
+        .await
+        .map_err(supervisor_error)
+}
+
+#[tauri::command]
+pub(super) async fn list_service_runs<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<ServiceRunList, IpcError> {
+    validate::<EmptyRequest, _>(&webview, request)?;
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let Some(supervisor) = webview.try_state::<ServiceSupervisor>() else {
+        return Ok(ServiceRunList {
+            runs: Vec::new(),
+            supervisor_available: false,
+            supervisor_issue: Some("Service supervisor is starting.".to_owned()),
+        });
+    };
+    supervisor.list_runs().await.map_err(supervisor_error)
 }
 
 pub(crate) struct ApprovalDialogContent {
@@ -532,6 +692,11 @@ fn service_error(error: ServiceError) -> IpcError {
                 false,
             ),
         },
+        ServiceError::NotApproved => IpcError::new(
+            ErrorCode::ServiceNotApproved,
+            "This service definition must be approved again before starting.",
+            false,
+        ),
         ServiceError::Project(project_err) => project_error(project_err),
         ServiceError::Task => IpcError::new(
             ErrorCode::Internal,
@@ -539,6 +704,66 @@ fn service_error(error: ServiceError) -> IpcError {
             false,
         ),
         ServiceError::Database(db_err) => operation_error(&SettingsError::Database(db_err)),
+    }
+}
+
+pub(super) fn supervisor_unavailable() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "The service supervisor is unavailable for this profile.",
+        true,
+    )
+}
+
+pub(super) fn supervisor_error(error: SupervisorError) -> IpcError {
+    match error {
+        SupervisorError::Unavailable => IpcError::new(
+            ErrorCode::Unavailable,
+            "Another DevOS instance owns this profile.",
+            false,
+        ),
+        SupervisorError::ShuttingDown => IpcError::new(
+            ErrorCode::Unavailable,
+            "DevOS is closing; service start is unavailable.",
+            false,
+        ),
+        SupervisorError::ServiceAlreadyRunning => IpcError::new(
+            ErrorCode::ServiceAlreadyRunning,
+            "This service already has an active run.",
+            false,
+        ),
+        SupervisorError::ServiceNotRunning => IpcError::new(
+            ErrorCode::ServiceNotRunning,
+            "This service run is no longer active.",
+            false,
+        ),
+        SupervisorError::RunNotFound => IpcError::new(
+            ErrorCode::ServiceRunNotFound,
+            "This service run was not found.",
+            false,
+        ),
+        SupervisorError::ServiceRunning => IpcError::new(
+            ErrorCode::ServiceRunning,
+            "Stop the running service before editing or deleting it.",
+            false,
+        ),
+        SupervisorError::SpawnFailed => IpcError::new(
+            ErrorCode::ServiceSpawnFailed,
+            "DevOS could not start the service process.",
+            false,
+        ),
+        SupervisorError::StopFailed => IpcError::new(
+            ErrorCode::ServiceStopFailed,
+            "DevOS could not signal the service process group.",
+            false,
+        ),
+        SupervisorError::ForceStopNotReady => IpcError::new(
+            ErrorCode::ForceStopNotReady,
+            "Force stop is only available after graceful stop times out.",
+            false,
+        ),
+        SupervisorError::Service(err) => service_error(err),
+        SupervisorError::Database(db_err) => operation_error(&SettingsError::Database(db_err)),
     }
 }
 

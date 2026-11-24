@@ -748,25 +748,39 @@ kbd {
   }
 }
 
-.services-owned-group .data-table th:nth-child(1) { width: 18%; }
-.services-owned-group .data-table th:nth-child(2) { width: 18%; }
-.services-owned-group .data-table th:nth-child(3) { width: 32%; }
-.services-owned-group .data-table th:nth-child(4) { width: 14%; }
-.services-owned-group .data-table th:nth-child(5) { width: 18%; }
+.services-owned-group .data-table th:nth-child(1) { width: 14%; }
+.services-owned-group .data-table th:nth-child(2) { width: 13%; }
+.services-owned-group .data-table th:nth-child(3) { width: 22%; }
+.services-owned-group .data-table th:nth-child(4) { width: 11%; }
+.services-owned-group .data-table th:nth-child(5) { width: 14%; }
+.services-owned-group .data-table th:nth-child(6) { width: 13%; }
+.services-owned-group .data-table th:nth-child(7) { width: 13%; }
 .service-command-preview { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.service-table-action { padding: 3px 8px; min-height: 26px; font-size: 12px; white-space: nowrap; }
+.service-supervisor-banner { padding: var(--space-2) var(--space-3); border-block-end: 1px solid var(--color-border); }
 
 .service-inspector-header { display: grid; gap: var(--space-1); justify-items: start; margin-block-end: var(--space-2); padding-inline-end: 32px; }
+.service-inspector-badges { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .service-inspector-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-end: var(--space-3); }
 .service-delete-button { color: var(--color-danger); }
 
-.service-drift-box, .service-env-section, .service-suggestions {
+.service-drift-box, .service-lifecycle-notice, .service-env-section, .service-suggestions {
   display: grid; gap: var(--space-2); padding: var(--space-2);
   border: 1px solid var(--color-border); border-radius: var(--radius-control);
   background: var(--color-surface-subtle); margin-block: var(--space-2);
 }
-.service-drift-box h3, .service-env-section h3, .service-suggestions h3 {
+.service-lifecycle-notice { border-color: var(--color-warning); }
+.service-drift-box h3, .service-lifecycle-notice h3, .service-env-section h3, .service-suggestions h3 {
   display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 650;
 }
+.service-runs-list { display: grid; gap: var(--space-1); }
+.service-run-item {
+  display: grid; gap: 4px; padding: 6px 8px;
+  border: 1px solid var(--color-border-subtle); border-radius: var(--radius-control);
+  background: var(--color-canvas); font-size: 12px;
+}
+.service-run-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.service-run-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .service-env-names {
   max-height: 120px; overflow: auto; padding: var(--space-1);
   background: var(--color-canvas); border: 1px solid var(--color-border-subtle);

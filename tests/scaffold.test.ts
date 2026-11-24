@@ -56,6 +56,10 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-update-service-definition',
     'allow-approve-service-definition',
     'allow-delete-service-definition',
+    'allow-start-service',
+    'allow-stop-service',
+    'allow-force-stop-service',
+    'allow-list-service-runs',
   ]);
 });
 

@@ -6,16 +6,20 @@ use gtk::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
-    Runtime, State, Webview,
+    Manager, Runtime, State, Webview,
     async_runtime::{Mutex, channel},
     ipc::Request,
 };
 use uuid::Uuid;
 
-use super::{ErrorCode, IpcError, SettingsError, operation_error, startup_error, storage_state};
+use super::{
+    ErrorCode, IpcError, SettingsError, operation_error, services::supervisor_error, startup_error,
+    storage_state,
+};
 use crate::{
     git_status::{self, GitStatus, Unavailable},
     repositories::projects::{Project, ProjectError, RootState},
+    services::ServiceSupervisor,
 };
 
 #[derive(Default)]
@@ -203,12 +207,35 @@ pub(super) async fn remove_project<R: Runtime>(
     let input = validate::<ProjectRequest, _>(&webview, request)?;
     let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
-    let repository = state.inner().as_ref().map_err(startup_error)?.projects();
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(super::services::supervisor_unavailable)?;
+    let _project_guard = supervisor
+        .acquire_project_mutation_guard(input.project_id)
+        .await
+        .map_err(supervisor_error)?;
+    let storage = state.inner().as_ref().map_err(startup_error)?;
+    let repository = storage.projects();
+    let services_repo = storage.services();
 
     let target = repository
         .registered_path(input.project_id)
         .await
         .map_err(project_error)?;
+    let service_ids = services_repo
+        .service_ids_for_project(input.project_id)
+        .await
+        .map_err(|_| {
+            IpcError::new(
+                ErrorCode::Internal,
+                "Could not inspect project services.",
+                false,
+            )
+        })?;
+    let _lifecycle_guards = supervisor
+        .acquire_project_removal_guards(&service_ids)
+        .await
+        .map_err(supervisor_error)?;
     let service_count = repository
         .service_count(input.project_id)
         .await
@@ -247,7 +274,7 @@ pub(super) async fn remove_project<R: Runtime>(
         return Ok(RemoveResult::Cancelled);
     }
     repository
-        .remove(input.project_id)
+        .remove_checked(input.project_id, service_count)
         .await
         .map_err(project_error)?;
     Ok(RemoveResult::Removed)
@@ -366,6 +393,11 @@ pub(super) fn project_error(error: ProjectError) -> IpcError {
             "This project record changed while reverification was in progress. Refresh Workspace to view the latest status.",
             true,
         ),
+        ProjectError::RemoveConflict => IpcError::new(
+            ErrorCode::Unavailable,
+            "Project services changed while removal confirmation was open. Refresh and try again.",
+            true,
+        ),
         ProjectError::ReverifyIneligible => IpcError::new(
             ErrorCode::InvalidInput,
             "This project does not require legacy Btrfs folder reverification.",
@@ -401,6 +433,11 @@ fn reverify_error(error: ProjectError) -> IpcError {
         ProjectError::ReverifyConflict => IpcError::new(
             ErrorCode::Unavailable,
             "This project record changed while reverification was in progress. Refresh Workspace to view the latest status.",
+            true,
+        ),
+        ProjectError::RemoveConflict => IpcError::new(
+            ErrorCode::Unavailable,
+            "Project services changed while removal confirmation was open. Refresh and try again.",
             true,
         ),
         ProjectError::ReverifyIneligible => IpcError::new(

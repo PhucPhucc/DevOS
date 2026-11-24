@@ -23,6 +23,10 @@ fn main() {
         "update_service_definition",
         "approve_service_definition",
         "delete_service_definition",
+        "start_service",
+        "stop_service",
+        "force_stop_service",
+        "list_service_runs",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

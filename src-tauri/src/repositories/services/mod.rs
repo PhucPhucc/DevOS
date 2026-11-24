@@ -5,6 +5,9 @@ pub mod validation;
 #[cfg(test)]
 mod tests;
 
+use std::{ffi::OsString, os::fd::OwnedFd};
+
+use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -178,12 +181,26 @@ pub enum ServiceError {
     InvalidHealthUrl,
     #[error("requested package.json script is missing or unreadable")]
     ManifestScriptUnavailable(ManifestReadStatus),
+    #[error("service definition is not approved for execution")]
+    NotApproved,
     #[error(transparent)]
     Project(#[from] ProjectError),
     #[error("service task did not complete")]
     Task,
     #[error("service database operation failed")]
     Database(#[from] sqlx::Error),
+}
+
+#[derive(Debug)]
+pub struct LaunchSpec {
+    pub service_id: String,
+    pub project_id: String,
+    pub service_name: String,
+    pub project_name: String,
+    pub resolved_executable: String,
+    pub args: Vec<String>,
+    pub cwd_fd: OwnedFd,
+    pub env_pairs: Vec<(OsString, OsString)>,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -245,7 +262,6 @@ impl<'a> ServiceRepository<'a> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn with_probe(pool: &'a SqlitePool, probe: Probe) -> Self {
         Self { pool, probe }
     }
@@ -794,6 +810,84 @@ impl<'a> ServiceRepository<'a> {
         Ok(())
     }
 
+    pub async fn is_execution_edit(
+        &self,
+        input: &ServiceUpdateInput,
+    ) -> Result<bool, ServiceError> {
+        let existing = self.fetch_stored_row(&input.service_id.to_string()).await?;
+        let existing_args = parse_stored_args(&existing.args_json)?;
+        let existing_manifest = parse_manifest_source(existing.manifest_source.as_deref())?;
+        let project_id = Uuid::parse_str(&existing.project_id)
+            .map_err(|_| ServiceError::InvalidInput("Invalid stored project ID."))?;
+
+        let validated = validate_create_input(ServiceDefinitionInput {
+            project_id,
+            name: input.name.clone(),
+            executable: input.executable.clone(),
+            args: input.args.clone(),
+            relative_cwd: input.relative_cwd.clone(),
+            health_url: input.health_url.clone(),
+            manifest_source: input.manifest_source,
+            manifest_script_name: input.manifest_script_name.clone(),
+            converted_from_script: None,
+        })?;
+
+        let execution_unchanged = validated.executable == existing.executable
+            && validated.args == existing_args
+            && validated.relative_cwd == existing.relative_cwd
+            && validated.health_url == existing.health_url
+            && validated.manifest_binding.as_ref().map(|(s, _)| *s) == existing_manifest
+            && validated.manifest_binding.as_ref().map(|(_, n)| n.as_str())
+                == existing.manifest_script_name.as_deref();
+        Ok(!execution_unchanged)
+    }
+
+    pub async fn service_ids_for_project(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM service_definitions WHERE project_id = ? ORDER BY id",
+        )
+        .bind(project_id.to_string())
+        .fetch_all(self.pool)
+        .await?;
+        ids.into_iter()
+            .map(|id| {
+                Uuid::parse_str(&id)
+                    .map_err(|_| ServiceError::InvalidInput("Invalid stored service ID."))
+            })
+            .collect()
+    }
+
+    pub async fn project_id_for_service(&self, service_id: Uuid) -> Result<Uuid, ServiceError> {
+        let project_id: Option<String> =
+            sqlx::query_scalar("SELECT project_id FROM service_definitions WHERE id = ?")
+                .bind(service_id.to_string())
+                .fetch_optional(self.pool)
+                .await?;
+        let Some(project_id) = project_id else {
+            return Err(ServiceError::NotFound);
+        };
+        Uuid::parse_str(&project_id)
+            .map_err(|_| ServiceError::InvalidInput("Invalid stored project ID."))
+    }
+
+    pub async fn prepare_launch(
+        &self,
+        service_id: Uuid,
+        exec_env: &ExecutionEnv,
+    ) -> Result<LaunchSpec, ServiceError> {
+        let row = self.fetch_stored_row(&service_id.to_string()).await?;
+        let exec_env = exec_env.clone();
+        let probe = self.probe.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            prepare_launch_blocking(row, &exec_env, &probe)
+        })
+        .await
+        .map_err(|_| ServiceError::Task)?
+    }
+
     async fn ensure_name_available(
         &self,
         project_id: Uuid,
@@ -1232,6 +1326,104 @@ fn evaluate_stored_row(
         updated_at: row.updated_at,
         script_drift,
         env_preview: env_preview.clone(),
+    })
+}
+
+fn prepare_launch_blocking(
+    row: StoredServiceRow,
+    exec_env: &ExecutionEnv,
+    probe: &Probe,
+) -> Result<LaunchSpec, ServiceError> {
+    let args = parse_stored_args(&row.args_json)?;
+    let manifest_source = parse_manifest_source(row.manifest_source.as_deref())?;
+    let verified_cwd = if row.relative_cwd.is_empty() {
+        row.project_canonical_path.clone()
+    } else {
+        format!("{}/{}", row.project_canonical_path, row.relative_cwd)
+    };
+
+    let project = StoredProject::from_parts(
+        row.project_id.clone(),
+        row.project_canonical_path.clone(),
+        row.project_device.clone(),
+        row.project_inode.clone(),
+        row.project_birth_time.clone(),
+        row.project_root_identity.clone(),
+    );
+
+    let root_fd = project.verified_root_with_probe(probe)?;
+    let cwd_fd = if row.relative_cwd.is_empty() {
+        root_fd
+            .try_clone()
+            .map_err(|_| ServiceError::CwdUnavailable)?
+    } else {
+        openat2(
+            &root_fd,
+            &row.relative_cwd,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|error| match error {
+            rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => {
+                ServiceError::CwdPermissionDenied
+            }
+            _ => ServiceError::CwdUnavailable,
+        })?
+    };
+
+    let resolved_executable = resolve_executable(&row.executable, exec_env.path_os.as_deref())?;
+
+    let script_sha256 = match (
+        manifest_source,
+        row.manifest_script_name.as_deref(),
+        row.approved_script_sha256.as_deref(),
+    ) {
+        (Some(_), Some(script_name), Some(approved_sha)) => {
+            if !row.relative_cwd.is_empty() {
+                return Err(ServiceError::NotApproved);
+            }
+            let Ok(Some(current)) = read_script_entry(&root_fd, script_name) else {
+                return Err(ServiceError::NotApproved);
+            };
+            if current.sha256_hex != approved_sha {
+                return Err(ServiceError::NotApproved);
+            }
+            Some(current.sha256_hex)
+        }
+        (None, None, None) => None,
+        _ => return Err(ServiceError::NotApproved),
+    };
+
+    let digest = compute_approval_digest(&ApprovalDigestInput {
+        project_id: &row.project_id,
+        project_device: &row.project_device,
+        project_inode: &row.project_inode,
+        project_birth_time: row.project_birth_time.as_deref(),
+        project_root_identity: row.project_root_identity.as_deref(),
+        executable: &row.executable,
+        resolved_executable: &resolved_executable,
+        args: &args,
+        relative_cwd: &row.relative_cwd,
+        verified_cwd: &verified_cwd,
+        health_url: row.health_url.as_deref(),
+        manifest_source,
+        manifest_script_name: row.manifest_script_name.as_deref(),
+        script_sha256: script_sha256.as_deref(),
+    });
+    if digest != row.approval_digest {
+        return Err(ServiceError::NotApproved);
+    }
+
+    Ok(LaunchSpec {
+        service_id: row.id,
+        project_id: row.project_id,
+        service_name: row.name,
+        project_name: project_display_name(&row.project_canonical_path),
+        resolved_executable,
+        args,
+        cwd_fd,
+        env_pairs: exec_env.filtered_env_pairs(),
     })
 }
 

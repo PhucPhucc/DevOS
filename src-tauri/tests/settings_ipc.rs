@@ -1,6 +1,7 @@
 use devos::{
     commands,
     repositories::settings::{SettingsError, SettingsRepository},
+    services::ServiceSupervisor,
     webview,
 };
 use serde_json::{Value, json};
@@ -188,6 +189,10 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
             "delete_service_definition",
             json!({"serviceId": uuid::Uuid::nil()}),
         ),
+        ("start_service", json!({"serviceId": uuid::Uuid::nil()})),
+        ("stop_service", json!({"runId": uuid::Uuid::nil()})),
+        ("force_stop_service", json!({"runId": uuid::Uuid::nil()})),
+        ("list_service_runs", json!({})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -283,10 +288,15 @@ fn workspace_requests_reject_caller_paths_and_report_native_rows() {
     let folder = temporary.path().join("fixture %s & project");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("package.json"), "fixture").unwrap();
-    let repository =
-        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
     let (_, project) = block_on(repository.projects().register(folder.clone())).unwrap();
     let project = serde_json::to_value(project).unwrap();
+    let supervisor = block_on(ServiceSupervisor::open(
+        &app_data,
+        repository.pool().clone(),
+    ));
+    assert!(app.manage(supervisor));
     assert!(app.manage(Ok::<_, SettingsError>(repository)));
     let main = app.get_webview_window("main").unwrap();
 
@@ -428,13 +438,18 @@ fn service_commands_validate_payloads_reject_extra_fields_and_report_missing_tar
         r#"{"scripts":{"dev":"vite --port 5173"}}"#,
     )
     .unwrap();
-    let repository =
-        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
     let (_, project) = block_on(repository.projects().register(folder)).unwrap();
     let project_id = serde_json::to_value(project).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
+    let supervisor = block_on(ServiceSupervisor::open(
+        &app_data,
+        repository.pool().clone(),
+    ));
+    assert!(app.manage(supervisor));
     assert!(app.manage(Ok::<_, SettingsError>(repository)));
     let main = app.get_webview_window("main").unwrap();
 
@@ -685,4 +700,124 @@ fn reverify_ipc_rejects_ineligible_and_replaced_records_before_gtk() {
             .contains("remove")
     );
     block_on(conn.close()).unwrap();
+}
+
+#[test]
+fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mock_app = app(&temporary);
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let supervisor = block_on(ServiceSupervisor::open(
+        &app_data,
+        repository.pool().clone(),
+    ));
+    assert!(mock_app.manage(supervisor));
+    assert!(mock_app.manage(Ok::<_, SettingsError>(repository)));
+    let main = mock_app.get_webview_window("main").unwrap();
+
+    // Reject extra or malformed fields across all 4 lifecycle commands.
+    for (cmd, body) in [
+        ("list_service_runs", json!({"extra": true})),
+        (
+            "start_service",
+            json!({"serviceId": uuid::Uuid::nil(), "extra": 1}),
+        ),
+        ("start_service", json!({"serviceId": "not-a-uuid"})),
+        (
+            "stop_service",
+            json!({"runId": uuid::Uuid::nil(), "force": true}),
+        ),
+        (
+            "force_stop_service",
+            json!({"runId": uuid::Uuid::nil(), "confirmed": true}),
+        ),
+    ] {
+        assert_eq!(
+            invoke(&main, cmd, APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT",
+            "{cmd} accepted invalid payload"
+        );
+    }
+
+    let initial = invoke(&main, "list_service_runs", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(
+        initial,
+        json!({
+            "runs": [],
+            "supervisorAvailable": true,
+            "supervisorIssue": null
+        })
+    );
+
+    assert_eq!(
+        invoke(
+            &main,
+            "start_service",
+            APP_ORIGIN,
+            json!({"serviceId": uuid::Uuid::nil()})
+        )
+        .unwrap_err()["code"],
+        "SERVICE_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "stop_service",
+            APP_ORIGIN,
+            json!({"runId": uuid::Uuid::nil()})
+        )
+        .unwrap_err()["code"],
+        "SERVICE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "force_stop_service",
+            APP_ORIGIN,
+            json!({"runId": uuid::Uuid::nil()})
+        )
+        .unwrap_err()["code"],
+        "SERVICE_RUN_NOT_FOUND"
+    );
+
+    // Second instance sharing the same profile cannot mutate services or remove projects.
+    let second_temp = tempfile::tempdir().unwrap();
+    let second_app = app(&second_temp);
+    let second_repo = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let second_sup = block_on(ServiceSupervisor::open(
+        &app_data,
+        second_repo.pool().clone(),
+    ));
+    assert!(!second_sup.is_available());
+    assert!(second_app.manage(second_sup));
+    assert!(second_app.manage(Ok::<_, SettingsError>(second_repo)));
+    let second_main = second_app.get_webview_window("main").unwrap();
+    for (cmd, body) in [
+        (
+            "create_service_definition",
+            json!({
+                "projectId": uuid::Uuid::nil(),
+                "name": "Blocked",
+                "executable": "/bin/sh",
+                "args": [],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null
+            }),
+        ),
+        (
+            "delete_service_definition",
+            json!({"serviceId": uuid::Uuid::nil()}),
+        ),
+        ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
+    ] {
+        assert_eq!(
+            invoke(&second_main, cmd, APP_ORIGIN, body).unwrap_err()["code"],
+            "UNAVAILABLE",
+            "second instance allowed {cmd}"
+        );
+    }
 }

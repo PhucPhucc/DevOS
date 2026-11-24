@@ -105,6 +105,40 @@ export type ServiceMutationResult =
 
 export type ServiceDeleteResult = { outcome: 'deleted' | 'cancelled' };
 
+export type ServiceRunState =
+  | 'starting'
+  | 'running'
+  | 'stopping'
+  | 'exited'
+  | 'failed'
+  | 'unknown';
+
+export type ServiceRun = {
+  runId: string;
+  serviceId: string;
+  state: ServiceRunState;
+  startedAt: string;
+  endedAt: string | null;
+  exitCode: number | null;
+  signal: string | number | null;
+  outcomeReason: string | null;
+  forceStopAvailable: boolean;
+  stopRetryAvailable?: boolean;
+  escapedDescendantsWarning: boolean;
+};
+
+export type ServiceRunList = {
+  runs: ServiceRun[];
+  supervisorAvailable: boolean;
+  supervisorIssue: string | null;
+};
+
+export type ForceStopResult =
+  | { outcome: 'forced'; run: ServiceRun }
+  | { outcome: 'signalSent'; run: ServiceRun }
+  | { outcome: 'alreadyExited'; run: ServiceRun }
+  | { outcome: 'cancelled' };
+
 type Commands = {
   list_service_definitions: { args: Record<string, never>; result: { services: ServiceDefinition[] } };
   suggest_project_scripts: { args: { projectId: string }; result: ProjectScripts };
@@ -112,6 +146,10 @@ type Commands = {
   update_service_definition: { args: UpdateServiceInput; result: ServiceMutationResult };
   approve_service_definition: { args: { serviceId: string }; result: ServiceMutationResult };
   delete_service_definition: { args: { serviceId: string }; result: ServiceDeleteResult };
+  start_service: { args: { serviceId: string }; result: ServiceRun };
+  stop_service: { args: { runId: string }; result: ServiceRun };
+  force_stop_service: { args: { runId: string }; result: ForceStopResult };
+  list_service_runs: { args: Record<string, never>; result: ServiceRunList };
 };
 
 async function invokeServices<T extends keyof Commands>(
@@ -147,4 +185,20 @@ export function approveServiceDefinition(serviceId: string) {
 
 export function deleteServiceDefinition(serviceId: string) {
   return invokeServices('delete_service_definition', { serviceId });
+}
+
+export function startService(serviceId: string) {
+  return invokeServices('start_service', { serviceId });
+}
+
+export function stopService(runId: string) {
+  return invokeServices('stop_service', { runId });
+}
+
+export function forceStopService(runId: string) {
+  return invokeServices('force_stop_service', { runId });
+}
+
+export function listServiceRuns() {
+  return invokeServices('list_service_runs', {});
 }

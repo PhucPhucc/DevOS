@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { QueryClient } from '@tanstack/react-query';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { MutationObserver, QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { observeWindowAttention } from '../src/app/window-attention';
 import {
@@ -7,13 +8,21 @@ import {
 } from '../src/features/services/listener-monitor';
 import { ServicesScreen } from '../src/features/services/services-page';
 import {
+  formatForceStopFeedback,
+  formatRunStateBadge,
   formatServiceMutationFeedback,
   hasTrackedSubdirectoryMismatch,
   isNameOnlyServiceEdit,
   matchesTrackedScriptCommand,
+  serviceRunsKey,
+  ServiceRunsMonitor,
+  serviceRunsStatusKey,
+  startServiceMutationOptions,
+  upsertServiceRun,
+  type ServiceRunsStatus,
 } from '../src/features/services/services-data';
 import type { ListenerRow, ListenerSnapshot, ProcessSnapshot } from '../src/ipc/listeners';
-import type { ServiceDefinition } from '../src/ipc/services';
+import type { ServiceDefinition, ServiceRun, ServiceRunList } from '../src/ipc/services';
 import type { Project } from '../src/ipc/workspace';
 
 const stamp = '2026-11-23T00:00:00.000Z';
@@ -361,11 +370,12 @@ test('owned services render loading, error, empty, approved, drift, and unavaila
   );
   expect(approvedMarkup).toContain('Owned services');
   expect(approvedMarkup).toContain('Approved');
+  expect(approvedMarkup).toContain('Stopped');
+  expect(approvedMarkup).toContain('aria-label="Start Frontend"');
   expect(approvedMarkup).toContain('/usr/bin/bun');
   expect(approvedMarkup).toContain('HOME, PATH');
   expect(approvedMarkup).toContain('2 passed · 3 filtered');
   expect(approvedMarkup).not.toContain('Running');
-  expect(approvedMarkup).not.toContain('Start');
 
   const driftService: ServiceDefinition = {
     ...baseService,
@@ -540,4 +550,446 @@ test('legacy project reverification prompts one-time Needs review re-approval an
   );
   expect(unavailableMarkup).toContain('Project unavailable');
   expect(unavailableMarkup).toContain('could not be verified');
+});
+
+const baseRun: ServiceRun = {
+  runId: '11111111-2222-4333-8444-555555555555',
+  serviceId: 's1',
+  state: 'running',
+  startedAt: stamp,
+  endedAt: null,
+  exitCode: null,
+  signal: null,
+  outcomeReason: null,
+  forceStopAvailable: false,
+  escapedDescendantsWarning: false,
+};
+
+test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escaped notices, history, and supervisor lock banner', () => {
+  const endpoints = ready(inventory([]));
+
+  expect(formatRunStateBadge(undefined)).toEqual({ label: 'Stopped', tone: 'neutral' });
+  expect(formatRunStateBadge({ ...baseRun, state: 'starting' })).toEqual({ label: 'Starting…', tone: 'warning' });
+  expect(formatRunStateBadge(baseRun)).toEqual({ label: 'Running', tone: 'success' });
+  expect(formatRunStateBadge({ ...baseRun, state: 'stopping' })).toEqual({ label: 'Stopping…', tone: 'warning' });
+  expect(formatRunStateBadge({ ...baseRun, state: 'exited', exitCode: 0 })).toEqual({ label: 'Exited (0)', tone: 'neutral' });
+  expect(formatRunStateBadge({ ...baseRun, state: 'exited', exitCode: null, signal: 'SIGTERM', outcomeReason: 'stopped' })).toEqual({ label: 'Stopped (SIGTERM)', tone: 'neutral' });
+  expect(formatRunStateBadge({ ...baseRun, state: 'failed', exitCode: 1 })).toEqual({ label: 'Failed', tone: 'danger' });
+  expect(formatRunStateBadge({ ...baseRun, state: 'unknown' })).toEqual({ label: 'Unknown', tone: 'warning' });
+
+  expect(formatForceStopFeedback({ outcome: 'cancelled' })).toContain('cancelled');
+  expect(formatForceStopFeedback({ outcome: 'cancelled' })).not.toContain('SIGKILL');
+  expect(
+    formatForceStopFeedback({
+      outcome: 'alreadyExited',
+      run: { ...baseRun, state: 'exited', exitCode: 0, outcomeReason: 'stopped' },
+    }),
+  ).toContain('already exited');
+  expect(
+    formatForceStopFeedback({
+      outcome: 'alreadyExited',
+      run: { ...baseRun, state: 'stopping', outcomeReason: 'exited_pending_reconciliation' },
+    }),
+  ).toContain('finalizing exit status');
+  expect(
+    formatForceStopFeedback({
+      outcome: 'signalSent',
+      run: { ...baseRun, state: 'stopping', outcomeReason: 'sigkill_sent_cleanup_pending' },
+    }),
+  ).toContain('waiting for process group cleanup');
+  expect(formatForceStopFeedback({ outcome: 'forced', run: { ...baseRun, state: 'failed', outcomeReason: 'force_stopped' } })).toContain('force-stopped');
+  expect(formatForceStopFeedback({ outcome: 'forced', run: { ...baseRun, state: 'stopping', outcomeReason: 'sigkill_sent_cleanup_pending' } })).toContain('waiting for process group cleanup');
+  expect(formatForceStopFeedback({ outcome: 'forced', run: { ...baseRun, state: 'unknown', outcomeReason: 'exit_status_unavailable' } })).toContain('final exit status could not be verified');
+
+  const runningMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+    />,
+  );
+  expect(runningMarkup).toContain('Running');
+  expect(runningMarkup).toContain('aria-label="Stop Frontend"');
+  expect(runningMarkup).toContain('Stop this service before editing or deleting its definition.');
+  expect(runningMarkup).toContain('disabled="" title="Stop the active service run before editing."');
+  expect(runningMarkup).toContain('disabled="" title="Stop the active service run before deleting."');
+  expect(runningMarkup).toContain('Recent runs');
+  expect(runningMarkup).toContain('11111111');
+
+  // Active run stays surfaced over newer terminal history rows for the same or other services.
+  const newerHistory: ServiceRun = {
+    ...baseRun,
+    runId: '99999999-2222-4333-8444-555555555555',
+    state: 'exited',
+    startedAt: '2099-01-01T00:00:00.000Z',
+    endedAt: '2099-01-01T00:01:00.000Z',
+    exitCode: 0,
+  };
+  const prioritizedMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [newerHistory, baseRun] } }}
+    />,
+  );
+  expect(prioritizedMarkup).toContain('Running');
+  expect(prioritizedMarkup).toContain('aria-label="Stop Frontend"');
+
+  const stoppingUncertainBeforeTimeout: ServiceRun = {
+    ...baseRun,
+    state: 'stopping',
+    forceStopAvailable: false,
+    outcomeReason: 'liveness_uncertain',
+  };
+  const uncertainEarlyMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [stoppingUncertainBeforeTimeout] } }}
+    />,
+  );
+  expect(uncertainEarlyMarkup).toContain('Process group liveness uncertain');
+  expect(uncertainEarlyMarkup).toContain('waiting for the 5-second graceful stop deadline');
+  expect(uncertainEarlyMarkup).not.toContain('aria-label="Force stop Frontend"');
+
+  const stoppingTimeoutRun: ServiceRun = {
+    ...baseRun,
+    state: 'stopping',
+    forceStopAvailable: true,
+    escapedDescendantsWarning: true,
+  };
+  const forceStopMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [stoppingTimeoutRun] } }}
+    />,
+  );
+  expect(forceStopMarkup).toContain('Stopping…');
+  expect(forceStopMarkup).toContain('aria-label="Force stop Frontend"');
+  expect(forceStopMarkup).toContain('Graceful stop timed out');
+  expect(forceStopMarkup).toContain('SIGKILL');
+  expect(forceStopMarkup).toContain('Escaped descendants detected');
+  expect(forceStopMarkup).toContain('setsid');
+
+  // Retry Stop is surfaced when a signal could not be delivered (not queued Starting -> Stopping…).
+  const retryStopRun: ServiceRun = {
+    ...baseRun,
+    state: 'stopping',
+    stopRetryAvailable: true,
+    forceStopAvailable: false,
+    outcomeReason: 'stop_signal_failed',
+  };
+  const retryStopMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [retryStopRun] } }}
+    />,
+  );
+  expect(retryStopMarkup).toContain('aria-label="Retry Stop Frontend"');
+  expect(retryStopMarkup).toContain('Retry Stop');
+  expect(retryStopMarkup).toContain('Stop signal could not be sent');
+  expect(retryStopMarkup).toContain('the previous stop signal could not be delivered');
+  expect(retryStopMarkup).not.toContain('aria-label="Force stop Frontend"');
+  expect(retryStopMarkup).not.toContain('Stopping…</button>');
+
+  // Post-exec DB failure + signal failure also surfaces Retry Stop.
+  const postExecRetryMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{
+        data: {
+          supervisorAvailable: true,
+          supervisorIssue: null,
+          runs: [
+            {
+              ...retryStopRun,
+              outcomeReason: 'post_exec_db_and_signal_failed',
+            },
+          ],
+        },
+      }}
+    />,
+  );
+  expect(postExecRetryMarkup).toContain('aria-label="Retry Stop Frontend"');
+  expect(postExecRetryMarkup).toContain('Stop signal could not be sent');
+
+  // Pending AlreadyExited reconciles cleanly without claiming SIGKILL was sent.
+  const reconcilingRun: ServiceRun = {
+    ...baseRun,
+    state: 'stopping',
+    forceStopAvailable: false,
+    stopRetryAvailable: false,
+    outcomeReason: 'exited_pending_reconciliation',
+  };
+  const reconcilingMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [reconcilingRun] } }}
+    />,
+  );
+  expect(reconcilingMarkup).toContain('Reconciling exited service');
+  expect(reconcilingMarkup).toContain('already exited before the stop signal could be sent');
+  expect(reconcilingMarkup).not.toContain('SIGKILL was sent');
+  expect(reconcilingMarkup).not.toContain('aria-label="Force stop Frontend"');
+  expect(reconcilingMarkup).not.toContain('aria-label="Retry Stop Frontend"');
+
+  // Pending SignalSent shows SIGKILL sent cleanup notice.
+  const sigkillCleanupMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{
+        data: {
+          supervisorAvailable: true,
+          supervisorIssue: null,
+          runs: [
+            {
+              ...baseRun,
+              state: 'stopping',
+              forceStopAvailable: false,
+              stopRetryAvailable: false,
+              outcomeReason: 'sigkill_sent_cleanup_pending',
+            },
+          ],
+        },
+      }}
+    />,
+  );
+  expect(sigkillCleanupMarkup).toContain('Waiting for process group cleanup');
+  expect(sigkillCleanupMarkup).toContain('SIGKILL was sent to the process group');
+
+  const historyRun: ServiceRun = {
+    ...baseRun,
+    runId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    state: 'unknown',
+    endedAt: '2026-11-23T00:05:00.000Z',
+    exitCode: null,
+    signal: 9,
+    outcomeReason: 'app_restarted',
+    escapedDescendantsWarning: true,
+  };
+  const lockUnavailableMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{
+        data: {
+          supervisorAvailable: false,
+          supervisorIssue: 'Another DevOS instance owns this profile.',
+          runs: [historyRun],
+        },
+      }}
+    />,
+  );
+  expect(lockUnavailableMarkup).toContain('Another DevOS instance owns this profile.');
+  expect(lockUnavailableMarkup).toContain('Unknown');
+  expect(lockUnavailableMarkup).toContain('aaaaaaaa');
+  expect(lockUnavailableMarkup).toContain('Signal 9');
+  expect(lockUnavailableMarkup).toContain('DevOS restarted while this run was active');
+  expect(lockUnavailableMarkup).toContain('aria-label="Start Frontend" disabled=""');
+
+  const missingStatusMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{
+        data: {
+          supervisorAvailable: true,
+          supervisorIssue: null,
+          runs: [
+            {
+              ...historyRun,
+              signal: null,
+              outcomeReason: 'exit_status_unavailable',
+              escapedDescendantsWarning: false,
+            },
+          ],
+        },
+      }}
+    />,
+  );
+  expect(missingStatusMarkup).toContain('Unknown');
+  expect(missingStatusMarkup).toContain('Process group exited, but the leader exit status could not be verified.');
+  expect(missingStatusMarkup).not.toContain('<dt>Exit code</dt>');
+  expect(missingStatusMarkup).not.toContain('<dt>Signal</dt>');
+  expect(missingStatusMarkup).not.toContain('Exit 0');
+  expect(missingStatusMarkup).not.toContain('Signal 9');
+});
+
+test('startService rejection invalidates serviceRunsKey and triggers immediate runs refresh for rollback supervision', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const rollbackRun: ServiceRun = {
+    ...baseRun,
+    state: 'stopping',
+    stopRetryAvailable: true,
+    forceStopAvailable: false,
+    outcomeReason: 'stop_signal_failed',
+  };
+  client.setQueryData<ServiceRunList>(serviceRunsKey, {
+    supervisorAvailable: true,
+    supervisorIssue: null,
+    runs: [],
+  });
+
+  const invalidated: string[][] = [];
+  const originalInvalidate = client.invalidateQueries.bind(client);
+  client.invalidateQueries = ((filters?: { queryKey?: unknown }) => {
+    if (Array.isArray(filters?.queryKey)) {
+      invalidated.push(filters.queryKey.map(String));
+    }
+    return originalInvalidate(filters as Parameters<QueryClient['invalidateQueries']>[0]);
+  }) as QueryClient['invalidateQueries'];
+
+  let listRunsCalls = 0;
+  const monitor = new ServiceRunsMonitor(
+    client,
+    async () => {
+      listRunsCalls++;
+      return { supervisorAvailable: true, supervisorIssue: null, runs: [rollbackRun] };
+    },
+    time,
+  );
+  monitor.setAttention('focused');
+  time.step(0);
+  await settle();
+  expect(listRunsCalls).toBe(1);
+
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  let capturedError = '';
+  try {
+    const spawnFailure = {
+      code: 'SERVICE_SPAWN_FAILED',
+      message: 'Service launch failed after starting.',
+      retryable: true,
+    };
+    mockIPC((command) => {
+      if (command === 'start_service') return Promise.reject(spawnFailure);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    const observer = new MutationObserver(
+      client,
+      startServiceMutationOptions(client, monitor, {
+        onError: (err) => {
+          capturedError = err.message;
+        },
+      }),
+    );
+
+    await expect(observer.mutate('s1')).rejects.toEqual(spawnFailure);
+    await settle();
+
+    expect(capturedError).toBe(spawnFailure.message);
+    expect(invalidated).toContainEqual(['services', 'runs']);
+    expect(listRunsCalls).toBe(2);
+    expect(client.getQueryData<ServiceRunList>(serviceRunsKey)?.runs).toEqual([rollbackRun]);
+  } finally {
+    clearMocks();
+    monitor.setAttention('hidden');
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    client.clear();
+  }
+});
+
+test('ServiceRunsMonitor polls listServiceRuns on focused/unfocused attention without calling listServiceDefinitions', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const runCalls: number[] = [];
+  let defCalls = 0;
+  client.setQueryDefaults(['services', 'definitions'], {
+    queryFn: async () => {
+      defCalls++;
+      return { services: [] };
+    },
+  });
+
+  const monitor = new ServiceRunsMonitor(
+    client,
+    async () => {
+      runCalls.push(time.elapsed());
+      return { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] };
+    },
+    time,
+  );
+
+  const webview = new EventTarget() as Window;
+  const document = Object.assign(new EventTarget(), { visibilityState: 'hidden', hasFocus: () => true }) as Document;
+  const unbind = observeWindowAttention(monitor.setAttention, document, webview);
+
+  time.step(8_000);
+  expect(runCalls).toEqual([]);
+  expect(defCalls).toBe(0);
+
+  Object.assign(document, { visibilityState: 'visible' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  time.step(0);
+  await settle();
+  expect(runCalls).toEqual([8_000]);
+  expect(client.getQueryData<ServiceRunList>(serviceRunsKey)?.runs).toEqual([baseRun]);
+
+  time.step(2_000);
+  await settle();
+  time.step(2_000);
+  await settle();
+  expect(runCalls).toEqual([8_000, 10_000, 12_000]);
+
+  webview.dispatchEvent(new Event('blur'));
+  time.step(4_999);
+  expect(runCalls).toEqual([8_000, 10_000, 12_000]);
+  time.step(1);
+  await settle();
+  expect(runCalls).toEqual([8_000, 10_000, 12_000, 17_000]);
+  expect(defCalls).toBe(0);
+
+  unbind();
+  time.step(20_000);
+  expect(runCalls).toEqual([8_000, 10_000, 12_000, 17_000]);
+  expect(time.pending()).toBe(0);
+
+  // In-flight rejection stores failure while preserving last cached runs, and upsertServiceRun updates cache immediately
+  let failRead!: (reason: unknown) => void;
+  const failingMonitor = new ServiceRunsMonitor(
+    client,
+    () => new Promise((_, reject) => { failRead = reject; }),
+    time,
+  );
+  failingMonitor.setAttention('focused');
+  time.step(0);
+  failRead({ code: 'UNAVAILABLE', message: 'Supervisor lock lost.', retryable: true });
+  await settle();
+  expect(client.getQueryData<ServiceRunsStatus>(serviceRunsStatusKey)?.failure?.message).toBe('Supervisor lock lost.');
+  expect(client.getQueryData<ServiceRunList>(serviceRunsKey)?.runs).toEqual([baseRun]);
+  failingMonitor.setAttention('hidden');
+
+  const exitedRun: ServiceRun = { ...baseRun, state: 'exited', exitCode: 0, endedAt: '2026-11-23T00:01:00.000Z' };
+  upsertServiceRun(client, exitedRun);
+  expect(client.getQueryData<ServiceRunList>(serviceRunsKey)?.runs).toEqual([exitedRun]);
+  client.clear();
 });

@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use devos::{
     commands, git_status,
     repositories::settings::{SettingsError, SettingsRepository},
+    services::{ServiceSupervisor, shim},
     webview,
 };
 use tauri::Manager;
@@ -13,6 +14,13 @@ fn main() -> ExitCode {
         // any runtime threads. No Rust objects own inherited descriptors > 2.
         let descriptors_closed = unsafe { libc::close_range(3, u32::MAX, 0) } == 0;
         return git_status::run_worker(descriptors_closed);
+    }
+
+    if let Some(request) = shim::parse_shim_request(std::env::args_os()) {
+        // SAFETY: First action of the per-run service shim before GTK or runtime threads.
+        // Only descriptors 0..=2 (stdio) and 3..=7 (shim control pipes/cwd/env) may survive self-exec.
+        let descriptors_closed = shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD);
+        return shim::run_shim(request, descriptors_closed);
     }
 
     let context = tauri::generate_context!();
@@ -37,7 +45,16 @@ fn main() -> ExitCode {
 
             tauri::async_runtime::spawn(async move {
                 let storage = match app_data_dir {
-                    Ok(directory) => SettingsRepository::open(&directory).await,
+                    Ok(directory) => match SettingsRepository::open(&directory).await {
+                        Ok(repository) => {
+                            let supervisor =
+                                ServiceSupervisor::open(&directory, repository.pool().clone())
+                                    .await;
+                            handle.manage(supervisor);
+                            Ok(repository)
+                        }
+                        Err(error) => Err(error),
+                    },
                     Err(error) => Err(SettingsError::ResolvePath(error)),
                 };
 

@@ -72,6 +72,8 @@ pub enum ProjectError {
     ReverifyWrongFolder { expected_path: String },
     #[error("project record changed during reverification")]
     ReverifyConflict,
+    #[error("project services changed during removal")]
+    RemoveConflict,
     #[error("directory could not be verified")]
     Filesystem,
     #[error("directory task did not complete")]
@@ -550,6 +552,47 @@ impl<'a> ProjectRepository<'a> {
         if result.rows_affected() == 0 {
             return Err(ProjectError::NotFound);
         }
+        Ok(())
+    }
+
+    pub(crate) async fn remove_checked(
+        &self,
+        id: Uuid,
+        expected_service_count: i64,
+    ) -> Result<(), ProjectError> {
+        let mut transaction = self.pool.begin().await?;
+        let current_services: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM service_definitions WHERE project_id = ?")
+                .bind(id.to_string())
+                .fetch_one(&mut *transaction)
+                .await?;
+        if current_services != expected_service_count {
+            transaction.rollback().await?;
+            return Err(ProjectError::RemoveConflict);
+        }
+        let active_runs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM service_runs r
+             INNER JOIN service_definitions s ON s.id = r.service_id
+             WHERE s.project_id = ?
+               AND r.state IN ('starting', 'running', 'stopping')",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active_runs > 0 {
+            transaction.rollback().await?;
+            return Err(ProjectError::RemoveConflict);
+        }
+        let result = sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *transaction)
+            .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Err(ProjectError::NotFound);
+        }
+        transaction.commit().await?;
         Ok(())
     }
 }

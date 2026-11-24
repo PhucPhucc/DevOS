@@ -1,4 +1,4 @@
-mod storage_path;
+pub(crate) mod storage_path;
 
 #[cfg(test)]
 mod tests;
@@ -53,8 +53,7 @@ pub struct SettingsRepository {
 }
 
 impl SettingsRepository {
-    #[cfg(test)]
-    pub(crate) fn pool(&self) -> &SqlitePool {
+    pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 

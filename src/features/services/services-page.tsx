@@ -1,7 +1,8 @@
-import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Info, Plus, ShieldAlert, Trash2 } from 'lucide-react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Info, OctagonAlert, Play, Plus, ShieldAlert, Square, Trash2 } from 'lucide-react';
 import { ToolbarSlot } from '../../app/toolbar-context';
+import { observeWindowAttention } from '../../app/window-attention';
 import { CapabilityBanner } from '../../components/ui/capability-banner';
 import { DataTable, navigateTableRows, visibleTableRowButtons, type DataColumn } from '../../components/ui/data-table';
 import { FilterBar } from '../../components/ui/filter-bar';
@@ -15,12 +16,17 @@ import {
   approveServiceDefinition,
   createServiceDefinition,
   deleteServiceDefinition,
+  forceStopService,
+  stopService,
   updateServiceDefinition,
   type CreateServiceInput,
+  type ForceStopResult,
   type ProjectScripts,
   type ServiceDefinition,
   type ServiceDeleteResult,
   type ServiceMutationResult,
+  type ServiceRun,
+  type ServiceRunList,
   type UpdateServiceInput,
 } from '../../ipc/services';
 import type { IpcError } from '../../ipc/settings';
@@ -30,14 +36,27 @@ import type { Feed } from './listener-monitor';
 import { useListenerMonitor } from './listener-provider';
 import {
   approvalStatusMeta,
+  emptyServiceRunsStatus,
   formatCommandPreview,
+  formatForceStopFeedback,
+  formatOutcomeReason,
+  formatRunStateBadge,
   formatServiceMutationFeedback,
+  groupRunsByService,
   hasTrackedSubdirectoryMismatch,
+  isActiveRunState,
   isNameOnlyServiceEdit,
   manifestStatusText,
   matchesTrackedScriptCommand,
   projectScriptsQuery,
+  refreshServiceRuns,
   serviceDefinitionsQuery,
+  ServiceRunsMonitor,
+  serviceRunsQuery,
+  serviceRunsStatusKey,
+  startServiceMutationOptions,
+  upsertServiceRun,
+  type ServiceRunsStatus,
 } from './services-data';
 
 const issueText: Record<ListenerIssueCode, string> = {
@@ -69,6 +88,13 @@ export type ServicesFeedState = {
   isPending?: boolean;
   error?: string;
   onRetry?: () => void;
+};
+
+export type ServiceRunsState = {
+  data?: ServiceRunList;
+  error?: string;
+  pendingServiceId?: string;
+  pendingRunId?: string;
 };
 
 export type ProjectScriptsState = {
@@ -152,32 +178,150 @@ function groupPorts(rows: readonly ListenerRow[], processes: ProcessSnapshot['pr
   return { projectPorts, myOther, system };
 }
 
-const serviceColumns: readonly DataColumn<ServiceDefinition>[] = [
-  { id: 'name', label: 'Service', render: (service) => <span>{displayPath(service.name)}</span> },
-  { id: 'project', label: 'Project', render: (service) => <span>{displayPath(service.projectName)}</span> },
-  {
-    id: 'command',
-    label: 'Command',
-    render: (service) => (
-      <code className="service-command-preview" title={formatCommandPreview(service.executable, service.args)}>
-        {formatCommandPreview(service.executable, service.args)}
-      </code>
-    ),
-  },
-  {
-    id: 'cwd',
-    label: 'Folder',
-    render: (service) => <code>{service.relativeCwd ? displayPath(service.relativeCwd) : '.'}</code>,
-  },
-  {
-    id: 'approval',
-    label: 'Approval',
-    render: (service) => {
-      const meta = approvalStatusMeta[service.approvalStatus];
-      return <StatusIndicator label={meta.label} tone={meta.tone} />;
+function ServiceLifecycleControl({
+  service,
+  latestRun,
+  supervisorAvailable,
+  busy,
+  primary = false,
+  compact = false,
+  onStart,
+  onStop,
+  onForceStop,
+}: {
+  service: ServiceDefinition;
+  latestRun?: ServiceRun;
+  supervisorAvailable: boolean;
+  busy: boolean;
+  primary?: boolean;
+  compact?: boolean;
+  onStart?: (serviceId: string) => void;
+  onStop?: (runId: string) => void;
+  onForceStop?: (runId: string) => void;
+}) {
+  const name = displayPath(service.name);
+  const baseClass = compact ? 'button secondary-button service-table-action' : primary ? 'button primary-button' : 'button secondary-button';
+  if (latestRun && (latestRun.state === 'starting' || latestRun.state === 'running')) {
+    return (
+      <button type="button" className={baseClass}
+        aria-label={'Stop ' + name}
+        disabled={!supervisorAvailable || busy}
+        onClick={() => onStop?.(latestRun.runId)}>
+        <Square size={13} aria-hidden="true" />Stop
+      </button>
+    );
+  }
+  if (latestRun && latestRun.state === 'stopping') {
+    if (latestRun.forceStopAvailable) {
+      return (
+        <button type="button" className={compact ? 'button secondary-button service-table-action service-delete-button' : 'button secondary-button service-delete-button'}
+          aria-label={'Force stop ' + name}
+          disabled={!supervisorAvailable || busy}
+          onClick={() => onForceStop?.(latestRun.runId)}>
+          <OctagonAlert size={13} aria-hidden="true" />Force stop
+        </button>
+      );
+    }
+    if (latestRun.stopRetryAvailable) {
+      return (
+        <button type="button" className={baseClass}
+          aria-label={'Retry Stop ' + name}
+          disabled={!supervisorAvailable || busy}
+          onClick={() => onStop?.(latestRun.runId)}>
+          <Square size={13} aria-hidden="true" />Retry Stop
+        </button>
+      );
+    }
+    return (
+      <button type="button" className={baseClass} aria-label={'Stopping ' + name} disabled>
+        <Square size={13} aria-hidden="true" />Stopping…
+      </button>
+    );
+  }
+  const canStart = service.approvalStatus === 'approved' && supervisorAvailable && !busy;
+  return (
+    <button type="button" className={baseClass}
+      aria-label={'Start ' + name}
+      disabled={!canStart}
+      title={service.approvalStatus !== 'approved' ? 'Approve this service before starting.' : !supervisorAvailable ? 'Service supervisor unavailable.' : undefined}
+      onClick={() => onStart?.(service.id)}>
+      <Play size={13} aria-hidden="true" />Start
+    </button>
+  );
+}
+
+function buildServiceColumns({
+  runsByService,
+  supervisorAvailable,
+  pendingServiceId,
+  pendingRunId,
+  onStart,
+  onStop,
+  onForceStop,
+}: {
+  runsByService: ReadonlyMap<string, ServiceRun[]>;
+  supervisorAvailable: boolean;
+  pendingServiceId?: string;
+  pendingRunId?: string;
+  onStart?: (serviceId: string) => void;
+  onStop?: (runId: string) => void;
+  onForceStop?: (runId: string) => void;
+}): readonly DataColumn<ServiceDefinition>[] {
+  return [
+    { id: 'name', label: 'Service', render: (service) => <span>{displayPath(service.name)}</span> },
+    { id: 'project', label: 'Project', render: (service) => <span>{displayPath(service.projectName)}</span> },
+    {
+      id: 'command',
+      label: 'Command',
+      render: (service) => (
+        <code className="service-command-preview" title={formatCommandPreview(service.executable, service.args)}>
+          {formatCommandPreview(service.executable, service.args)}
+        </code>
+      ),
     },
-  },
-];
+    {
+      id: 'cwd',
+      label: 'Folder',
+      render: (service) => <code>{service.relativeCwd ? displayPath(service.relativeCwd) : '.'}</code>,
+    },
+    {
+      id: 'approval',
+      label: 'Approval',
+      render: (service) => {
+        const meta = approvalStatusMeta[service.approvalStatus];
+        return <StatusIndicator label={meta.label} tone={meta.tone} />;
+      },
+    },
+    {
+      id: 'state',
+      label: 'State',
+      render: (service) => {
+        const badge = formatRunStateBadge(runsByService.get(service.id)?.[0]);
+        return <StatusIndicator label={badge.label} tone={badge.tone} />;
+      },
+    },
+    {
+      id: 'action',
+      label: 'Action',
+      render: (service) => {
+        const latestRun = runsByService.get(service.id)?.[0];
+        const busy = pendingServiceId === service.id || (Boolean(latestRun) && pendingRunId === latestRun?.runId);
+        return (
+          <ServiceLifecycleControl
+            service={service}
+            latestRun={latestRun}
+            supervisorAvailable={supervisorAvailable}
+            busy={busy}
+            compact
+            onStart={onStart}
+            onStop={onStop}
+            onForceStop={onForceStop}
+          />
+        );
+      },
+    },
+  ];
+}
 
 const socketColumns: readonly DataColumn<PortEntry>[] = [
   { id: 'port', label: 'Port', render: ({ row }) => <span className="tabular">Port {row.localPort}</span> },
@@ -240,51 +384,134 @@ function SocketInspector({ entry, owners, onClose }: {
 
 function ServiceInspector({
   service,
+  serviceRuns = [],
+  supervisorAvailable = true,
+  supervisorIssue,
   pending,
+  lifecycleBusy = false,
   feedback,
   error,
+  onStart,
+  onStop,
+  onForceStop,
   onApprove,
   onEdit,
   onDelete,
   onClose,
 }: {
   service: ServiceDefinition;
+  serviceRuns?: readonly ServiceRun[];
+  supervisorAvailable?: boolean;
+  supervisorIssue?: string | null;
   pending?: boolean;
+  lifecycleBusy?: boolean;
   feedback?: string;
   error?: string;
+  onStart?: (serviceId: string) => void;
+  onStop?: (runId: string) => void;
+  onForceStop?: (runId: string) => void;
   onApprove?: (serviceId: string) => void;
   onEdit?: (service: ServiceDefinition) => void;
   onDelete?: (serviceId: string) => void;
   onClose: () => void;
 }) {
   const meta = approvalStatusMeta[service.approvalStatus];
+  const latestRun = serviceRuns[0];
+  const latestBadge = formatRunStateBadge(latestRun);
+  const activeRun = Boolean(latestRun && isActiveRunState(latestRun.state));
   const hasRootMismatch = service.manifestSource === 'package.json' && service.relativeCwd !== '';
   const canDirectApprove = service.approvalStatus !== 'approved' && !hasRootMismatch;
+  const controlsDisabled = Boolean(pending || lifecycleBusy);
+  const latestReason = latestRun ? formatOutcomeReason(latestRun.outcomeReason) : null;
   return (
     <InspectorPane label={'Service details for ' + displayPath(service.name)} onClose={onClose}>
       <div className="service-inspector-header">
         <h2>{displayPath(service.name)}</h2>
         <p className="muted">{displayPath(service.projectName)}</p>
-        <StatusIndicator label={meta.label} tone={meta.tone} />
+        <div className="service-inspector-badges">
+          <StatusIndicator label={meta.label} tone={meta.tone} />
+          <StatusIndicator label={latestBadge.label} tone={latestBadge.tone} />
+        </div>
       </div>
 
       <div className="service-inspector-actions">
+        <ServiceLifecycleControl
+          service={service}
+          latestRun={latestRun}
+          supervisorAvailable={supervisorAvailable}
+          busy={controlsDisabled}
+          primary={service.approvalStatus === 'approved'}
+          onStart={onStart}
+          onStop={onStop}
+          onForceStop={onForceStop}
+        />
         {canDirectApprove && (
-          <button type="button" className="button primary-button" disabled={pending}
+          <button type="button" className="button primary-button" disabled={controlsDisabled || activeRun}
             onClick={() => onApprove?.(service.id)}>Review &amp; approve</button>
         )}
         <button type="button" className={hasRootMismatch ? 'button primary-button' : 'button secondary-button'}
-          disabled={pending} onClick={() => onEdit?.(service)}>
+          disabled={controlsDisabled || activeRun}
+          title={activeRun ? 'Stop the active service run before editing.' : undefined}
+          onClick={() => onEdit?.(service)}>
           {hasRootMismatch ? 'Edit to resolve' : 'Edit'}
         </button>
-        <button type="button" className="button secondary-button service-delete-button" disabled={pending}
+        <button type="button" className="button secondary-button service-delete-button"
+          disabled={controlsDisabled || activeRun}
+          title={activeRun ? 'Stop the active service run before deleting.' : undefined}
           onClick={() => onDelete?.(service.id)}>
           <Trash2 size={14} aria-hidden="true" />Delete
         </button>
       </div>
 
+      {activeRun && (
+        <p className="muted" role="status">Stop this service before editing or deleting its definition.</p>
+      )}
+      {!supervisorAvailable && (
+        <div className="service-supervisor-banner">
+          <CapabilityBanner title={supervisorIssue ?? 'Service supervisor is unavailable.'} tone="warning" />
+        </div>
+      )}
+
       {feedback && <p className="service-form-feedback" role="status">{feedback}</p>}
       {error && <p className="service-form-error" role="alert">{error}</p>}
+
+      {latestRun?.state === 'stopping' && (
+        <section className="service-lifecycle-notice" aria-label="Stop status">
+          <h3><OctagonAlert size={14} aria-hidden="true" /> {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
+            ? 'Waiting for process group cleanup'
+            : latestRun.outcomeReason === 'exited_pending_reconciliation'
+            ? 'Reconciling exited service'
+            : latestRun.stopRetryAvailable
+            ? 'Stop signal could not be sent'
+            : latestRun.outcomeReason === 'liveness_uncertain'
+            ? 'Process group liveness uncertain'
+            : latestRun.forceStopAvailable ? 'Graceful stop timed out' : 'Stopping service'}</h3>
+          <p className="selectable">
+            {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
+              ? 'SIGKILL was sent to the process group. Waiting for all owned processes to exit cleanup.'
+              : latestRun.outcomeReason === 'exited_pending_reconciliation'
+              ? 'The process group had already exited before the stop signal could be sent. Waiting for final exit reconciliation.'
+              : latestRun.stopRetryAvailable
+              ? 'DevOS retained supervision of this process group, but the previous stop signal could not be delivered. Use Retry Stop to send SIGTERM and start the 5-second graceful stop deadline.'
+              : latestRun.outcomeReason === 'liveness_uncertain'
+              ? (latestRun.forceStopAvailable
+                ? 'Process group liveness could not be verified and the graceful stop deadline has elapsed. DevOS kept supervision active; use Force stop to send SIGKILL if needed.'
+                : 'Process group liveness could not be verified. DevOS kept supervision active while waiting for the 5-second graceful stop deadline.')
+              : latestRun.forceStopAvailable
+              ? 'The service did not exit after the 5-second graceful stop timeout. Use Force stop to confirm sending SIGKILL to its process group.'
+              : 'Waiting for the service process group to exit after SIGTERM…'}
+          </p>
+        </section>
+      )}
+
+      {latestRun?.escapedDescendantsWarning && (
+        <section className="service-drift-box" aria-label="Escaped descendants warning">
+          <h3><ShieldAlert size={14} aria-hidden="true" /> Escaped descendants detected</h3>
+          <p className="selectable">
+            One or more child processes left this service’s process group (for example via setsid) and may still be running outside DevOS supervision.
+          </p>
+        </section>
+      )}
 
       {service.approvalStatus === 'scriptChanged' && service.scriptDrift && (
         <section className="service-drift-box" aria-label="Script change detected">
@@ -321,6 +548,36 @@ function ServiceInspector({
       <dl className="socket-details tabular">
         <dt>Approval</dt>
         <dd>{meta.label} · <SampleTime time={service.approvedAt} /></dd>
+        {latestRun && (
+          <>
+            <dt>Run state</dt>
+            <dd>{latestBadge.label} · <SampleTime time={latestRun.startedAt} /></dd>
+            {latestRun.endedAt && (
+              <>
+                <dt>Run ended</dt>
+                <dd><SampleTime time={latestRun.endedAt} /></dd>
+              </>
+            )}
+            {latestRun.exitCode !== null && (
+              <>
+                <dt>Exit code</dt>
+                <dd>{latestRun.exitCode}</dd>
+              </>
+            )}
+            {latestRun.signal !== null && (
+              <>
+                <dt>Signal</dt>
+                <dd>{latestRun.signal}</dd>
+              </>
+            )}
+            {latestReason && (
+              <>
+                <dt>Outcome</dt>
+                <dd className="selectable">{latestReason}</dd>
+              </>
+            )}
+          </>
+        )}
         <dt>Resolved executable</dt>
         <dd className="selectable">{service.resolvedExecutable ? displayPath(service.resolvedExecutable) : 'Unavailable'}</dd>
         <dt>Executable</dt>
@@ -346,6 +603,36 @@ function ServiceInspector({
         <div className="service-env-names selectable">
           <code>{service.envPreview.passedNames.length ? service.envPreview.passedNames.join(', ') : '(none)'}</code>
         </div>
+      </section>
+
+      <section className="service-env-section" aria-label="Recent runs">
+        <h3>Recent runs</h3>
+        {serviceRuns.length === 0 ? (
+          <p className="muted">No runs recorded yet.</p>
+        ) : (
+          <ul className="service-runs-list tabular">
+            {serviceRuns.map((run) => {
+              const badge = formatRunStateBadge(run);
+              const reason = formatOutcomeReason(run.outcomeReason);
+              return (
+                <li className="service-run-item" key={run.runId}>
+                  <div className="service-run-head">
+                    <code className="selectable">{run.runId.slice(0, 8)}</code>
+                    <StatusIndicator label={badge.label} tone={badge.tone} />
+                  </div>
+                  <div className="service-run-meta muted">
+                    <span>Started <SampleTime time={run.startedAt} /></span>
+                    {run.endedAt && <span>Ended <SampleTime time={run.endedAt} /></span>}
+                    {run.exitCode !== null && <span>Exit {run.exitCode}</span>}
+                    {run.signal !== null && <span>Signal {run.signal}</span>}
+                    {reason && <span className="selectable">{reason}</span>}
+                    {run.escapedDescendantsWarning && <span>Escaped descendants detected</span>}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
     </InspectorPane>
   );
@@ -677,6 +964,7 @@ export function ServicesScreen({
   search = '',
   onSearch,
   services,
+  runs,
   projectChoices = noProjects,
   selectedFormProjectId,
   onSelectFormProject,
@@ -689,6 +977,9 @@ export function ServicesScreen({
   onUpdateService,
   onApproveService,
   onDeleteService,
+  onStartService,
+  onStopService,
+  onForceStopService,
   onClearFeedback,
 }: {
   endpoints: Feed<ListenerSnapshot>;
@@ -699,6 +990,7 @@ export function ServicesScreen({
   search?: string;
   onSearch?: (value: string) => void;
   services?: ServicesFeedState;
+  runs?: ServiceRunsState;
   projectChoices?: readonly Project[];
   selectedFormProjectId?: string;
   onSelectFormProject?: (projectId: string) => void;
@@ -711,6 +1003,9 @@ export function ServicesScreen({
   onUpdateService?: (input: UpdateServiceInput) => Promise<ServiceMutationResult>;
   onApproveService?: (serviceId: string) => Promise<ServiceMutationResult>;
   onDeleteService?: (serviceId: string) => Promise<ServiceDeleteResult>;
+  onStartService?: (serviceId: string) => Promise<ServiceRun>;
+  onStopService?: (runId: string) => Promise<ServiceRun>;
+  onForceStopService?: (runId: string) => Promise<ForceStopResult>;
   onClearFeedback?: () => void;
 }) {
   const [mode, setMode] = useState<ServicesInspectorMode | null | undefined>(initialMode);
@@ -720,6 +1015,21 @@ export function ServicesScreen({
   const returnFocusToAdd = useRef(false);
 
   const ownedServices = services?.data;
+  const supervisorAvailable = runs?.data?.supervisorAvailable ?? true;
+  const supervisorIssue = runs?.data?.supervisorIssue ?? null;
+  const runsByService = useMemo(() => groupRunsByService(runs?.data?.runs), [runs?.data?.runs]);
+  const serviceColumns = useMemo(
+    () => buildServiceColumns({
+      runsByService,
+      supervisorAvailable,
+      pendingServiceId: runs?.pendingServiceId,
+      pendingRunId: runs?.pendingRunId,
+      onStart: (serviceId) => { void onStartService?.(serviceId); },
+      onStop: (runId) => { void onStopService?.(runId); },
+      onForceStop: (runId) => { void onForceStopService?.(runId); },
+    }),
+    [onForceStopService, onStartService, onStopService, runs?.pendingRunId, runs?.pendingServiceId, runsByService, supervisorAvailable],
+  );
   const query = search.trim();
   const port = Number(query);
   const valid = /^\d+$/.test(query) && port >= 1 && port <= 65_535;
@@ -864,9 +1174,19 @@ export function ServicesScreen({
   ) : activeMode?.kind === 'service' && selectedService ? (
     <ServiceInspector
       service={selectedService}
+      serviceRuns={runsByService.get(selectedService.id)}
+      supervisorAvailable={supervisorAvailable}
+      supervisorIssue={supervisorIssue}
       pending={mutationPending}
+      lifecycleBusy={Boolean(
+        runs?.pendingServiceId === selectedService.id ||
+        (runs?.pendingRunId && runsByService.get(selectedService.id)?.[0]?.runId === runs.pendingRunId),
+      )}
       feedback={mutationFeedback}
       error={mutationError}
+      onStart={(serviceId) => { void onStartService?.(serviceId); }}
+      onStop={(runId) => { void onStopService?.(runId); }}
+      onForceStop={(runId) => { void onForceStopService?.(runId); }}
       onApprove={(serviceId) => { void onApproveService?.(serviceId); }}
       onEdit={(service) => {
         onClearFeedback?.();
@@ -935,6 +1255,20 @@ export function ServicesScreen({
               {services && (
                 <details className="services-group services-owned-group" open>
                   <summary>Owned services <span className="muted tabular">({ownedServices?.length ?? 0})</span></summary>
+                  {!supervisorAvailable && (
+                    <div className="service-supervisor-banner">
+                      <CapabilityBanner title={supervisorIssue ?? 'Service supervisor is unavailable.'} tone="warning" />
+                    </div>
+                  )}
+                  {runs?.error && (
+                    <p className="services-empty service-form-error" role="alert">{runs.error}</p>
+                  )}
+                  {!(activeMode?.kind === 'service' && selectedService) && !(activeMode?.kind === 'create' || (activeMode?.kind === 'edit' && selectedService)) && (
+                    <>
+                      {mutationFeedback && <p className="services-empty service-form-feedback" role="status">{mutationFeedback}</p>}
+                      {mutationError && <p className="services-empty service-form-error" role="alert">{mutationError}</p>}
+                    </>
+                  )}
                   {services.isPending && !ownedServices ? (
                     <p className="services-empty muted" role="status">Loading service definitions…</p>
                   ) : services.error && !ownedServices ? (
@@ -984,8 +1318,22 @@ export function ServicesPage() {
 
   const client = useQueryClient();
   const monitor = useListenerMonitor();
+  const [runsMonitor] = useState(() => new ServiceRunsMonitor(client));
+  useEffect(() => observeWindowAttention(runsMonitor.setAttention), [runsMonitor]);
+
   const registry = useQuery(workspaceProjects);
   const serviceDefs = useQuery(serviceDefinitionsQuery);
+  const runsQuery = useQuery<ServiceRunList>({
+    queryKey: serviceRunsQuery.queryKey,
+    queryFn: skipToken,
+    gcTime: Infinity,
+  });
+  const runsStatus = useQuery<ServiceRunsStatus>({
+    queryKey: serviceRunsStatusKey,
+    queryFn: skipToken,
+    initialData: emptyServiceRunsStatus,
+    gcTime: Infinity,
+  });
 
   const availableProjects = useMemo(
     () => (registry.data?.projects ?? []).filter((project) => project.rootState === 'available'),
@@ -1077,17 +1425,82 @@ export function ServicesPage() {
       }
       setFeedback('Service definition deleted.');
       await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
+      await runsMonitor.refresh();
     },
     onError: (err) => setErrorMessage(err.message),
+  });
+
+  const startMutation = useMutation(
+    startServiceMutationOptions(client, runsMonitor, {
+      onMutate: () => {
+        setFeedback(undefined);
+        setErrorMessage(undefined);
+      },
+      onSuccess: (run) => {
+        setFeedback(run.state === 'running' ? 'Service started.' : 'Service start requested.');
+      },
+      onError: (err) => {
+        setErrorMessage(err.message);
+      },
+    }),
+  );
+
+  const stopMutation = useMutation<ServiceRun, IpcError, string>({
+    networkMode: 'always',
+    retry: false,
+    mutationFn: stopService,
+    onMutate: () => {
+      setFeedback(undefined);
+      setErrorMessage(undefined);
+    },
+    onSuccess: (run) => {
+      upsertServiceRun(client, run);
+      if (run.state === 'stopping' && run.forceStopAvailable) {
+        setFeedback('Graceful stop timed out after 5 seconds. Force stop is available.');
+      } else if (run.state === 'stopping' && run.outcomeReason === 'exited_pending_reconciliation') {
+        setFeedback('The service had already exited; finalizing exit status.');
+      } else if (run.state === 'stopping') {
+        setFeedback('Stop requested.');
+      } else if (run.outcomeReason === 'stopped') {
+        setFeedback('Service stopped.');
+      } else {
+        setFeedback('The service had already exited.');
+      }
+    },
+    onError: (err) => {
+      setErrorMessage(err.message);
+      void refreshServiceRuns(client, runsMonitor);
+    },
+  });
+
+  const forceStopMutation = useMutation<ForceStopResult, IpcError, string>({
+    networkMode: 'always',
+    retry: false,
+    mutationFn: forceStopService,
+    onMutate: () => {
+      setFeedback(undefined);
+      setErrorMessage(undefined);
+    },
+    onSuccess: (result) => {
+      if (result.outcome !== 'cancelled') {
+        upsertServiceRun(client, result.run);
+      }
+      setFeedback(formatForceStopFeedback(result));
+    },
+    onError: (err) => {
+      setErrorMessage(err.message);
+      void refreshServiceRuns(client, runsMonitor);
+    },
   });
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
       monitor.refresh(),
+      runsMonitor.refresh(),
       serviceDefs.refetch(),
       registry.refetch(),
     ]);
-  }, [monitor, registry, serviceDefs]);
+  }, [monitor, registry, runsMonitor, serviceDefs]);
 
   const mutationPending =
     createMutation.isPending ||
@@ -1110,6 +1523,16 @@ export function ServicesPage() {
         error: serviceDefs.error?.message,
         onRetry: () => { void serviceDefs.refetch(); },
       }}
+      runs={{
+        data: runsQuery.data,
+        error: runsStatus.data?.failure?.message,
+        pendingServiceId: startMutation.isPending ? startMutation.variables : undefined,
+        pendingRunId: stopMutation.isPending
+          ? stopMutation.variables
+          : forceStopMutation.isPending
+            ? forceStopMutation.variables
+            : undefined,
+      }}
       projectChoices={availableProjects}
       selectedFormProjectId={activeProjectId}
       onSelectFormProject={setSelectedProjectId}
@@ -1125,6 +1548,9 @@ export function ServicesPage() {
       onUpdateService={(input) => updateMutation.mutateAsync(input)}
       onApproveService={(id) => approveMutation.mutateAsync(id)}
       onDeleteService={(id) => deleteMutation.mutateAsync(id)}
+      onStartService={(id) => startMutation.mutateAsync(id)}
+      onStopService={(runId) => stopMutation.mutateAsync(runId)}
+      onForceStopService={(runId) => forceStopMutation.mutateAsync(runId)}
       onClearFeedback={() => {
         setFeedback(undefined);
         setErrorMessage(undefined);

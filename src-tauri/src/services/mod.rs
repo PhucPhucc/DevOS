@@ -1,0 +1,2428 @@
+pub mod pidfd;
+pub mod shim;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, Write},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use rustix::{
+    fs::{FlockOperation, Mode, OFlags, flock, open},
+    io::Errno,
+};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use tokio::{
+    process::Command,
+    sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch},
+};
+use uuid::Uuid;
+
+use self::{
+    pidfd::{
+        GroupInspection, GroupLiveness, PidFd, check_process_group_liveness,
+        poll_pidfd_until_exit_or_cancel, read_exact_with_deadline, read_exact_with_timeout,
+        read_leader_stat, scan_proc_group, write_all_with_deadline,
+    },
+    shim::{
+        SHIM_ARGUMENT, SHIM_CWD_FD, SHIM_ENV_FD, SHIM_FIRST_CLOSED_FD, SHIM_GATE_FD, SHIM_PID_FD,
+        SHIM_STATUS_FD, STATUS_FRAME_LEN, TAG_EXEC_ERR, TAG_EXEC_OK, TAG_LEADER_EXITED,
+        TAG_LEADER_SIGNALED, decode_status_frame, encode_env_payload,
+    },
+};
+use crate::repositories::{
+    projects::Probe,
+    services::{ServiceError, ServiceRepository, env::ExecutionEnv},
+    settings::storage_path::{ensure_storage_dir, validate_file},
+};
+
+const DEFAULT_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_LEADER_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const FORCE_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const PENDING_RECONCILIATION_WAIT: Duration = Duration::from_millis(150);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const RECENT_RUNS_LIMIT: i64 = 50;
+const TERMINAL_WRITE_RETRIES: usize = 3;
+const TERMINAL_WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceRunState {
+    Starting,
+    Running,
+    Stopping,
+    Exited,
+    Failed,
+    Unknown,
+}
+
+impl ServiceRunState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Exited => "exited",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn from_db(raw: &str) -> Self {
+        match raw {
+            "starting" => Self::Starting,
+            "running" => Self::Running,
+            "stopping" => Self::Stopping,
+            "exited" => Self::Exited,
+            "failed" => Self::Failed,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Stopping)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRunDto {
+    pub run_id: String,
+    pub service_id: String,
+    pub state: ServiceRunState,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub outcome_reason: Option<String>,
+    pub force_stop_available: bool,
+    pub stop_retry_available: bool,
+    pub escaped_descendants_warning: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRunList {
+    pub runs: Vec<ServiceRunDto>,
+    pub supervisor_available: bool,
+    pub supervisor_issue: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum ForceStopResult {
+    Forced { run: ServiceRunDto },
+    SignalSent { run: ServiceRunDto },
+    AlreadyExited { run: ServiceRunDto },
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForceStopTarget {
+    pub run_id: String,
+    pub service_id: String,
+    pub service_name: String,
+    pub project_name: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SupervisorError {
+    #[error("service supervisor is unavailable")]
+    Unavailable,
+    #[error("DevOS is shutting down; service start is unavailable")]
+    ShuttingDown,
+    #[error("service is already running")]
+    ServiceAlreadyRunning,
+    #[error("service run is not active")]
+    ServiceNotRunning,
+    #[error("service run was not found")]
+    RunNotFound,
+    #[error("service has an active run")]
+    ServiceRunning,
+    #[error("service process failed to spawn")]
+    SpawnFailed,
+    #[error("service process failed to stop")]
+    StopFailed,
+    #[error("force stop is only available after graceful stop times out")]
+    ForceStopNotReady,
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+    #[error("supervisor database operation failed")]
+    Database(#[from] sqlx::Error),
+}
+
+pub struct ServiceLifecycleGuard {
+    _guard: OwnedMutexGuard<()>,
+}
+
+#[derive(Default)]
+struct ShutdownState {
+    shutting_down: bool,
+    in_flight_starts: usize,
+}
+
+struct StartAdmissionGuard {
+    inner: Arc<SupervisorInner>,
+}
+
+impl Drop for StartAdmissionGuard {
+    fn drop(&mut self) {
+        let notify = {
+            let mut state = self.inner.shutdown_state.lock().unwrap();
+            state.in_flight_starts = state.in_flight_starts.saturating_sub(1);
+            state.in_flight_starts == 0
+        };
+        if notify {
+            self.inner.shutdown_notify.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestHold {
+    entered: Notify,
+    entered_flag: std::sync::atomic::AtomicBool,
+    release: Notify,
+    released_flag: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl TestHold {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Notify::new(),
+            entered_flag: std::sync::atomic::AtomicBool::new(false),
+            release: Notify::new(),
+            released_flag: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    async fn enter_and_wait(&self) {
+        self.entered_flag.store(true, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        while !self.released_flag.load(Ordering::SeqCst) {
+            self.release.notified().await;
+        }
+    }
+
+    pub(crate) async fn wait_until_entered(&self) {
+        while !self.entered_flag.load(Ordering::SeqCst) {
+            self.entered.notified().await;
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        self.released_flag.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+#[derive(Clone)]
+pub struct ServiceSupervisor {
+    inner: Arc<SupervisorInner>,
+}
+
+struct SupervisorInner {
+    pool: SqlitePool,
+    available: bool,
+    issue: Option<String>,
+    _profile_lock: Option<OwnedFd>,
+    stop_grace_timeout: Duration,
+    probe: Probe,
+    project_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    service_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    runs: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<RunRecord>>>>>,
+    unflushed_terminal_runs: StdMutex<HashMap<String, ServiceRunDto>>,
+    escaped_warnings: StdMutex<HashSet<String>>,
+    eligible_force_stop_runs: StdMutex<HashSet<(String, String)>>,
+    active_run_count: AtomicUsize,
+    shutdown_state: StdMutex<ShutdownState>,
+    shutdown_notify: Arc<Notify>,
+    shim_executable: StdMutex<PathBuf>,
+    handshake_timeout: StdMutex<Duration>,
+    #[cfg(test)]
+    test_last_shim_pid: AtomicUsize,
+    #[cfg(test)]
+    test_fail_post_spawn: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_liveness_override: StdMutex<Option<GroupLiveness>>,
+    #[cfg(test)]
+    test_proc_root: StdMutex<Option<PathBuf>>,
+    #[cfg(test)]
+    test_signal_error: StdMutex<Option<(libc::c_int, i32)>>,
+    #[cfg(test)]
+    test_prepare_hold: StdMutex<Option<Arc<TestHold>>>,
+    #[cfg(test)]
+    test_starting_hold: StdMutex<Option<Arc<TestHold>>>,
+    #[cfg(test)]
+    test_post_exec_db_hold: StdMutex<Option<Arc<TestHold>>>,
+    #[cfg(test)]
+    test_fail_post_exec_db: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_terminal_remove_hold: StdMutex<Option<Arc<TestHold>>>,
+    #[cfg(test)]
+    test_sigterm_sends: AtomicUsize,
+    #[cfg(test)]
+    test_sigkill_sends: AtomicUsize,
+}
+
+impl SupervisorInner {
+    fn proc_root(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(root) = self.test_proc_root.lock().unwrap().as_ref() {
+            return root.clone();
+        }
+        PathBuf::from("/proc")
+    }
+}
+
+struct RunRecord {
+    run_id: String,
+    service_id: String,
+    service_name: String,
+    project_name: String,
+    state: ServiceRunState,
+    started_at: String,
+    ended_at: Option<String>,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+    outcome_reason: Option<String>,
+    graceful_stop_deadline: Option<tokio::time::Instant>,
+    escaped_descendants_warning: bool,
+    pending_stop: bool,
+    sigterm_sent: bool,
+    stop_signal_failed: bool,
+    force_stopped: bool,
+    exited_pending_reconciliation: bool,
+    leader_pid: Option<u32>,
+    leader_starttime: Option<u64>,
+    pidfd: Option<Arc<PidFd>>,
+    observed_group_pids: HashSet<u32>,
+    cancel_monitor_write: Option<OwnedFd>,
+    sigterm_tx: watch::Sender<u64>,
+    sigterm_rx: watch::Receiver<u64>,
+    done_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+impl RunRecord {
+    fn notify_sigterm_progress(&self) {
+        self.sigterm_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn is_force_stop_ready(&self, now: tokio::time::Instant) -> bool {
+        self.state == ServiceRunState::Stopping
+            && !self.force_stopped
+            && !self.exited_pending_reconciliation
+            && self
+                .graceful_stop_deadline
+                .is_some_and(|deadline| now >= deadline)
+    }
+
+    fn is_stop_retry_available(&self) -> bool {
+        self.state == ServiceRunState::Stopping
+            && self.stop_signal_failed
+            && !self.sigterm_sent
+            && !self.force_stopped
+            && !self.exited_pending_reconciliation
+            && self.graceful_stop_deadline.is_none()
+            && self.pidfd.is_some()
+    }
+
+    fn to_dto(&self) -> ServiceRunDto {
+        let now = tokio::time::Instant::now();
+        ServiceRunDto {
+            run_id: self.run_id.clone(),
+            service_id: self.service_id.clone(),
+            state: self.state,
+            started_at: self.started_at.clone(),
+            ended_at: self.ended_at.clone(),
+            exit_code: self.exit_code,
+            signal: self.signal.clone(),
+            outcome_reason: self.outcome_reason.clone(),
+            force_stop_available: self.is_force_stop_ready(now),
+            stop_retry_available: self.is_stop_retry_available(),
+            escaped_descendants_warning: self.escaped_descendants_warning,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredRunRow {
+    id: String,
+    service_id: String,
+    state: String,
+    started_at: String,
+    ended_at: Option<String>,
+    exit_code: Option<i64>,
+    signal: Option<String>,
+    outcome_reason: Option<String>,
+}
+
+enum HandshakeOutcome {
+    ExecOk {
+        leader_pid: u32,
+        pidfd: Arc<PidFd>,
+        leader_starttime: u64,
+        status_read: OwnedFd,
+    },
+    FailedBeforeExec,
+    FailedAfterRelease {
+        leader_pid: u32,
+        pidfd: Arc<PidFd>,
+        leader_starttime: u64,
+    },
+}
+
+enum LeaderExit {
+    Exited(i32),
+    Signaled(i32),
+    Missing,
+}
+
+struct MonitorTarget {
+    status_read: Option<OwnedFd>,
+    pidfd: Arc<PidFd>,
+    cancel_read: OwnedFd,
+    leader_pid: u32,
+    leader_starttime: u64,
+}
+
+enum LockOutcome {
+    Acquired(OwnedFd),
+    HeldByOther,
+    Failed,
+}
+
+impl ServiceSupervisor {
+    pub async fn open(app_data_dir: &Path, pool: SqlitePool) -> Self {
+        Self::open_with_options(
+            app_data_dir,
+            pool,
+            DEFAULT_STOP_GRACE_TIMEOUT,
+            Probe::Linux,
+            default_shim_executable(),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn open_with_shim_executable(
+        app_data_dir: &Path,
+        pool: SqlitePool,
+        shim_executable: PathBuf,
+    ) -> Self {
+        Self::open_with_options(
+            app_data_dir,
+            pool,
+            DEFAULT_STOP_GRACE_TIMEOUT,
+            Probe::Linux,
+            shim_executable,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_for_test(
+        app_data_dir: &Path,
+        pool: SqlitePool,
+        stop_grace_timeout: Duration,
+        probe: Probe,
+    ) -> Self {
+        Self::open_with_options(
+            app_data_dir,
+            pool,
+            stop_grace_timeout,
+            probe,
+            default_shim_executable(),
+        )
+        .await
+    }
+
+    async fn open_with_options(
+        app_data_dir: &Path,
+        pool: SqlitePool,
+        stop_grace_timeout: Duration,
+        probe: Probe,
+        shim_executable: PathBuf,
+    ) -> Self {
+        let dir = app_data_dir.to_owned();
+        let lock_result = tauri::async_runtime::spawn_blocking(move || acquire_profile_lock(&dir))
+            .await
+            .unwrap_or(LockOutcome::Failed);
+
+        let (available, issue, profile_lock) = match lock_result {
+            LockOutcome::Acquired(fd) => {
+                match sqlx::query(
+                    "UPDATE service_runs
+                     SET state = 'unknown',
+                         ended_at = COALESCE(ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                         outcome_reason = COALESCE(outcome_reason, 'app_restarted')
+                     WHERE state IN ('starting', 'running', 'stopping')",
+                )
+                .execute(&pool)
+                .await
+                {
+                    Ok(_) => (true, None, Some(fd)),
+                    Err(err) => (
+                        false,
+                        Some(format!(
+                            "DevOS could not reconcile previous service runs in storage ({err})."
+                        )),
+                        None,
+                    ),
+                }
+            }
+            LockOutcome::HeldByOther => (
+                false,
+                Some("Another DevOS instance owns this profile.".to_owned()),
+                None,
+            ),
+            LockOutcome::Failed => (
+                false,
+                Some("DevOS could not acquire the service supervisor lock.".to_owned()),
+                None,
+            ),
+        };
+
+        let inner = Arc::new(SupervisorInner {
+            pool,
+            available,
+            issue,
+            _profile_lock: profile_lock,
+            stop_grace_timeout,
+            probe,
+            project_locks: StdMutex::new(HashMap::new()),
+            service_locks: StdMutex::new(HashMap::new()),
+            runs: Arc::new(AsyncMutex::new(HashMap::new())),
+            unflushed_terminal_runs: StdMutex::new(HashMap::new()),
+            escaped_warnings: StdMutex::new(HashSet::new()),
+            eligible_force_stop_runs: StdMutex::new(HashSet::new()),
+            active_run_count: AtomicUsize::new(0),
+            shutdown_state: StdMutex::new(ShutdownState::default()),
+            shutdown_notify: Arc::new(Notify::new()),
+            shim_executable: StdMutex::new(shim_executable),
+            handshake_timeout: StdMutex::new(DEFAULT_HANDSHAKE_TIMEOUT),
+            #[cfg(test)]
+            test_last_shim_pid: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_fail_post_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_liveness_override: StdMutex::new(None),
+            #[cfg(test)]
+            test_proc_root: StdMutex::new(None),
+            #[cfg(test)]
+            test_signal_error: StdMutex::new(None),
+            #[cfg(test)]
+            test_prepare_hold: StdMutex::new(None),
+            #[cfg(test)]
+            test_starting_hold: StdMutex::new(None),
+            #[cfg(test)]
+            test_post_exec_db_hold: StdMutex::new(None),
+            #[cfg(test)]
+            test_fail_post_exec_db: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_terminal_remove_hold: StdMutex::new(None),
+            #[cfg(test)]
+            test_sigterm_sends: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_sigkill_sends: AtomicUsize::new(0),
+        });
+
+        Self { inner }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.inner.available
+    }
+
+    pub fn issue(&self) -> Option<&str> {
+        self.inner.issue.as_deref()
+    }
+
+    pub fn ensure_profile_owner(&self) -> Result<(), SupervisorError> {
+        if !self.inner.available {
+            return Err(SupervisorError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub fn active_run_count(&self) -> usize {
+        self.inner.active_run_count.load(Ordering::SeqCst)
+    }
+
+    pub fn has_active_runs(&self) -> bool {
+        self.active_run_count() > 0
+    }
+
+    pub async fn acquire_project_mutation_guard(
+        &self,
+        project_id: Uuid,
+    ) -> Result<ServiceLifecycleGuard, SupervisorError> {
+        self.ensure_profile_owner()?;
+        let project_lock = self.project_lock(&project_id.to_string());
+        let guard = project_lock.lock_owned().await;
+        Ok(ServiceLifecycleGuard { _guard: guard })
+    }
+
+    pub async fn acquire_service_mutation_guard(
+        &self,
+        service_id: Uuid,
+    ) -> Result<ServiceLifecycleGuard, SupervisorError> {
+        self.ensure_profile_owner()?;
+        let service_id_str = service_id.to_string();
+        let service_lock = self.service_lock(&service_id_str);
+        let guard = service_lock.lock_owned().await;
+        if self.has_active_run_for_service(&service_id_str).await {
+            return Err(SupervisorError::ServiceRunning);
+        }
+        Ok(ServiceLifecycleGuard { _guard: guard })
+    }
+
+    pub async fn acquire_project_removal_guards(
+        &self,
+        service_ids: &[Uuid],
+    ) -> Result<Vec<ServiceLifecycleGuard>, SupervisorError> {
+        self.ensure_profile_owner()?;
+        let mut sorted: Vec<String> = service_ids.iter().map(Uuid::to_string).collect();
+        sorted.sort();
+        sorted.dedup();
+
+        let mut guards = Vec::with_capacity(sorted.len());
+        for service_id_str in sorted {
+            let service_lock = self.service_lock(&service_id_str);
+            let guard = service_lock.lock_owned().await;
+            if self.has_active_run_for_service(&service_id_str).await {
+                return Err(SupervisorError::ServiceRunning);
+            }
+            guards.push(ServiceLifecycleGuard { _guard: guard });
+        }
+        Ok(guards)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_post_spawn_for_test(&self, fail: bool) {
+        self.inner
+            .test_fail_post_spawn
+            .store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_liveness_override_for_test(&self, liveness: Option<GroupLiveness>) {
+        *self.inner.test_liveness_override.lock().unwrap() = liveness;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proc_root_for_test(&self, proc_root: Option<PathBuf>) {
+        *self.inner.test_proc_root.lock().unwrap() = proc_root;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_signal_error_for_test(&self, err: Option<(libc::c_int, i32)>) {
+        *self.inner.test_signal_error.lock().unwrap() = err;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prepare_hold_for_test(&self, hold: Option<Arc<TestHold>>) {
+        *self.inner.test_prepare_hold.lock().unwrap() = hold;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_starting_hold_for_test(&self, hold: Option<Arc<TestHold>>) {
+        *self.inner.test_starting_hold.lock().unwrap() = hold;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_post_exec_db_hold_for_test(&self, hold: Option<Arc<TestHold>>) {
+        *self.inner.test_post_exec_db_hold.lock().unwrap() = hold;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_post_exec_db_for_test(&self, fail: bool) {
+        self.inner
+            .test_fail_post_exec_db
+            .store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_terminal_remove_hold_for_test(&self, hold: Option<Arc<TestHold>>) {
+        *self.inner.test_terminal_remove_hold.lock().unwrap() = hold;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sigterm_sends_for_test(&self) -> usize {
+        self.inner.test_sigterm_sends.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sigkill_sends_for_test(&self) -> usize {
+        self.inner.test_sigkill_sends.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_shim_executable_for_test(&self, path: PathBuf) {
+        *self.inner.shim_executable.lock().unwrap() = path;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_handshake_timeout_for_test(&self, timeout: Duration) {
+        *self.inner.handshake_timeout.lock().unwrap() = timeout;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_shim_pid_for_test(&self) -> u32 {
+        self.inner.test_last_shim_pid.load(Ordering::SeqCst) as u32
+    }
+
+    pub async fn begin_close_check(&self) -> bool {
+        loop {
+            let notified = self.inner.shutdown_notify.notified();
+            {
+                let mut state = self.inner.shutdown_state.lock().unwrap();
+                state.shutting_down = true;
+                if state.in_flight_starts == 0 {
+                    break;
+                }
+            }
+            notified.await;
+        }
+        self.has_active_runs()
+    }
+
+    pub fn reopen_start_admission(&self) {
+        let mut state = self.inner.shutdown_state.lock().unwrap();
+        state.shutting_down = false;
+    }
+
+    fn acquire_start_admission(&self) -> Result<StartAdmissionGuard, SupervisorError> {
+        self.ensure_profile_owner()?;
+        let mut state = self.inner.shutdown_state.lock().unwrap();
+        if state.shutting_down {
+            return Err(SupervisorError::ShuttingDown);
+        }
+        state.in_flight_starts += 1;
+        Ok(StartAdmissionGuard {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    pub async fn start_service(&self, service_id: Uuid) -> Result<ServiceRunDto, SupervisorError> {
+        self.start_service_with_env(service_id, ExecutionEnv::from_process())
+            .await
+    }
+
+    pub async fn start_service_with_env(
+        &self,
+        service_id: Uuid,
+        exec_env: ExecutionEnv,
+    ) -> Result<ServiceRunDto, SupervisorError> {
+        let _admission = self.acquire_start_admission()?;
+
+        #[cfg(test)]
+        let prepare_hold = self.inner.test_prepare_hold.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hold) = prepare_hold {
+            hold.enter_and_wait().await;
+        }
+
+        let service_repo =
+            ServiceRepository::with_probe(&self.inner.pool, self.inner.probe.clone());
+        let project_id = service_repo.project_id_for_service(service_id).await?;
+        let project_lock = self.project_lock(&project_id.to_string());
+        let _project_guard = project_lock.lock().await;
+
+        let service_id_str = service_id.to_string();
+        let service_lock = self.service_lock(&service_id_str);
+        let _svc_guard = service_lock.lock().await;
+
+        if self.has_active_run_for_service(&service_id_str).await {
+            return Err(SupervisorError::ServiceAlreadyRunning);
+        }
+
+        let spec = service_repo.prepare_launch(service_id, &exec_env).await?;
+
+        if PidFd::verify_kernel_support().is_err() {
+            return Err(SupervisorError::SpawnFailed);
+        }
+        let Ok(env_payload) = encode_env_payload(&spec.env_pairs) else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok((cancel_read, cancel_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok((pid_read, pid_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok((gate_read, gate_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok((status_read, status_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok((env_read, env_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+
+        let run_id = Uuid::new_v4().to_string();
+        let started_at: String = sqlx::query_scalar(
+            "INSERT INTO service_runs (id, service_id, state, started_at)
+             VALUES (?, ?, 'starting', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             RETURNING started_at",
+        )
+        .bind(&run_id)
+        .bind(&service_id_str)
+        .fetch_one(&self.inner.pool)
+        .await?;
+
+        let (done_tx, done_rx) = watch::channel(false);
+        let (sigterm_tx, sigterm_rx) = watch::channel(0u64);
+        let run_record = Arc::new(AsyncMutex::new(RunRecord {
+            run_id: run_id.clone(),
+            service_id: service_id_str.clone(),
+            service_name: spec.service_name.clone(),
+            project_name: spec.project_name.clone(),
+            state: ServiceRunState::Starting,
+            started_at: started_at.clone(),
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            outcome_reason: None,
+            graceful_stop_deadline: None,
+            escaped_descendants_warning: false,
+            pending_stop: false,
+            sigterm_sent: false,
+            stop_signal_failed: false,
+            force_stopped: false,
+            exited_pending_reconciliation: false,
+            leader_pid: None,
+            leader_starttime: None,
+            pidfd: None,
+            observed_group_pids: HashSet::new(),
+            cancel_monitor_write: None,
+            sigterm_tx,
+            sigterm_rx,
+            done_tx,
+            done_rx,
+        }));
+
+        {
+            let mut runs = self.inner.runs.lock().await;
+            runs.insert(run_id.clone(), Arc::clone(&run_record));
+            self.inner.active_run_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        drop(_project_guard);
+
+        #[cfg(test)]
+        let starting_hold = self.inner.test_starting_hold.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hold) = starting_hold {
+            hold.enter_and_wait().await;
+        }
+
+        let shim_executable = self.inner.shim_executable.lock().unwrap().clone();
+        let handshake_timeout = *self.inner.handshake_timeout.lock().unwrap();
+
+        let mut command = Command::new(&shim_executable);
+        command.arg(SHIM_ARGUMENT);
+        command.arg("--");
+        command.arg(&spec.resolved_executable);
+        command.args(&spec.args);
+        command.env_clear();
+        command.current_dir("/");
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::null());
+        command.stderr(Stdio::null());
+        command.kill_on_drop(false);
+        let cwd_raw_fd = spec.cwd_fd.as_raw_fd();
+        let pid_write_raw = pid_write.as_raw_fd();
+        let gate_read_raw = gate_read.as_raw_fd();
+        let status_write_raw = status_write.as_raw_fd();
+        let env_read_raw = env_read.as_raw_fd();
+        // SAFETY: `pre_exec` uses only async-signal-safe syscalls between fork and exec.
+        // Only descriptors `0..=2` (`/dev/null`) and `3..=7` (`SHIM_PID_FD`, `SHIM_GATE_FD`,
+        // `SHIM_STATUS_FD`, `SHIM_CWD_FD`, `SHIM_ENV_FD`) have `FD_CLOEXEC` cleared;
+        // `close_range(8, u32::MAX, CLOSE_RANGE_CLOEXEC)` ensures the kernel closes all app
+        // descriptors (including `supervisor.lock` and SQLite) when `execve` enters the per-run shim.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let min_fd = SHIM_FIRST_CLOSED_FD as libc::c_int;
+                let tmp_pid = libc::fcntl(pid_write_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_pid < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_gate = libc::fcntl(gate_read_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_gate < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_status = libc::fcntl(status_write_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_status < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_cwd = libc::fcntl(cwd_raw_fd, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_cwd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_env = libc::fcntl(env_read_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_env < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_pid, SHIM_PID_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_gate, SHIM_GATE_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_status, SHIM_STATUS_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_cwd, SHIM_CWD_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_env, SHIM_ENV_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::close_range(
+                    SHIM_FIRST_CLOSED_FD,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        #[cfg(test)]
+        let fail_post_spawn = self
+            .inner
+            .test_fail_post_spawn
+            .swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let fail_post_spawn = false;
+
+        let spawn_result = command.spawn();
+        drop(spec.cwd_fd);
+        drop(pid_write);
+        drop(gate_read);
+        drop(status_write);
+        drop(env_read);
+
+        let mut shim_child = match spawn_result {
+            Ok(child) => child,
+            Err(_) => {
+                self.record_spawn_failure(&run_id, &run_record).await;
+                return Err(SupervisorError::SpawnFailed);
+            }
+        };
+
+        let Some(shim_pid) = shim_child.id() else {
+            let _ = shim_child.kill().await;
+            let _ = shim_child.wait().await;
+            self.record_spawn_failure(&run_id, &run_record).await;
+            return Err(SupervisorError::SpawnFailed);
+        };
+        #[cfg(test)]
+        self.inner
+            .test_last_shim_pid
+            .store(shim_pid as usize, Ordering::SeqCst);
+
+        let handshake_outcome = tokio::task::spawn_blocking(move || -> HandshakeOutcome {
+            let handshake_deadline = std::time::Instant::now() + handshake_timeout;
+            let abort_gate = |fd: OwnedFd| {
+                let raw = fd.as_raw_fd();
+                // SAFETY: `fd` is a caller-owned pipe write end; setting `O_NONBLOCK` guarantees
+                // best-effort `b"0"` abort delivery never blocks if the gate reader stalled.
+                unsafe {
+                    let flags = libc::fcntl(raw, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let byte = b"0";
+                    let _ = libc::write(raw, byte.as_ptr().cast(), 1);
+                }
+            };
+
+            if write_all_with_deadline(env_write.as_raw_fd(), &env_payload, handshake_deadline)
+                .is_err()
+            {
+                drop(env_write);
+                abort_gate(gate_write);
+                return HandshakeOutcome::FailedBeforeExec;
+            }
+            drop(env_write);
+
+            let mut handshake_bytes = [0u8; 8];
+            if read_exact_with_deadline(
+                pid_read.as_raw_fd(),
+                &mut handshake_bytes,
+                handshake_deadline,
+            )
+            .is_err()
+            {
+                abort_gate(gate_write);
+                return HandshakeOutcome::FailedBeforeExec;
+            }
+            drop(pid_read);
+
+            let reported_shim_pid = u32::from_ne_bytes([
+                handshake_bytes[0],
+                handshake_bytes[1],
+                handshake_bytes[2],
+                handshake_bytes[3],
+            ]);
+            let leader_pid = u32::from_ne_bytes([
+                handshake_bytes[4],
+                handshake_bytes[5],
+                handshake_bytes[6],
+                handshake_bytes[7],
+            ]);
+            if fail_post_spawn
+                || reported_shim_pid != shim_pid
+                || leader_pid == 0
+                || leader_pid == shim_pid
+            {
+                abort_gate(gate_write);
+                return HandshakeOutcome::FailedBeforeExec;
+            }
+
+            let Ok(pidfd) = PidFd::open(leader_pid) else {
+                abort_gate(gate_write);
+                return HandshakeOutcome::FailedBeforeExec;
+            };
+            let pidfd = Arc::new(pidfd);
+            let Ok(Some(stat)) = read_leader_stat(Path::new("/proc"), leader_pid) else {
+                abort_gate(gate_write);
+                return HandshakeOutcome::FailedBeforeExec;
+            };
+            if stat.ppid != shim_pid
+                || stat.pgrp != leader_pid
+                || pidfd.send_signal_process_group(0).is_err()
+            {
+                abort_gate(gate_write);
+                return HandshakeOutcome::FailedBeforeExec;
+            }
+
+            let mut gate_file = File::from(gate_write);
+            if gate_file.write_all(b"1").is_err() {
+                drop(gate_file);
+                return HandshakeOutcome::FailedBeforeExec;
+            }
+            let flush_ok = gate_file.flush().is_ok();
+            drop(gate_file);
+            if !flush_ok {
+                return HandshakeOutcome::FailedAfterRelease {
+                    leader_pid,
+                    pidfd,
+                    leader_starttime: stat.starttime,
+                };
+            }
+
+            let mut exec_frame = [0u8; STATUS_FRAME_LEN];
+            if read_exact_with_deadline(
+                status_read.as_raw_fd(),
+                &mut exec_frame,
+                handshake_deadline,
+            )
+            .is_err()
+            {
+                return HandshakeOutcome::FailedAfterRelease {
+                    leader_pid,
+                    pidfd,
+                    leader_starttime: stat.starttime,
+                };
+            }
+            let (tag, value, _) = decode_status_frame(&exec_frame);
+            if tag == TAG_EXEC_OK && value == leader_pid as i32 {
+                HandshakeOutcome::ExecOk {
+                    leader_pid,
+                    pidfd,
+                    leader_starttime: stat.starttime,
+                    status_read,
+                }
+            } else if tag == TAG_EXEC_ERR {
+                HandshakeOutcome::FailedBeforeExec
+            } else {
+                HandshakeOutcome::FailedAfterRelease {
+                    leader_pid,
+                    pidfd,
+                    leader_starttime: stat.starttime,
+                }
+            }
+        })
+        .await
+        .unwrap_or(HandshakeOutcome::FailedBeforeExec);
+
+        let (leader_pid, pidfd, leader_starttime, status_read) = match handshake_outcome {
+            HandshakeOutcome::ExecOk {
+                leader_pid,
+                pidfd,
+                leader_starttime,
+                status_read,
+            } => (leader_pid, pidfd, leader_starttime, status_read),
+            HandshakeOutcome::FailedBeforeExec => {
+                let _ = shim_child.kill().await;
+                let _ = shim_child.wait().await;
+                self.record_spawn_failure(&run_id, &run_record).await;
+                return Err(SupervisorError::SpawnFailed);
+            }
+            HandshakeOutcome::FailedAfterRelease {
+                leader_pid,
+                pidfd,
+                leader_starttime,
+            } => {
+                // Keep the per-run subreaper alive so it continues reaping adopted/detached
+                // descendants even when `TAG_EXEC_OK` was lost after releasing the pre-exec gate.
+                tauri::async_runtime::spawn(async move {
+                    let _ = shim_child.wait().await;
+                });
+                let mut done_rx = self
+                    .apply_post_release_sigkill(
+                        &run_id,
+                        &run_record,
+                        &pidfd,
+                        Some((leader_pid, leader_starttime, shim_pid, cancel_write)),
+                        "stop_signal_failed",
+                    )
+                    .await;
+                let inner = Arc::clone(&self.inner);
+                tokio::spawn(monitor_run(
+                    inner,
+                    Arc::clone(&run_record),
+                    MonitorTarget {
+                        status_read: None,
+                        pidfd,
+                        cancel_read,
+                        leader_pid,
+                        leader_starttime,
+                    },
+                ));
+                let _ = tokio::time::timeout(
+                    PENDING_RECONCILIATION_WAIT,
+                    done_rx.wait_for(|&done| done),
+                )
+                .await;
+                return Err(SupervisorError::SpawnFailed);
+            }
+        };
+
+        // Reap the per-run shim independently once all of its direct and adopted children exit,
+        // holding zero references to `SupervisorInner` or `supervisor.lock`.
+        tauri::async_runtime::spawn(async move {
+            let _ = shim_child.wait().await;
+        });
+
+        let pending_stop = {
+            let mut record = run_record.lock().await;
+            record.leader_pid = Some(leader_pid);
+            record.leader_starttime = Some(leader_starttime);
+            record.pidfd = Some(Arc::clone(&pidfd));
+            record.observed_group_pids.extend([leader_pid, shim_pid]);
+            record.cancel_monitor_write = Some(cancel_write);
+            record.pending_stop
+        };
+
+        // Attach `monitor_run` immediately after exec so every error path retains
+        // pidfd supervision and verifies full group exit before dropping ownership.
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(monitor_run(
+            inner,
+            Arc::clone(&run_record),
+            MonitorTarget {
+                status_read: Some(status_read),
+                pidfd: Arc::clone(&pidfd),
+                cancel_read,
+                leader_pid,
+                leader_starttime,
+            },
+        ));
+
+        #[cfg(test)]
+        let post_exec_db_hold = self.inner.test_post_exec_db_hold.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hold) = post_exec_db_hold {
+            hold.enter_and_wait().await;
+        }
+
+        #[cfg(test)]
+        let fail_post_exec_db = self
+            .inner
+            .test_fail_post_exec_db
+            .swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let fail_post_exec_db = false;
+
+        let db_transition = if fail_post_exec_db {
+            Err(sqlx::Error::PoolTimedOut)
+        } else if pending_stop {
+            sqlx::query(
+                "UPDATE service_runs SET state = 'stopping' WHERE id = ? AND state IN ('starting', 'running')",
+            )
+            .bind(&run_id)
+            .execute(&self.inner.pool)
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE service_runs SET state = 'running' WHERE id = ? AND state = 'starting'",
+            )
+            .bind(&run_id)
+            .execute(&self.inner.pool)
+            .await
+        };
+
+        if let Err(err) = db_transition {
+            let mut done_rx = self
+                .apply_post_release_sigkill(
+                    &run_id,
+                    &run_record,
+                    &pidfd,
+                    None,
+                    "post_exec_db_and_signal_failed",
+                )
+                .await;
+            let _ =
+                tokio::time::timeout(PENDING_RECONCILIATION_WAIT, done_rx.wait_for(|&done| done))
+                    .await;
+            return Err(SupervisorError::Database(err));
+        }
+
+        let dto = {
+            let mut record = run_record.lock().await;
+            if record.pending_stop && record.state.is_active() {
+                record.state = ServiceRunState::Stopping;
+                refresh_escaped_warning(&mut record, &self.inner.proc_root());
+                let _ = self.apply_sigterm_attempt(&mut record, &pidfd);
+            } else if record.state == ServiceRunState::Starting {
+                record.state = ServiceRunState::Running;
+            }
+            record.to_dto()
+        };
+
+        Ok(dto)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_starting_run_for_test(&self, service_id: Uuid) -> ServiceRunDto {
+        let run_id = Uuid::new_v4().to_string();
+        let service_id_str = service_id.to_string();
+        let started_at: String = sqlx::query_scalar(
+            "INSERT INTO service_runs (id, service_id, state, started_at)
+             VALUES (?, ?, 'starting', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             RETURNING started_at",
+        )
+        .bind(&run_id)
+        .bind(&service_id_str)
+        .fetch_one(&self.inner.pool)
+        .await
+        .unwrap();
+
+        let (done_tx, done_rx) = watch::channel(false);
+        let (sigterm_tx, sigterm_rx) = watch::channel(0u64);
+        let record = Arc::new(AsyncMutex::new(RunRecord {
+            run_id: run_id.clone(),
+            service_id: service_id_str,
+            service_name: "Test".into(),
+            project_name: "Proj".into(),
+            state: ServiceRunState::Starting,
+            started_at,
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            outcome_reason: None,
+            graceful_stop_deadline: None,
+            escaped_descendants_warning: false,
+            pending_stop: false,
+            sigterm_sent: false,
+            stop_signal_failed: false,
+            force_stopped: false,
+            exited_pending_reconciliation: false,
+            leader_pid: None,
+            leader_starttime: None,
+            pidfd: None,
+            observed_group_pids: HashSet::new(),
+            cancel_monitor_write: None,
+            sigterm_tx,
+            sigterm_rx,
+            done_tx,
+            done_rx,
+        }));
+        let dto = record.lock().await.to_dto();
+        self.inner.runs.lock().await.insert(run_id, record);
+        self.inner.active_run_count.fetch_add(1, Ordering::SeqCst);
+        dto
+    }
+
+    pub async fn stop_service(&self, run_id: Uuid) -> Result<ServiceRunDto, SupervisorError> {
+        self.ensure_profile_owner()?;
+        let run_id_str = run_id.to_string();
+        let run_lock = self.lookup_active_or_classify(&run_id_str).await?;
+
+        let (mut deadline, mut pending_reconciliation, mut sigterm_rx, mut done_rx) = {
+            let mut record = run_lock.lock().await;
+            if !record.state.is_active() {
+                return Err(SupervisorError::ServiceNotRunning);
+            }
+            self.begin_graceful_stop(&mut record).await?;
+            (
+                record.graceful_stop_deadline,
+                record.exited_pending_reconciliation,
+                record.sigterm_rx.clone(),
+                record.done_rx.clone(),
+            )
+        };
+
+        if deadline.is_none() && !pending_reconciliation {
+            let wait_limit = tokio::time::Instant::now() + self.inner.stop_grace_timeout;
+            loop {
+                {
+                    let record = run_lock.lock().await;
+                    if !record.state.is_active() {
+                        return Ok(record.to_dto());
+                    }
+                    if record.stop_signal_failed {
+                        return Err(SupervisorError::StopFailed);
+                    }
+                    if record.exited_pending_reconciliation {
+                        pending_reconciliation = true;
+                        break;
+                    }
+                    if record.graceful_stop_deadline.is_some() {
+                        deadline = record.graceful_stop_deadline;
+                        break;
+                    }
+                }
+                if tokio::time::timeout_at(wait_limit, sigterm_rx.changed())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        if let Some(deadline) = deadline {
+            if tokio::time::timeout_at(deadline, done_rx.wait_for(|&done| done))
+                .await
+                .is_err()
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+            }
+        } else if pending_reconciliation {
+            let _ =
+                tokio::time::timeout(PENDING_RECONCILIATION_WAIT, done_rx.wait_for(|&done| done))
+                    .await;
+        }
+
+        let mut record = run_lock.lock().await;
+        if record.state.is_active() {
+            refresh_escaped_warning(&mut record, &self.inner.proc_root());
+        }
+        Ok(record.to_dto())
+    }
+
+    pub async fn prepare_force_stop(
+        &self,
+        run_id: Uuid,
+    ) -> Result<ForceStopTarget, SupervisorError> {
+        self.ensure_profile_owner()?;
+        let run_id_str = run_id.to_string();
+        let run_lock = self.lookup_active_or_classify(&run_id_str).await?;
+        let record = run_lock.lock().await;
+        if !record.state.is_active() {
+            return Err(SupervisorError::ServiceNotRunning);
+        }
+        if !record.is_force_stop_ready(tokio::time::Instant::now()) {
+            return Err(SupervisorError::ForceStopNotReady);
+        }
+        self.inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .insert((run_id_str.clone(), record.service_id.clone()));
+        Ok(ForceStopTarget {
+            run_id: run_id_str,
+            service_id: record.service_id.clone(),
+            service_name: record.service_name.clone(),
+            project_name: record.project_name.clone(),
+        })
+    }
+
+    pub async fn commit_force_stop(
+        &self,
+        target: &ForceStopTarget,
+    ) -> Result<ForceStopResult, SupervisorError> {
+        self.ensure_profile_owner()?;
+        if Uuid::parse_str(&target.run_id).is_err() || Uuid::parse_str(&target.service_id).is_err()
+        {
+            return Err(SupervisorError::RunNotFound);
+        }
+
+        let was_prepared = self
+            .inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .contains(&(target.run_id.clone(), target.service_id.clone()));
+
+        let maybe_run_lock = self.inner.runs.lock().await.get(&target.run_id).cloned();
+        if let Some(run_lock) = maybe_run_lock {
+            let (mut done_rx, sigkill_sent) = {
+                let mut record = run_lock.lock().await;
+                if record.run_id != target.run_id || record.service_id != target.service_id {
+                    return Err(SupervisorError::RunNotFound);
+                }
+                if !record.state.is_active() {
+                    if !was_prepared {
+                        return Err(SupervisorError::ServiceNotRunning);
+                    }
+                    self.inner
+                        .eligible_force_stop_runs
+                        .lock()
+                        .unwrap()
+                        .remove(&(target.run_id.clone(), target.service_id.clone()));
+                    return match record.state {
+                        ServiceRunState::Exited | ServiceRunState::Failed
+                            if !record.force_stopped =>
+                        {
+                            Ok(ForceStopResult::AlreadyExited {
+                                run: record.to_dto(),
+                            })
+                        }
+                        _ => Err(SupervisorError::ServiceNotRunning),
+                    };
+                }
+                if !was_prepared || !record.is_force_stop_ready(tokio::time::Instant::now()) {
+                    return Err(SupervisorError::ForceStopNotReady);
+                }
+                let Some(pidfd) = record.pidfd.clone() else {
+                    return Err(SupervisorError::ServiceNotRunning);
+                };
+                match self.send_group_signal(&pidfd, libc::SIGKILL) {
+                    Ok(()) => {
+                        record.force_stopped = true;
+                        record.stop_signal_failed = false;
+                        record.outcome_reason = Some("sigkill_sent_cleanup_pending".to_owned());
+                        self.inner
+                            .eligible_force_stop_runs
+                            .lock()
+                            .unwrap()
+                            .remove(&(target.run_id.clone(), target.service_id.clone()));
+                        let _ =
+                            sqlx::query("UPDATE service_runs SET outcome_reason = ? WHERE id = ?")
+                                .bind("sigkill_sent_cleanup_pending")
+                                .bind(&record.run_id)
+                                .execute(&self.inner.pool)
+                                .await;
+                        (record.done_rx.clone(), true)
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+                        record.exited_pending_reconciliation = true;
+                        record.stop_signal_failed = false;
+                        record.outcome_reason = Some("exited_pending_reconciliation".to_owned());
+                        self.inner
+                            .eligible_force_stop_runs
+                            .lock()
+                            .unwrap()
+                            .remove(&(target.run_id.clone(), target.service_id.clone()));
+                        (record.done_rx.clone(), false)
+                    }
+                    Err(_) => {
+                        return Err(SupervisorError::StopFailed);
+                    }
+                }
+            };
+
+            let _ =
+                tokio::time::timeout(FORCE_STOP_WAIT_TIMEOUT, done_rx.wait_for(|&done| done)).await;
+            let mut record = run_lock.lock().await;
+            if record.state.is_active() {
+                refresh_escaped_warning(&mut record, &self.inner.proc_root());
+            }
+            let dto = record.to_dto();
+            return if sigkill_sent {
+                if dto.state.is_active() {
+                    Ok(ForceStopResult::SignalSent { run: dto })
+                } else {
+                    Ok(ForceStopResult::Forced { run: dto })
+                }
+            } else {
+                Ok(ForceStopResult::AlreadyExited { run: dto })
+            };
+        }
+
+        if let Some(unflushed) = self
+            .inner
+            .unflushed_terminal_runs
+            .lock()
+            .unwrap()
+            .get(&target.run_id)
+            .cloned()
+        {
+            if unflushed.service_id != target.service_id {
+                return Err(SupervisorError::RunNotFound);
+            }
+            if !was_prepared {
+                return Err(SupervisorError::ServiceNotRunning);
+            }
+            self.inner
+                .eligible_force_stop_runs
+                .lock()
+                .unwrap()
+                .remove(&(target.run_id.clone(), target.service_id.clone()));
+            return match unflushed.state {
+                ServiceRunState::Exited | ServiceRunState::Failed
+                    if unflushed.outcome_reason.as_deref() != Some("force_stopped") =>
+                {
+                    Ok(ForceStopResult::AlreadyExited { run: unflushed })
+                }
+                _ => Err(SupervisorError::ServiceNotRunning),
+            };
+        }
+
+        let row: Option<StoredRunRow> = sqlx::query_as(
+            "SELECT id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason
+             FROM service_runs
+             WHERE id = ?",
+        )
+        .bind(&target.run_id)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Err(SupervisorError::RunNotFound);
+        };
+        if row.service_id != target.service_id {
+            return Err(SupervisorError::RunNotFound);
+        }
+        if !was_prepared {
+            return Err(SupervisorError::ServiceNotRunning);
+        }
+        self.inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .remove(&(target.run_id.clone(), target.service_id.clone()));
+
+        let state = ServiceRunState::from_db(&row.state);
+        if !matches!(state, ServiceRunState::Exited | ServiceRunState::Failed)
+            || row.outcome_reason.as_deref() == Some("force_stopped")
+        {
+            return Err(SupervisorError::ServiceNotRunning);
+        }
+        let escaped_descendants_warning = self
+            .inner
+            .escaped_warnings
+            .lock()
+            .unwrap()
+            .contains(&row.id);
+        Ok(ForceStopResult::AlreadyExited {
+            run: ServiceRunDto {
+                run_id: row.id,
+                service_id: row.service_id,
+                state,
+                started_at: row.started_at,
+                ended_at: row.ended_at,
+                exit_code: row.exit_code.and_then(|code| i32::try_from(code).ok()),
+                signal: row.signal,
+                outcome_reason: row.outcome_reason,
+                force_stop_available: false,
+                stop_retry_available: false,
+                escaped_descendants_warning,
+            },
+        })
+    }
+
+    pub async fn list_runs(&self) -> Result<ServiceRunList, SupervisorError> {
+        self.flush_terminal_runs().await;
+
+        let recent_rows: Vec<StoredRunRow> = sqlx::query_as(
+            "SELECT id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason
+             FROM service_runs
+             ORDER BY started_at DESC, id DESC
+             LIMIT ?",
+        )
+        .bind(RECENT_RUNS_LIMIT)
+        .fetch_all(&self.inner.pool)
+        .await?;
+
+        let active_rows: Vec<StoredRunRow> = sqlx::query_as(
+            "SELECT id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason
+             FROM service_runs
+             WHERE state IN ('starting', 'running', 'stopping')
+             ORDER BY started_at DESC, id DESC",
+        )
+        .fetch_all(&self.inner.pool)
+        .await?;
+
+        let active_snapshots: HashMap<String, ServiceRunDto> = {
+            let runs = self.inner.runs.lock().await;
+            let locks: Vec<(String, Arc<AsyncMutex<RunRecord>>)> = runs
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            drop(runs);
+            let mut map = HashMap::with_capacity(locks.len());
+            for (run_id, lock) in locks {
+                let record = lock.lock().await;
+                map.insert(run_id, record.to_dto());
+            }
+            map
+        };
+
+        let unflushed = self.inner.unflushed_terminal_runs.lock().unwrap().clone();
+        let escaped_warnings = self.inner.escaped_warnings.lock().unwrap().clone();
+
+        let mut by_id: HashMap<String, ServiceRunDto> = HashMap::new();
+        for row in recent_rows.into_iter().chain(active_rows) {
+            let run_id = row.id.clone();
+            if by_id.contains_key(&run_id) {
+                continue;
+            }
+            let dto = if let Some(live) = active_snapshots.get(&run_id) {
+                live.clone()
+            } else if let Some(terminal) = unflushed.get(&run_id) {
+                terminal.clone()
+            } else {
+                ServiceRunDto {
+                    escaped_descendants_warning: escaped_warnings.contains(&run_id),
+                    run_id,
+                    service_id: row.service_id,
+                    state: ServiceRunState::from_db(&row.state),
+                    started_at: row.started_at,
+                    ended_at: row.ended_at,
+                    exit_code: row.exit_code.and_then(|code| i32::try_from(code).ok()),
+                    signal: row.signal,
+                    outcome_reason: row.outcome_reason,
+                    force_stop_available: false,
+                    stop_retry_available: false,
+                }
+            };
+            by_id.insert(dto.run_id.clone(), dto);
+        }
+
+        for (run_id, live) in active_snapshots {
+            by_id.insert(run_id, live);
+        }
+        for (run_id, terminal) in unflushed {
+            by_id.insert(run_id, terminal);
+        }
+
+        let mut runs: Vec<ServiceRunDto> = by_id.into_values().collect();
+        runs.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.run_id.cmp(&a.run_id))
+        });
+
+        Ok(ServiceRunList {
+            runs,
+            supervisor_available: self.inner.available,
+            supervisor_issue: self.inner.issue.clone(),
+        })
+    }
+
+    pub async fn stop_all_on_shutdown(&self) -> bool {
+        let active_locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
+            let runs = self.inner.runs.lock().await;
+            runs.values().cloned().collect()
+        };
+        if active_locks.is_empty() {
+            return true;
+        }
+
+        let mut waiters = Vec::with_capacity(active_locks.len());
+        let mut max_deadline: Option<tokio::time::Instant> = None;
+        let mut all_signaled = true;
+        for run_lock in &active_locks {
+            let mut record = run_lock.lock().await;
+            if record.state.is_active() {
+                if self
+                    .begin_graceful_stop_for_shutdown(&mut record)
+                    .await
+                    .is_err()
+                {
+                    all_signaled = false;
+                }
+                if let Some(deadline) = record.graceful_stop_deadline {
+                    max_deadline = Some(max_deadline.map_or(deadline, |cur| cur.max(deadline)));
+                }
+                waiters.push(record.done_rx.clone());
+            }
+        }
+
+        let wait_all = async {
+            for mut done_rx in waiters {
+                let _ = done_rx.wait_for(|&done| done).await;
+            }
+        };
+        if tokio::time::timeout(self.inner.stop_grace_timeout, wait_all)
+            .await
+            .is_err()
+            && let Some(deadline) = max_deadline
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        }
+
+        let mut all_finished = all_signaled;
+        for run_lock in active_locks {
+            let mut record = run_lock.lock().await;
+            if record.state.is_active() {
+                refresh_escaped_warning(&mut record, &self.inner.proc_root());
+                all_finished = false;
+            }
+        }
+        if self.has_active_runs() {
+            all_finished = false;
+        }
+        all_finished
+    }
+
+    pub async fn leave_running_on_exit(&self) -> Result<(), SupervisorError> {
+        let mut runs = self.inner.runs.lock().await;
+        let entries: Vec<(String, Arc<AsyncMutex<RunRecord>>)> = runs
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self.inner.pool.begin().await?;
+        let mut ended_timestamps: HashMap<String, Option<String>> =
+            HashMap::with_capacity(entries.len());
+        for (run_id, _) in &entries {
+            let ended_at: Option<String> = sqlx::query_scalar(
+                "UPDATE service_runs
+                 SET state = 'unknown',
+                     ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     outcome_reason = 'left_running_on_exit'
+                 WHERE id = ? AND state IN ('starting', 'running', 'stopping')
+                 RETURNING ended_at",
+            )
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            ended_timestamps.insert(run_id.clone(), ended_at);
+        }
+        tx.commit().await?;
+
+        // Only relinquish in-memory ownership and close pidfds after SQLite commits `unknown`.
+        let drained: Vec<_> = runs.drain().collect();
+        self.inner.active_run_count.store(0, Ordering::SeqCst);
+        drop(runs);
+
+        for (run_id, run_lock) in drained {
+            let mut record = run_lock.lock().await;
+            if !record.state.is_active() {
+                continue;
+            }
+            record.state = ServiceRunState::Unknown;
+            record.outcome_reason = Some("left_running_on_exit".to_owned());
+            record.graceful_stop_deadline = None;
+            record.cancel_monitor_write.take();
+            if let Some(Some(ended_at)) = ended_timestamps.remove(&run_id) {
+                record.ended_at = Some(ended_at);
+            }
+            record.notify_sigterm_progress();
+            let _ = record.done_tx.send(true);
+        }
+        Ok(())
+    }
+
+    fn send_group_signal(&self, pidfd: &PidFd, signal: libc::c_int) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if signal == libc::SIGTERM {
+                self.inner.test_sigterm_sends.fetch_add(1, Ordering::SeqCst);
+            } else if signal == libc::SIGKILL {
+                self.inner.test_sigkill_sends.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut injected = self.inner.test_signal_error.lock().unwrap();
+            if let Some((target_signal, errno)) = *injected
+                && target_signal == signal
+            {
+                *injected = None;
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+        }
+        pidfd.send_signal_process_group(signal)
+    }
+
+    async fn apply_post_release_sigkill(
+        &self,
+        run_id: &str,
+        run_record: &Arc<AsyncMutex<RunRecord>>,
+        pidfd: &Arc<PidFd>,
+        after_release_init: Option<(u32, u64, u32, OwnedFd)>,
+        failure_outcome_reason: &str,
+    ) -> watch::Receiver<bool> {
+        enum RollbackDbUpdate {
+            StoppingWithReason(String),
+            StoppingOnly,
+            None,
+        }
+
+        let (db_update, done_rx) = {
+            let mut record = run_record.lock().await;
+            if let Some((leader_pid, leader_starttime, shim_pid, cancel_write)) = after_release_init
+            {
+                record.leader_pid = Some(leader_pid);
+                record.leader_starttime = Some(leader_starttime);
+                record.pidfd = Some(Arc::clone(pidfd));
+                record.observed_group_pids.extend([leader_pid, shim_pid]);
+                record.cancel_monitor_write = Some(cancel_write);
+            }
+            if !record.state.is_active()
+                || record.force_stopped
+                || record.exited_pending_reconciliation
+            {
+                (RollbackDbUpdate::None, record.done_rx.clone())
+            } else {
+                record.state = ServiceRunState::Stopping;
+                refresh_escaped_warning(&mut record, &self.inner.proc_root());
+                let sigkill_result = self.send_group_signal(pidfd, libc::SIGKILL);
+                let db_update = match sigkill_result {
+                    Ok(()) => {
+                        record.force_stopped = true;
+                        record.pending_stop = false;
+                        record.stop_signal_failed = false;
+                        record.exited_pending_reconciliation = false;
+                        record.graceful_stop_deadline = None;
+                        record.outcome_reason = Some("sigkill_sent_cleanup_pending".to_owned());
+                        self.inner
+                            .eligible_force_stop_runs
+                            .lock()
+                            .unwrap()
+                            .remove(&(record.run_id.clone(), record.service_id.clone()));
+                        record.notify_sigterm_progress();
+                        RollbackDbUpdate::StoppingWithReason(
+                            "sigkill_sent_cleanup_pending".to_owned(),
+                        )
+                    }
+                    Err(ref sig_err) if sig_err.raw_os_error() == Some(libc::ESRCH) => {
+                        record.force_stopped = false;
+                        record.pending_stop = false;
+                        record.stop_signal_failed = false;
+                        record.exited_pending_reconciliation = true;
+                        record.graceful_stop_deadline = None;
+                        record.outcome_reason = Some("exited_pending_reconciliation".to_owned());
+                        self.inner
+                            .eligible_force_stop_runs
+                            .lock()
+                            .unwrap()
+                            .remove(&(record.run_id.clone(), record.service_id.clone()));
+                        record.notify_sigterm_progress();
+                        RollbackDbUpdate::StoppingWithReason(
+                            "exited_pending_reconciliation".to_owned(),
+                        )
+                    }
+                    Err(_) if record.sigterm_sent => {
+                        record.stop_signal_failed = false;
+                        record.notify_sigterm_progress();
+                        RollbackDbUpdate::StoppingOnly
+                    }
+                    Err(_) => {
+                        record.force_stopped = false;
+                        record.pending_stop = false;
+                        record.stop_signal_failed = true;
+                        record.exited_pending_reconciliation = false;
+                        record.graceful_stop_deadline = None;
+                        record.outcome_reason = Some(failure_outcome_reason.to_owned());
+                        record.notify_sigterm_progress();
+                        RollbackDbUpdate::StoppingWithReason(failure_outcome_reason.to_owned())
+                    }
+                };
+                (db_update, record.done_rx.clone())
+            }
+        };
+
+        match db_update {
+            RollbackDbUpdate::StoppingWithReason(reason) => {
+                let _ = sqlx::query(
+                    "UPDATE service_runs
+                     SET state = 'stopping', outcome_reason = ?
+                     WHERE id = ? AND state IN ('starting', 'running', 'stopping')",
+                )
+                .bind(reason)
+                .bind(run_id)
+                .execute(&self.inner.pool)
+                .await;
+            }
+            RollbackDbUpdate::StoppingOnly => {
+                let _ = sqlx::query(
+                    "UPDATE service_runs
+                     SET state = 'stopping'
+                     WHERE id = ? AND state IN ('starting', 'running')",
+                )
+                .bind(run_id)
+                .execute(&self.inner.pool)
+                .await;
+            }
+            RollbackDbUpdate::None => {}
+        }
+        done_rx
+    }
+
+    fn apply_sigterm_attempt(
+        &self,
+        record: &mut RunRecord,
+        pidfd: &PidFd,
+    ) -> Result<(), SupervisorError> {
+        if record.sigterm_sent || record.force_stopped || record.exited_pending_reconciliation {
+            return Ok(());
+        }
+        match self.send_group_signal(pidfd, libc::SIGTERM) {
+            Ok(()) => {
+                record.sigterm_sent = true;
+                record.stop_signal_failed = false;
+                record.outcome_reason = Some("stopped".to_owned());
+                record.graceful_stop_deadline =
+                    Some(tokio::time::Instant::now() + self.inner.stop_grace_timeout);
+                record.notify_sigterm_progress();
+                Ok(())
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+                record.sigterm_sent = false;
+                record.stop_signal_failed = false;
+                record.exited_pending_reconciliation = true;
+                record.graceful_stop_deadline = None;
+                record.outcome_reason = Some("exited_pending_reconciliation".to_owned());
+                record.notify_sigterm_progress();
+                Ok(())
+            }
+            Err(_) => {
+                record.sigterm_sent = false;
+                record.stop_signal_failed = true;
+                record.graceful_stop_deadline = None;
+                if record.outcome_reason.as_deref() != Some("post_exec_db_and_signal_failed") {
+                    record.outcome_reason = Some("stop_signal_failed".to_owned());
+                }
+                record.notify_sigterm_progress();
+                Err(SupervisorError::StopFailed)
+            }
+        }
+    }
+
+    async fn begin_graceful_stop(&self, record: &mut RunRecord) -> Result<(), SupervisorError> {
+        if record.state != ServiceRunState::Stopping {
+            sqlx::query(
+                "UPDATE service_runs SET state = 'stopping' WHERE id = ? AND state IN ('starting', 'running')",
+            )
+            .bind(&record.run_id)
+            .execute(&self.inner.pool)
+            .await?;
+            record.state = ServiceRunState::Stopping;
+        }
+        refresh_escaped_warning(record, &self.inner.proc_root());
+
+        if let Some(pidfd) = record.pidfd.clone() {
+            self.apply_sigterm_attempt(record, &pidfd)?;
+        } else {
+            record.pending_stop = true;
+            record.stop_signal_failed = false;
+        }
+        Ok(())
+    }
+
+    async fn begin_graceful_stop_for_shutdown(
+        &self,
+        record: &mut RunRecord,
+    ) -> Result<(), SupervisorError> {
+        let mut db_error = None;
+        if record.state != ServiceRunState::Stopping {
+            if let Err(err) = sqlx::query(
+                "UPDATE service_runs SET state = 'stopping' WHERE id = ? AND state IN ('starting', 'running')",
+            )
+            .bind(&record.run_id)
+            .execute(&self.inner.pool)
+            .await
+            {
+                db_error = Some(SupervisorError::Database(err));
+            }
+            record.state = ServiceRunState::Stopping;
+        }
+        refresh_escaped_warning(record, &self.inner.proc_root());
+
+        if let Some(pidfd) = record.pidfd.clone() {
+            self.apply_sigterm_attempt(record, &pidfd)?;
+        } else {
+            record.pending_stop = true;
+            record.stop_signal_failed = false;
+        }
+        if let Some(err) = db_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn lookup_active_or_classify(
+        &self,
+        run_id: &str,
+    ) -> Result<Arc<AsyncMutex<RunRecord>>, SupervisorError> {
+        if let Some(lock) = self.inner.runs.lock().await.get(run_id).cloned() {
+            return Ok(lock);
+        }
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT state FROM service_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+        if exists.is_some() {
+            Err(SupervisorError::ServiceNotRunning)
+        } else {
+            Err(SupervisorError::RunNotFound)
+        }
+    }
+
+    async fn has_active_run_for_service(&self, service_id: &str) -> bool {
+        let locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
+            let runs = self.inner.runs.lock().await;
+            runs.values().cloned().collect()
+        };
+        for lock in locks {
+            let record = lock.lock().await;
+            if record.service_id == service_id && record.state.is_active() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn project_lock(&self, project_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.inner.project_locks.lock().unwrap();
+        Arc::clone(
+            locks
+                .entry(project_id.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn service_lock(&self, service_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.inner.service_locks.lock().unwrap();
+        Arc::clone(
+            locks
+                .entry(service_id.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    async fn flush_terminal_runs(&self) {
+        let pending: Vec<ServiceRunDto> = self
+            .inner
+            .unflushed_terminal_runs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for dto in pending {
+            let res = sqlx::query_scalar::<_, Option<String>>(
+                "UPDATE service_runs
+                 SET state = ?,
+                     ended_at = COALESCE(ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                     exit_code = ?,
+                     signal = ?,
+                     outcome_reason = ?
+                 WHERE id = ?
+                 RETURNING ended_at",
+            )
+            .bind(dto.state.as_str())
+            .bind(dto.exit_code.map(i64::from))
+            .bind(&dto.signal)
+            .bind(&dto.outcome_reason)
+            .bind(&dto.run_id)
+            .fetch_optional(&self.inner.pool)
+            .await;
+            if res.is_ok() {
+                self.inner
+                    .unflushed_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .remove(&dto.run_id);
+            }
+        }
+    }
+
+    async fn record_spawn_failure(&self, run_id: &str, run_record: &Arc<AsyncMutex<RunRecord>>) {
+        let ended_at: Option<String> = sqlx::query_scalar(
+            "UPDATE service_runs
+             SET state = 'failed',
+                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 outcome_reason = 'spawn_failed'
+             WHERE id = ?
+             RETURNING ended_at",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let done_tx = {
+            let mut record = run_record.lock().await;
+            record.state = ServiceRunState::Failed;
+            record.ended_at = ended_at;
+            record.outcome_reason = Some("spawn_failed".to_owned());
+            record.graceful_stop_deadline = None;
+            if record.ended_at.is_none() {
+                self.inner
+                    .unflushed_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .insert(run_id.to_owned(), record.to_dto());
+            }
+            record.notify_sigterm_progress();
+            record.done_tx.clone()
+        };
+
+        if self.inner.runs.lock().await.remove(run_id).is_some() {
+            self.inner.active_run_count.fetch_sub(1, Ordering::SeqCst);
+        }
+        let _ = done_tx.send(true);
+    }
+}
+
+async fn monitor_run(
+    inner: Arc<SupervisorInner>,
+    run_record: Arc<AsyncMutex<RunRecord>>,
+    target: MonitorTarget,
+) {
+    let MonitorTarget {
+        status_read,
+        pidfd,
+        cancel_read,
+        leader_pid,
+        leader_starttime,
+    } = target;
+    let pidfd_raw = pidfd.as_raw_fd();
+    let exited = tokio::task::spawn_blocking(move || {
+        let _keep_read = &cancel_read;
+        poll_pidfd_until_exit_or_cancel(pidfd_raw, cancel_read.as_raw_fd())
+    })
+    .await
+    .unwrap_or(false);
+
+    if !exited {
+        return;
+    }
+
+    // Scan `/proc` as soon as the leader exits so any `setsid()` descendants parented to
+    // the leader or per-run shim are captured before exiting.
+    {
+        let mut record = run_record.lock().await;
+        if record.state == ServiceRunState::Unknown {
+            return;
+        }
+        refresh_escaped_warning(&mut record, &inner.proc_root());
+    }
+
+    let leader_exit = match status_read {
+        Some(status_read) => tokio::task::spawn_blocking(move || {
+            let mut frame = [0u8; STATUS_FRAME_LEN];
+            if read_exact_with_timeout(
+                status_read.as_raw_fd(),
+                &mut frame,
+                DEFAULT_LEADER_STATUS_TIMEOUT,
+            )
+            .is_err()
+            {
+                return LeaderExit::Missing;
+            }
+            match decode_status_frame(&frame) {
+                (TAG_LEADER_EXITED, code, _) => LeaderExit::Exited(code),
+                (TAG_LEADER_SIGNALED, sig, _) => LeaderExit::Signaled(sig),
+                _ => LeaderExit::Missing,
+            }
+        })
+        .await
+        .unwrap_or(LeaderExit::Missing),
+        None => LeaderExit::Missing,
+    };
+
+    loop {
+        let liveness = {
+            let mut record = run_record.lock().await;
+            if record.state == ServiceRunState::Unknown || record.cancel_monitor_write.is_none() {
+                return;
+            }
+            #[cfg(test)]
+            let override_liveness = *inner.test_liveness_override.lock().unwrap();
+            #[cfg(not(test))]
+            let override_liveness: Option<GroupLiveness> = None;
+
+            let proc_root = inner.proc_root();
+            let inspection = if let Some(liveness) = override_liveness {
+                GroupInspection {
+                    liveness,
+                    escaped_descendants: Vec::new(),
+                    dead_group_members: 0,
+                }
+            } else {
+                check_process_group_liveness(
+                    &pidfd,
+                    &proc_root,
+                    leader_pid,
+                    leader_starttime,
+                    &mut record.observed_group_pids,
+                )
+            };
+
+            if !inspection.escaped_descendants.is_empty() {
+                record.escaped_descendants_warning = true;
+            }
+            if inspection.liveness == GroupLiveness::Uncertain
+                && !record.force_stopped
+                && !record.exited_pending_reconciliation
+                && !record.stop_signal_failed
+            {
+                record.outcome_reason = Some("liveness_uncertain".to_owned());
+            }
+            inspection.liveness
+        };
+        if liveness == GroupLiveness::VerifiedEmpty {
+            break;
+        }
+        tokio::time::sleep(GROUP_POLL_INTERVAL).await;
+    }
+
+    let (exit_code, raw_signal) = match leader_exit {
+        LeaderExit::Exited(code) => (Some(code), None),
+        LeaderExit::Signaled(sig) => (None, Some(sig)),
+        LeaderExit::Missing => (None, None),
+    };
+    let signal_name = raw_signal.map(format_signal_name);
+
+    let (run_id, done_tx) = {
+        let mut record = run_record.lock().await;
+        if record.state == ServiceRunState::Unknown {
+            return;
+        }
+        let was_forced = record.force_stopped;
+        let was_gracefully_signaled = record.sigterm_sent;
+        let (final_state, outcome_reason) = if matches!(leader_exit, LeaderExit::Missing) {
+            (ServiceRunState::Unknown, "exit_status_unavailable")
+        } else if was_forced {
+            (ServiceRunState::Failed, "force_stopped")
+        } else if was_gracefully_signaled {
+            if exit_code == Some(0) || raw_signal == Some(libc::SIGTERM) {
+                (ServiceRunState::Exited, "stopped")
+            } else if signal_name.is_some() {
+                (ServiceRunState::Failed, "unexpected_signal")
+            } else {
+                (ServiceRunState::Failed, "non_zero_exit")
+            }
+        } else if exit_code == Some(0) {
+            (ServiceRunState::Exited, "exited")
+        } else if signal_name.is_some() {
+            (ServiceRunState::Failed, "signaled")
+        } else {
+            (ServiceRunState::Failed, "non_zero_exit")
+        };
+        let outcome_reason = outcome_reason.to_owned();
+
+        let mut persisted_ended_at = None;
+        let mut persisted = false;
+        for attempt in 0..TERMINAL_WRITE_RETRIES {
+            match sqlx::query_scalar(
+                "UPDATE service_runs
+                 SET state = ?,
+                     ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     exit_code = ?,
+                     signal = ?,
+                     outcome_reason = ?
+                 WHERE id = ?
+                 RETURNING ended_at",
+            )
+            .bind(final_state.as_str())
+            .bind(exit_code.map(i64::from))
+            .bind(&signal_name)
+            .bind(&outcome_reason)
+            .bind(&record.run_id)
+            .fetch_optional(&inner.pool)
+            .await
+            {
+                Ok(ended_at) => {
+                    persisted_ended_at = ended_at;
+                    persisted = true;
+                    break;
+                }
+                Err(_) if attempt + 1 < TERMINAL_WRITE_RETRIES => {
+                    tokio::time::sleep(TERMINAL_WRITE_RETRY_DELAY).await;
+                }
+                Err(_) => break,
+            }
+        }
+
+        record.state = final_state;
+        record.ended_at = persisted_ended_at;
+        record.exit_code = exit_code;
+        record.signal = signal_name;
+        record.outcome_reason = Some(outcome_reason);
+        record.graceful_stop_deadline = None;
+        record.pidfd = None;
+        record.cancel_monitor_write = None;
+
+        if !persisted {
+            inner
+                .unflushed_terminal_runs
+                .lock()
+                .unwrap()
+                .insert(record.run_id.clone(), record.to_dto());
+        }
+
+        if record.escaped_descendants_warning {
+            inner
+                .escaped_warnings
+                .lock()
+                .unwrap()
+                .insert(record.run_id.clone());
+        }
+        record.notify_sigterm_progress();
+        (record.run_id.clone(), record.done_tx.clone())
+    };
+
+    #[cfg(test)]
+    {
+        let terminal_hold = inner.test_terminal_remove_hold.lock().unwrap().take();
+        if let Some(hold) = terminal_hold {
+            hold.enter_and_wait().await;
+        }
+    }
+
+    if inner.runs.lock().await.remove(&run_id).is_some() {
+        inner.active_run_count.fetch_sub(1, Ordering::SeqCst);
+    }
+    let _ = done_tx.send(true);
+}
+
+#[cfg(not(test))]
+fn default_shim_executable() -> PathBuf {
+    PathBuf::from("/proc/self/exe")
+}
+
+#[cfg(test)]
+fn default_shim_executable() -> PathBuf {
+    use std::sync::OnceLock;
+    static SHIM_BIN: OnceLock<PathBuf> = OnceLock::new();
+    SHIM_BIN
+        .get_or_init(|| {
+            let out_dir = std::env::temp_dir().join(format!(
+                "devos-test-shim-{}-{}",
+                unsafe { libc::getpid() },
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&out_dir).expect("create test shim dir");
+            let wrapper_rs = out_dir.join("main.rs");
+            let shim_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services/shim.rs");
+            let source = format!(
+                "#[allow(dead_code)]\n#[path = {:?}]\nmod shim;\n\
+                 fn main() -> std::process::ExitCode {{\n\
+                     if let Some(req) = shim::parse_shim_request(std::env::args_os()) {{\n\
+                         let closed = shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD);\n\
+                         return shim::run_shim(req, closed);\n\
+                     }}\n\
+                     std::process::ExitCode::FAILURE\n\
+                 }}\n",
+                shim_rs
+            );
+            std::fs::write(&wrapper_rs, source).expect("write test shim main.rs");
+            let bin_path = out_dir.join("devos-service-shim");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .arg("--edition=2024")
+                .arg("-O")
+                .arg(&wrapper_rs)
+                .arg("-o")
+                .arg(&bin_path)
+                .status()
+                .expect("compile test shim binary with rustc");
+            assert!(status.success(), "rustc failed compiling test shim binary");
+            bin_path
+        })
+        .clone()
+}
+
+fn refresh_escaped_warning(record: &mut RunRecord, proc_root: &Path) {
+    let (Some(leader_pid), Some(leader_starttime)) = (record.leader_pid, record.leader_starttime)
+    else {
+        return;
+    };
+    if let Ok(inspection) = scan_proc_group(
+        proc_root,
+        leader_pid,
+        leader_starttime,
+        &mut record.observed_group_pids,
+    ) && !inspection.escaped_descendants.is_empty()
+    {
+        record.escaped_descendants_warning = true;
+    }
+}
+
+fn format_signal_name(signal: i32) -> String {
+    match signal {
+        libc::SIGHUP => "SIGHUP".to_owned(),
+        libc::SIGINT => "SIGINT".to_owned(),
+        libc::SIGQUIT => "SIGQUIT".to_owned(),
+        libc::SIGKILL => "SIGKILL".to_owned(),
+        libc::SIGTERM => "SIGTERM".to_owned(),
+        other => format!("SIG{other}"),
+    }
+}
+
+fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` is a valid 2-element `c_int` array; `pipe2` initializes both fds with `O_CLOEXEC`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Both descriptors were just created by `pipe2`.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn acquire_profile_lock(app_data_dir: &Path) -> LockOutcome {
+    let Ok(storage_dir) = ensure_storage_dir(app_data_dir) else {
+        return LockOutcome::Failed;
+    };
+    let lock_path = storage_dir.join("supervisor.lock");
+    let fd = match open(
+        &lock_path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => fd,
+        Err(_) => return LockOutcome::Failed,
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return LockOutcome::Failed;
+    };
+    if validate_file(&meta).is_err() {
+        return LockOutcome::Failed;
+    }
+    match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => LockOutcome::Acquired(fd),
+        Err(Errno::WOULDBLOCK) => LockOutcome::HeldByOther,
+        Err(_) => LockOutcome::Failed,
+    }
+}

@@ -68,6 +68,22 @@ impl ExecutionEnv {
     pub fn preview(&self) -> EnvPreviewDto {
         preview_from_iter(self.vars.iter().map(|(key, _)| key.as_os_str()))
     }
+
+    pub fn filtered_env_pairs(&self) -> Vec<(OsString, OsString)> {
+        self.vars
+            .iter()
+            .filter_map(|(raw_key, raw_val)| {
+                let name = raw_key.to_str()?;
+                if !is_valid_env_name(name) || is_denied_env_name(name) {
+                    return None;
+                }
+                if raw_val.as_encoded_bytes().contains(&0) {
+                    return None;
+                }
+                Some((raw_key.clone(), raw_val.clone()))
+            })
+            .collect()
+    }
 }
 
 pub fn preview_from_iter<'a, I>(keys: I) -> EnvPreviewDto

@@ -11,15 +11,7 @@ use rustix::{
 };
 
 pub(super) fn prepare_database(app_data_dir: &Path) -> io::Result<PathBuf> {
-    let parent = app_data_dir
-        .parent()
-        .filter(|_| app_data_dir.is_absolute())
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid app-local data path"))?;
-    fs::create_dir_all(parent)?;
-    ensure_directory(app_data_dir, false)?;
-
-    let storage_dir = app_data_dir.join("storage");
-    ensure_directory(&storage_dir, true)?;
+    let storage_dir = ensure_storage_dir(app_data_dir)?;
 
     for sidecar in [
         "settings.sqlite3-journal",
@@ -49,6 +41,19 @@ pub(super) fn prepare_database(app_data_dir: &Path) -> io::Result<PathBuf> {
     Ok(database)
 }
 
+pub(crate) fn ensure_storage_dir(app_data_dir: &Path) -> io::Result<PathBuf> {
+    let parent = app_data_dir
+        .parent()
+        .filter(|_| app_data_dir.is_absolute())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid app-local data path"))?;
+    fs::create_dir_all(parent)?;
+    ensure_directory(app_data_dir, false)?;
+
+    let storage_dir = app_data_dir.join("storage");
+    ensure_directory(&storage_dir, true)?;
+    Ok(storage_dir)
+}
+
 fn ensure_directory(path: &Path, private: bool) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -72,7 +77,7 @@ fn ensure_directory(path: &Path, private: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_file(metadata: &fs::Metadata) -> io::Result<()> {
+pub(crate) fn validate_file(metadata: &fs::Metadata) -> io::Result<()> {
     if !metadata.is_file()
         || metadata.uid() != geteuid().as_raw()
         || metadata.nlink() != 1

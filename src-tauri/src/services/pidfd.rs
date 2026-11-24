@@ -1,0 +1,562 @@
+use std::{
+    collections::HashSet,
+    ffi::CStr,
+    fs::File,
+    io::{self, Read},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use rustix::{
+    fs::{Dir, Mode, OFlags, fstat, open, openat},
+    io::Errno,
+    process::geteuid,
+};
+
+const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+const PROC_DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+const PIN_DIRECTORY: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+const MAX_STAT_BYTES: u64 = 4_096;
+const MAX_PROC_PIDS: usize = 65_536;
+
+pub struct PidFd(OwnedFd);
+
+impl PidFd {
+    pub fn verify_kernel_support() -> io::Result<()> {
+        // SAFETY: `getpid` returns the current process PID. Opening its pidfd and invoking
+        // `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` verifies kernel support;
+        // `ESRCH` occurs if the current PID is not a group leader yet, which still proves the
+        // syscall and flag are supported by the kernel.
+        let pid = unsafe { libc::getpid() };
+        let pidfd = Self::open(pid as u32)?;
+        match pidfd.send_signal_process_group(0) {
+            Ok(()) => Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn open(pid: u32) -> io::Result<Self> {
+        let pid_t = libc::pid_t::try_from(pid)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))?;
+        // SAFETY: `pidfd_open` takes a valid `pid_t` and flags=0, returning a new CLOEXEC fd or -1.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0 as libc::c_uint) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid file descriptor owned by this wrapper.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(raw as RawFd) }))
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    pub fn has_exited(&self) -> io::Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` for the caller-owned `pidfd` with timeout 0.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pfd.revents & libc::POLLIN != 0)
+    }
+
+    pub fn send_signal_process_group(&self, signal: libc::c_int) -> io::Result<()> {
+        // SAFETY: `self.0` is an open pidfd and `PIDFD_SIGNAL_PROCESS_GROUP` targets the leader's
+        // pinned process group even if the leader itself has already exited and been reaped.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                PIDFD_SIGNAL_PROCESS_GROUP,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcStat {
+    pub pid: u32,
+    pub state: char,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub starttime: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupLiveness {
+    VerifiedEmpty,
+    HasLiveMembers,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroupInspection {
+    pub liveness: GroupLiveness,
+    pub escaped_descendants: Vec<u32>,
+    pub dead_group_members: usize,
+}
+
+enum StatRead {
+    Parsed(ProcStat),
+    GoneOrOtherUser,
+    Uncertain,
+}
+
+pub fn read_leader_stat(proc_root: &Path, pid: u32) -> io::Result<Option<ProcStat>> {
+    let proc_dir = open(proc_root, PROC_DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+    let pid_name = std::ffi::CString::new(pid.to_string())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))?;
+    let euid = geteuid().as_raw();
+    match read_pid_stat(&proc_dir, &pid_name, pid, euid)? {
+        StatRead::Parsed(stat) => Ok(Some(stat)),
+        StatRead::GoneOrOtherUser | StatRead::Uncertain => Ok(None),
+    }
+}
+
+pub fn read_exact_with_timeout(fd: RawFd, buf: &mut [u8], timeout: Duration) -> io::Result<()> {
+    read_exact_with_deadline(fd, buf, Instant::now() + timeout)
+}
+
+pub fn read_exact_with_deadline(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let _ = poll_fd_until_deadline(fd, libc::POLLIN, deadline)?;
+        // SAFETY: `buf[offset..]` is valid writable memory owned by the caller.
+        let n = unsafe { libc::read(fd, buf[offset..].as_mut_ptr().cast(), buf.len() - offset) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "pipe closed before full frame",
+            ));
+        }
+        offset += n as usize;
+    }
+    Ok(())
+}
+
+pub fn write_all_with_deadline(fd: RawFd, buf: &[u8], deadline: Instant) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a valid caller-owned pipe write end. Setting `O_NONBLOCK` on this write
+    // file description ensures writes larger than `PIPE_BUF` never block past `deadline`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pipe handshake timed out",
+            ));
+        }
+        // SAFETY: `buf[offset..]` is valid readable memory owned by the caller.
+        let n = unsafe { libc::write(fd, buf[offset..].as_ptr().cast(), buf.len() - offset) };
+        if n > 0 {
+            offset += n as usize;
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "pipe write returned zero bytes",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            let revents = poll_fd_until_deadline(fd, libc::POLLOUT, deadline)?;
+            if (revents & libc::POLLERR) != 0 && (revents & libc::POLLOUT) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "pipe reader closed",
+                ));
+            }
+            continue;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn poll_fd_until_deadline(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+) -> io::Result<libc::c_short> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pipe handshake timed out",
+            ));
+        }
+        let remaining_ms = (deadline - now)
+            .as_millis()
+            .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` for caller-owned `fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pipe handshake timed out",
+            ));
+        }
+        return Ok(pfd.revents);
+    }
+}
+
+pub fn check_process_group_liveness(
+    pidfd: &PidFd,
+    proc_root: &Path,
+    leader_pid: u32,
+    leader_starttime: u64,
+    known_group_pids: &mut HashSet<u32>,
+) -> GroupInspection {
+    match pidfd.send_signal_process_group(0) {
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            // Confirm `pidfd` also agrees the leader exited; if the leader appears still alive,
+            // treat contradictory kernel observations as uncertain.
+            if !pidfd.has_exited().unwrap_or(false) {
+                return GroupInspection {
+                    liveness: GroupLiveness::Uncertain,
+                    escaped_descendants: Vec::new(),
+                    dead_group_members: 0,
+                };
+            }
+            // The kernel reports zero tasks left on the pinned `PIDTYPE_PGID` list.
+            // Best-effort `/proc` scan still captures any already-escaped descendants.
+            let escaped_descendants = scan_proc_group_with_limit(
+                proc_root,
+                leader_pid,
+                leader_starttime,
+                known_group_pids,
+                MAX_PROC_PIDS,
+            )
+            .map(|inspection| inspection.escaped_descendants)
+            .unwrap_or_default();
+            GroupInspection {
+                liveness: GroupLiveness::VerifiedEmpty,
+                escaped_descendants,
+                dead_group_members: 0,
+            }
+        }
+        Err(_) => GroupInspection {
+            liveness: GroupLiveness::Uncertain,
+            escaped_descendants: Vec::new(),
+            dead_group_members: 0,
+        },
+        Ok(()) => {
+            let Ok(mut inspection) = scan_proc_group_with_limit(
+                proc_root,
+                leader_pid,
+                leader_starttime,
+                known_group_pids,
+                MAX_PROC_PIDS,
+            ) else {
+                return GroupInspection {
+                    liveness: GroupLiveness::Uncertain,
+                    escaped_descendants: Vec::new(),
+                    dead_group_members: 0,
+                };
+            };
+            // While `pidfd.send_signal_process_group(0)` succeeds (`Ok(())`), the kernel still
+            // reports at least one member in the pinned group. A `/proc` scan with zero live
+            // members—even if it observes a zombie sibling—only proves that sibling exited, so
+            // liveness remains `Uncertain` until kernel `ESRCH` confirms the group is empty.
+            if inspection.liveness != GroupLiveness::HasLiveMembers {
+                inspection.liveness = GroupLiveness::Uncertain;
+            }
+            inspection
+        }
+    }
+}
+
+pub fn group_has_live_members(
+    proc_root: &Path,
+    leader_pid: u32,
+    leader_starttime: u64,
+) -> io::Result<GroupLiveness> {
+    let mut known = HashSet::from([leader_pid]);
+    Ok(scan_proc_group(proc_root, leader_pid, leader_starttime, &mut known)?.liveness)
+}
+
+pub fn detect_escaped_descendants(
+    proc_root: &Path,
+    leader_pid: u32,
+    leader_starttime: u64,
+    known_group_pids: &mut HashSet<u32>,
+) -> io::Result<Vec<u32>> {
+    Ok(
+        scan_proc_group(proc_root, leader_pid, leader_starttime, known_group_pids)?
+            .escaped_descendants,
+    )
+}
+
+pub fn scan_proc_group(
+    proc_root: &Path,
+    leader_pid: u32,
+    leader_starttime: u64,
+    known_group_pids: &mut HashSet<u32>,
+) -> io::Result<GroupInspection> {
+    scan_proc_group_with_limit(
+        proc_root,
+        leader_pid,
+        leader_starttime,
+        known_group_pids,
+        MAX_PROC_PIDS,
+    )
+}
+
+pub(crate) fn scan_proc_group_with_limit(
+    proc_root: &Path,
+    leader_pid: u32,
+    leader_starttime: u64,
+    known_group_pids: &mut HashSet<u32>,
+    max_pids: usize,
+) -> io::Result<GroupInspection> {
+    let proc_dir = open(proc_root, PROC_DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+    let entries = Dir::read_from(&proc_dir).map_err(io::Error::from)?;
+    let euid = geteuid().as_raw();
+
+    let mut live_candidates = Vec::new();
+    let mut dead_group_members = 0usize;
+    let mut scanned = 0usize;
+    let mut incomplete = false;
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            break;
+        };
+        let name_bytes = entry.file_name().to_bytes();
+        let Some(pid) = parse_decimal_u32(name_bytes) else {
+            continue;
+        };
+        scanned += 1;
+        if scanned > max_pids {
+            incomplete = true;
+            break;
+        }
+        match read_pid_stat(&proc_dir, entry.file_name(), pid, euid) {
+            Ok(StatRead::Parsed(stat)) => {
+                if stat.starttime < leader_starttime {
+                    continue;
+                }
+                if matches!(stat.state, 'Z' | 'X' | 'x') {
+                    if stat.pgrp == leader_pid {
+                        dead_group_members += 1;
+                        known_group_pids.insert(stat.pid);
+                    }
+                    continue;
+                }
+                live_candidates.push(stat);
+            }
+            Ok(StatRead::GoneOrOtherUser) => {}
+            Ok(StatRead::Uncertain) | Err(_) => {
+                incomplete = true;
+            }
+        }
+    }
+
+    let mut has_live_members = false;
+    for stat in &live_candidates {
+        if stat.pgrp == leader_pid {
+            has_live_members = true;
+            known_group_pids.insert(stat.pid);
+        }
+    }
+
+    let mut escaped_set = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for stat in &live_candidates {
+            if stat.pgrp != leader_pid
+                && !escaped_set.contains(&stat.pid)
+                && (known_group_pids.contains(&stat.ppid) || escaped_set.contains(&stat.ppid))
+            {
+                escaped_set.insert(stat.pid);
+                changed = true;
+            }
+        }
+    }
+
+    let mut escaped_descendants: Vec<u32> = escaped_set.into_iter().collect();
+    escaped_descendants.sort_unstable();
+
+    let liveness = if has_live_members {
+        GroupLiveness::HasLiveMembers
+    } else if incomplete {
+        GroupLiveness::Uncertain
+    } else {
+        GroupLiveness::VerifiedEmpty
+    };
+
+    Ok(GroupInspection {
+        liveness,
+        escaped_descendants,
+        dead_group_members,
+    })
+}
+
+pub fn poll_pidfd_until_exit_or_cancel(pidfd: RawFd, cancel_fd: RawFd) -> bool {
+    let mut fds = [
+        libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: cancel_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: `fds` points to 2 valid `pollfd` entries with open descriptors owned by the caller.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if fds[1].revents != 0 {
+            return false;
+        }
+        if fds[0].revents != 0 {
+            return true;
+        }
+    }
+}
+
+fn read_pid_stat(
+    proc_dir: impl AsFd,
+    pid_name: &CStr,
+    pid: u32,
+    euid: u32,
+) -> io::Result<StatRead> {
+    let process = match openat(&proc_dir, pid_name, PIN_DIRECTORY, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::SRCH) => return Ok(StatRead::GoneOrOtherUser),
+        Err(Errno::ACCESS | Errno::PERM) => return Ok(StatRead::Uncertain),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = match fstat(&process) {
+        Ok(meta) => meta,
+        Err(Errno::NOENT | Errno::SRCH) => return Ok(StatRead::GoneOrOtherUser),
+        Err(Errno::ACCESS | Errno::PERM) => return Ok(StatRead::Uncertain),
+        Err(error) => return Err(error.into()),
+    };
+    if meta.st_uid != euid {
+        return Ok(StatRead::GoneOrOtherUser);
+    }
+    let stat_fd = match openat(
+        &process,
+        "stat",
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::SRCH) => return Ok(StatRead::GoneOrOtherUser),
+        Err(Errno::ACCESS | Errno::PERM) => return Ok(StatRead::Uncertain),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::with_capacity(512);
+    if File::from(stat_fd)
+        .take(MAX_STAT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_STAT_BYTES
+    {
+        return Ok(StatRead::Uncertain);
+    }
+    Ok(match parse_proc_stat(pid, &bytes) {
+        Some(stat) => StatRead::Parsed(stat),
+        None => StatRead::Uncertain,
+    })
+}
+
+pub(crate) fn parse_proc_stat(expected_pid: u32, bytes: &[u8]) -> Option<ProcStat> {
+    let lparen = bytes.iter().position(|&b| b == b'(')?;
+    let pid_bytes = bytes[..lparen].trim_ascii();
+    if parse_decimal_u32(pid_bytes) != Some(expected_pid) {
+        return None;
+    }
+    let rparen = bytes.windows(2).rposition(|w| w == b") ")?;
+    if rparen <= lparen {
+        return None;
+    }
+    // Parse only the numeric/ASCII fields after `(comm) `; `(comm)` may contain arbitrary bytes.
+    let after = std::str::from_utf8(&bytes[rparen + 2..]).ok()?;
+    let mut fields = after.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    // Skip fields 6..=21 (16 tokens) to reach field 22 (`starttime`).
+    let starttime = fields.nth(16)?.parse::<u64>().ok()?;
+    Some(ProcStat {
+        pid: expected_pid,
+        state,
+        ppid,
+        pgrp,
+        starttime,
+    })
+}
+
+fn parse_decimal_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
+}

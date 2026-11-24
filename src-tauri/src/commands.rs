@@ -45,6 +45,14 @@ enum ErrorCode {
     CwdUnavailable,
     InvalidHealthUrl,
     ManifestUnavailable,
+    ServiceNotApproved,
+    ServiceAlreadyRunning,
+    ServiceNotRunning,
+    ServiceRunNotFound,
+    ServiceRunning,
+    ServiceSpawnFailed,
+    ServiceStopFailed,
+    ForceStopNotReady,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,7 +156,11 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             services::create_service_definition,
             services::update_service_definition,
             services::approve_service_definition,
-            services::delete_service_definition
+            services::delete_service_definition,
+            services::start_service,
+            services::stop_service,
+            services::force_stop_service,
+            services::list_service_runs
         ])
 }
 
