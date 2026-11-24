@@ -15,7 +15,8 @@ use uuid::Uuid;
 use self::{
     env::{EnvPreviewDto, ExecutionEnv},
     manifest::{
-        ManifestReadStatus, ProjectScriptsDto, bounded_display, read_script_entry, suggest_scripts,
+        ManifestReadStatus, ProjectScriptsDto, bounded_display, read_script_entry,
+        suggest_scripts_with_env,
     },
     validation::{
         ApprovalDigestInput, ManifestSource, compute_approval_digest, display_text,
@@ -270,6 +271,15 @@ impl<'a> ServiceRepository<'a> {
         &self,
         project_id: Uuid,
     ) -> Result<ProjectScriptsDto, ServiceError> {
+        self.suggest_project_scripts_with_env(project_id, ExecutionEnv::from_process())
+            .await
+    }
+
+    pub async fn suggest_project_scripts_with_env(
+        &self,
+        project_id: Uuid,
+        exec_env: ExecutionEnv,
+    ) -> Result<ProjectScriptsDto, ServiceError> {
         let project = ProjectRepository::with_probe(self.pool, self.probe.clone())
             .stored_project(project_id)
             .await?;
@@ -277,7 +287,11 @@ impl<'a> ServiceRepository<'a> {
         let probe = self.probe.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let root = project.verified_root_with_probe(&probe)?;
-            Ok::<_, ProjectError>(suggest_scripts(&project_id_str, root))
+            Ok::<_, ProjectError>(suggest_scripts_with_env(
+                &project_id_str,
+                root,
+                exec_env.path_os.as_deref(),
+            ))
         })
         .await
         .map_err(|_| ServiceError::Task)?

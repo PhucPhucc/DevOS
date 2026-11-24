@@ -277,6 +277,7 @@ pub(super) async fn remove_project<R: Runtime>(
         .remove_checked(input.project_id, service_count)
         .await
         .map_err(project_error)?;
+    supervisor.purge_project_logs(&service_ids);
     Ok(RemoveResult::Removed)
 }
 

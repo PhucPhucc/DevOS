@@ -214,10 +214,17 @@ fn package_json_suggestions_handle_lockfiles_caps_and_unsafe_files() {
             .unwrap();
         let services = store.services();
 
-        // Missing package.json, default runner bun.
+        // Missing package.json, default runner bun when no runner is on PATH.
         let missing_dir = fixture.path().join("missing-pkg");
         let missing_id = register_project(&store, &missing_dir).await;
-        let missing = services.suggest_project_scripts(missing_id).await.unwrap();
+        let empty_env = ExecutionEnv {
+            path_os: None,
+            vars: Vec::new(),
+        };
+        let missing = services
+            .suggest_project_scripts_with_env(missing_id, empty_env)
+            .await
+            .unwrap();
         assert_eq!(missing.status, ManifestReadStatus::Missing);
         assert_eq!(missing.runner, "bun");
         assert_eq!(missing.runner_source, RunnerSource::Default);
@@ -1362,5 +1369,246 @@ fn tracked_snapshot_missing_complete_script_text_fails_before_approval_and_leave
             ))
         ));
         assert!(services.list_with_env(exec_env).await.unwrap().is_empty());
+    });
+}
+
+fn create_secure_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    // Explicitly strip group/world write bits in case the process umask is permissive.
+    for ancestor in path.ancestors() {
+        if let Ok(meta) = fs::symlink_metadata(ancestor)
+            && meta.is_dir()
+            && meta.permissions().mode() & 0o022 != 0
+        {
+            let _ = fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755));
+        }
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn user_toolchain_path_augmentation_appends_verified_dirs_after_system_path_and_updates_vars() {
+    let fixture = tempdir().unwrap();
+    let sys_bin = fixture.path().join("usr-bin");
+    let home_dir = fixture.path().join("home");
+    create_secure_dir(&sys_bin);
+    create_secure_dir(&home_dir);
+
+    let bun_bin = home_dir.join(".bun/bin");
+    let cargo_bin = home_dir.join(".cargo/bin");
+    let pnpm_dir = home_dir.join(".local/share/pnpm");
+    let nvm_v20 = home_dir.join(".nvm/versions/node/v20.10.0/bin");
+    let nvm_v22 = home_dir.join(".nvm/versions/node/v22.14.0/bin");
+    for dir in [&bun_bin, &cargo_bin, &pnpm_dir, &nvm_v20, &nvm_v22] {
+        create_secure_dir(dir);
+    }
+
+    let sys_tool = fs::canonicalize(create_executable(&sys_bin, "shared-tool"))
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    create_executable(&bun_bin, "shared-tool");
+    let expected_bun = fs::canonicalize(create_executable(&bun_bin, "bun"))
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    let expected_cargo = fs::canonicalize(create_executable(&cargo_bin, "cargo"))
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    let expected_pnpm = fs::canonicalize(create_executable(&pnpm_dir, "pnpm"))
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    create_executable(&nvm_v20, "npm");
+    let expected_npm = fs::canonicalize(create_executable(&nvm_v22, "npm"))
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap();
+
+    let uid = rustix::process::geteuid().as_raw();
+    let env = ExecutionEnv::from_env_with_user_dirs(
+        vec![
+            (OsString::from("PATH"), sys_bin.as_os_str().to_owned()),
+            (OsString::from("HOME"), home_dir.as_os_str().to_owned()),
+            (OsString::from("LANG"), OsString::from("C.UTF-8")),
+        ],
+        Some(&home_dir),
+        None,
+        uid,
+    );
+
+    assert_eq!(
+        resolve_executable("shared-tool", env.path_os.as_deref()).unwrap(),
+        sys_tool,
+        "system/existing PATH entry must win over appended user toolchain directories"
+    );
+    assert_eq!(
+        resolve_executable("bun", env.path_os.as_deref()).unwrap(),
+        expected_bun
+    );
+    assert_eq!(
+        resolve_executable("cargo", env.path_os.as_deref()).unwrap(),
+        expected_cargo
+    );
+    assert_eq!(
+        resolve_executable("pnpm", env.path_os.as_deref()).unwrap(),
+        expected_pnpm
+    );
+    assert_eq!(
+        resolve_executable("npm", env.path_os.as_deref()).unwrap(),
+        expected_npm,
+        "highest nvm semver v22.14.0 must be selected over v20.10.0"
+    );
+
+    let pairs = env.filtered_env_pairs();
+    let path_pair = pairs
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .expect("PATH must be included in filtered_env_pairs");
+    assert_eq!(Some(path_pair.1.as_os_str()), env.path_os.as_deref());
+    let split: Vec<_> = std::env::split_paths(&path_pair.1).collect();
+    assert_eq!(split[0], sys_bin);
+}
+
+#[test]
+fn user_toolchain_dirs_reject_writable_symlinked_or_foreign_uid_directories() {
+    let fixture = tempdir().unwrap();
+    let sys_bin = fixture.path().join("usr-bin");
+    let home_dir = fixture.path().join("home");
+    create_secure_dir(&sys_bin);
+    create_secure_dir(&home_dir);
+
+    let group_writable = home_dir.join(".bun/bin");
+    create_secure_dir(&group_writable);
+    create_executable(&group_writable, "bun");
+    fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o775)).unwrap();
+
+    let world_writable = home_dir.join(".cargo/bin");
+    create_secure_dir(&world_writable);
+    create_executable(&world_writable, "cargo");
+    fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let writable_target = fixture.path().join("writable-target");
+    create_secure_dir(&writable_target);
+    create_executable(&writable_target, "localtool");
+    fs::set_permissions(&writable_target, fs::Permissions::from_mode(0o777)).unwrap();
+    let symlink_local_bin = home_dir.join(".local/bin");
+    create_secure_dir(symlink_local_bin.parent().unwrap());
+    symlink(&writable_target, &symlink_local_bin).unwrap();
+
+    let clean_deno = home_dir.join(".deno/bin");
+    create_secure_dir(&clean_deno);
+    create_executable(&clean_deno, "deno");
+
+    let uid = rustix::process::geteuid().as_raw();
+    let env = ExecutionEnv::from_env_with_user_dirs(
+        vec![
+            (OsString::from("PATH"), sys_bin.as_os_str().to_owned()),
+            (OsString::from("HOME"), home_dir.as_os_str().to_owned()),
+        ],
+        Some(&home_dir),
+        None,
+        uid,
+    );
+
+    assert!(matches!(
+        resolve_executable("bun", env.path_os.as_deref()),
+        Err(ServiceError::ExecutableNotFound)
+    ));
+    assert!(matches!(
+        resolve_executable("cargo", env.path_os.as_deref()),
+        Err(ServiceError::ExecutableNotFound)
+    ));
+    assert!(matches!(
+        resolve_executable("localtool", env.path_os.as_deref()),
+        Err(ServiceError::ExecutableNotFound)
+    ));
+    assert!(resolve_executable("deno", env.path_os.as_deref()).is_ok());
+
+    // Wrong expected UID rejects even clean 0o755 user toolchain directories.
+    let wrong_uid_env = ExecutionEnv::from_env_with_user_dirs(
+        vec![
+            (OsString::from("PATH"), sys_bin.as_os_str().to_owned()),
+            (OsString::from("HOME"), home_dir.as_os_str().to_owned()),
+        ],
+        Some(&home_dir),
+        None,
+        uid.saturating_add(1),
+    );
+    assert_eq!(
+        wrong_uid_env.path_os.as_deref(),
+        Some(sys_bin.as_os_str()),
+        "foreign-UID user toolchain directories must never be added to PATH"
+    );
+    assert!(matches!(
+        resolve_executable("deno", wrong_uid_env.path_os.as_deref()),
+        Err(ServiceError::ExecutableNotFound)
+    ));
+}
+
+#[test]
+fn suggest_project_scripts_prefers_installed_runner_only_when_no_lockfile_exists() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let services = store.services();
+
+        let sys_bin = fixture.path().join("usr-bin");
+        let home_dir = fixture.path().join("home");
+        let nvm_v22 = home_dir.join(".nvm/versions/node/v22.14.0/bin");
+        create_secure_dir(&sys_bin);
+        create_secure_dir(&nvm_v22);
+        create_executable(&nvm_v22, "npm");
+
+        let uid = rustix::process::geteuid().as_raw();
+        let npm_only_env = ExecutionEnv::from_env_with_user_dirs(
+            vec![
+                (OsString::from("PATH"), sys_bin.as_os_str().to_owned()),
+                (OsString::from("HOME"), home_dir.as_os_str().to_owned()),
+            ],
+            Some(&home_dir),
+            None,
+            uid,
+        );
+
+        let no_lock_dir = fixture.path().join("no-lock");
+        let no_lock_id = register_project(&store, &no_lock_dir).await;
+        fs::write(
+            no_lock_dir.join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+
+        let no_lock = services
+            .suggest_project_scripts_with_env(no_lock_id, npm_only_env.clone())
+            .await
+            .unwrap();
+        assert_eq!(no_lock.runner, "npm");
+        assert_eq!(no_lock.runner_source, RunnerSource::Default);
+        assert_eq!(no_lock.suggestions[0].suggested_executable, "npm");
+
+        let with_lock_dir = fixture.path().join("with-bun-lock");
+        let with_lock_id = register_project(&store, &with_lock_dir).await;
+        fs::write(
+            with_lock_dir.join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        fs::write(with_lock_dir.join("bun.lock"), "").unwrap();
+
+        let with_lock = services
+            .suggest_project_scripts_with_env(with_lock_id, npm_only_env)
+            .await
+            .unwrap();
+        assert_eq!(with_lock.runner, "bun");
+        assert_eq!(with_lock.runner_source, RunnerSource::Lockfile);
+        assert_eq!(with_lock.suggestions[0].suggested_executable, "bun");
     });
 }

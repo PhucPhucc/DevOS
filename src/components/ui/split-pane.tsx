@@ -10,13 +10,14 @@ export function SplitPane({ children, inspector }: { children: ReactNode; inspec
   );
 }
 
-export function InspectorPane({ label, onClose, children }: {
+export function InspectorPane({ label, layout, onClose, children }: {
   label: string;
+  layout?: 'scroll' | 'fill';
   onClose?: () => void;
   children: ReactNode;
 }) {
   return (
-    <aside className="inspector-pane" aria-label={label} tabIndex={0}>
+    <aside className="inspector-pane" data-layout={layout} aria-label={label} tabIndex={0}>
       {onClose && (
         <button type="button" className="button icon-button inspector-close" onClick={onClose}
           aria-label={`Close ${label}`}>

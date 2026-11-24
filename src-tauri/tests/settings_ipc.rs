@@ -193,6 +193,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("stop_service", json!({"runId": uuid::Uuid::nil()})),
         ("force_stop_service", json!({"runId": uuid::Uuid::nil()})),
         ("list_service_runs", json!({})),
+        ("get_service_run_logs", json!({"runId": uuid::Uuid::nil()})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -732,6 +733,15 @@ fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
             "force_stop_service",
             json!({"runId": uuid::Uuid::nil(), "confirmed": true}),
         ),
+        (
+            "get_service_run_logs",
+            json!({"runId": uuid::Uuid::nil(), "extra": true}),
+        ),
+        ("get_service_run_logs", json!({"runId": "not-a-uuid"})),
+        (
+            "get_service_run_logs",
+            json!({"runId": uuid::Uuid::nil(), "afterSequence": 1, "beforeSequence": 5}),
+        ),
     ] {
         assert_eq!(
             invoke(&main, cmd, APP_ORIGIN, body).unwrap_err()["code"],
@@ -774,6 +784,16 @@ fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
         invoke(
             &main,
             "force_stop_service",
+            APP_ORIGIN,
+            json!({"runId": uuid::Uuid::nil()})
+        )
+        .unwrap_err()["code"],
+        "SERVICE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "get_service_run_logs",
             APP_ORIGIN,
             json!({"runId": uuid::Uuid::nil()})
         )

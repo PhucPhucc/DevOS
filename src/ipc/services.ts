@@ -139,6 +139,48 @@ export type ForceStopResult =
   | { outcome: 'alreadyExited'; run: ServiceRun }
   | { outcome: 'cancelled' };
 
+export type LogStream = 'stdout' | 'stderr';
+export type LogBufferStatus = 'available' | 'unavailable';
+export type LogUnavailableReason =
+  | 'evicted'
+  | 'previousSession'
+  | 'leftRunning'
+  | 'supervisorUnavailable';
+
+export type ServiceLogEntry = {
+  sequence: number;
+  timestamp: string;
+  stream: LogStream;
+  text: string;
+  truncated: boolean;
+  redacted: boolean;
+};
+
+export type GetServiceRunLogsInput = {
+  runId: string;
+  afterSequence?: number | null;
+  beforeSequence?: number | null;
+  limit?: number | null;
+};
+
+export type ServiceRunLogs = {
+  serviceId: string;
+  runId: string;
+  status: LogBufferStatus;
+  unavailableReason: LogUnavailableReason | null;
+  entries: ServiceLogEntry[];
+  firstRetainedSequence: number | null;
+  lastSequence: number;
+  hasMoreBefore: boolean;
+  gapBeforeCursor: boolean;
+  retainedBytes: number;
+  maxBytes: number;
+  droppedLines: number;
+  droppedBytes: number;
+  truncatedLines: number;
+  redactedCount: number;
+};
+
 type Commands = {
   list_service_definitions: { args: Record<string, never>; result: { services: ServiceDefinition[] } };
   suggest_project_scripts: { args: { projectId: string }; result: ProjectScripts };
@@ -150,6 +192,7 @@ type Commands = {
   stop_service: { args: { runId: string }; result: ServiceRun };
   force_stop_service: { args: { runId: string }; result: ForceStopResult };
   list_service_runs: { args: Record<string, never>; result: ServiceRunList };
+  get_service_run_logs: { args: GetServiceRunLogsInput; result: ServiceRunLogs };
 };
 
 async function invokeServices<T extends keyof Commands>(
@@ -201,4 +244,8 @@ export function forceStopService(runId: string) {
 
 export function listServiceRuns() {
   return invokeServices('list_service_runs', {});
+}
+
+export function getServiceRunLogs(input: GetServiceRunLogsInput) {
+  return invokeServices('get_service_run_logs', input);
 }

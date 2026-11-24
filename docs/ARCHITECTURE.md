@@ -50,8 +50,8 @@ type IpcError = {
 
 `updatedAt` is a UTC ISO 8601 timestamp on saved values. The renderer normalizes unexpected transport rejections to a safe `INTERNAL` error. Production loads `tauri://localhost` and permits only the `ipc:` scheme in `connect-src`. Development uses the exact loopback Vite origin with its own CSP. The native navigation policy also rejects new windows.
 
-The planned owned-service events include service ID, run ID, sequence, timestamp and a bounded payload. Callers reconcile state after reconnecting.
+Owned-service logs use the typed `get_service_run_logs` request/response cursor contract (`serviceId`, `runId`, `sequence`, `timestamp`, `stream`, bounded plain-text entries, and `afterSequence` / `beforeSequence` reconciliation), keeping `core:event:*` disabled on the `main` webview.
 ## State
-TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. A Rust supervisor will own live processes in a later phase.
+TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. The Rust `ServiceSupervisor` owns live service runs and bounded in-memory log buffers.
 ## Testing
 Phase 0 tests use isolated SQLite files and Tauri's mock runtime to exercise the generated capability and IPC contract. Desktop smoke tests use temporary XDG directories. See the [Foundation release gate](modules/00-foundation.md) for the verified runtime and compositor results.

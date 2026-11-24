@@ -67,6 +67,9 @@ export function workspaceMutationOptions(client: QueryClient, onRemoved: () => v
         return previous;
       });
       if (result.outcome === 'removed') {
+        client.removeQueries({ queryKey: ['services', 'logs'] });
+        client.removeQueries({ queryKey: ['services', 'run-logs-lru'] });
+        client.removeQueries({ queryKey: ['services', 'run-logs-status'] });
         onRemoved();
       }
       if (result.outcome === 'removed' || result.outcome === 'reverified') {

@@ -12,7 +12,7 @@ use devos::{
         services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
         settings::SettingsRepository,
     },
-    services::{ServiceRunState, ServiceSupervisor},
+    services::{LogBufferStatus, LogQueryCursor, ServiceRunState, ServiceSupervisor},
 };
 use serde_json::Value;
 use tauri::async_runtime::block_on;
@@ -20,7 +20,7 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 const SERVICE_FIXTURE_SRC: &str = r#"
-use std::{env, fs, process::ExitCode, thread, time::Duration};
+use std::{env, fs, io::Write, process::ExitCode, thread, time::Duration};
 
 unsafe extern "C" {
     fn fork() -> i32;
@@ -70,8 +70,32 @@ fn main() -> ExitCode {
             fs::write(&tmp_info, format!("{leader_pid} {shim_pid} {escaped}")).unwrap();
             fs::rename(&tmp_info, info_file).unwrap();
 
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            out.write_all(b"pre-quit-stdout-ready\n").unwrap();
+            out.flush().unwrap();
+            err.write_all(b"pre-quit-stderr-ready\n").unwrap();
+            err.flush().unwrap();
+
             while !std::path::Path::new(trigger_file).exists() {
                 thread::sleep(Duration::from_millis(20));
+            }
+            // Write > 256 KiB to BOTH stdout and stderr AFTER DevOS owner exited (with SIGPIPE=SIG_DFL!).
+            // Without the shim's POLLERR non-blocking drain on fds 10/11, this would immediately die
+            // with SIGPIPE or deadlock at the 64 KiB Linux pipe capacity!
+            let line = vec![b'P'; 4_095];
+            for _ in 0..72 {
+                if out.write_all(&line).is_err() || out.write_all(b"\n").is_err() {
+                    return ExitCode::from(81);
+                }
+                if err.write_all(&line).is_err() || err.write_all(b"\n").is_err() {
+                    return ExitCode::from(82);
+                }
+            }
+            let _ = out.flush();
+            let _ = err.flush();
+            if let Some(post_quit_marker) = args.get(4) {
+                fs::write(post_quit_marker, "wrote-over-256kib-post-quit").unwrap();
             }
             ExitCode::SUCCESS
         }
@@ -180,6 +204,7 @@ fn subprocess_leave_running_owner_helper() {
     let fixture_bin = PathBuf::from(std::env::var_os("DEVOS_SUBPROC_FIXTURE_BIN").unwrap());
     let info_file = PathBuf::from(std::env::var_os("DEVOS_SUBPROC_INFO_FILE").unwrap());
     let trigger_file = PathBuf::from(std::env::var_os("DEVOS_SUBPROC_TRIGGER_FILE").unwrap());
+    let post_quit_file = PathBuf::from(std::env::var_os("DEVOS_SUBPROC_POST_QUIT_FILE").unwrap());
 
     block_on(async {
         let store = SettingsRepository::open(&app_data).await.unwrap();
@@ -210,6 +235,7 @@ fn subprocess_leave_running_owner_helper() {
                         "hold-until-trigger".into(),
                         info_file.to_str().unwrap().to_owned(),
                         trigger_file.to_str().unwrap().to_owned(),
+                        post_quit_file.to_str().unwrap().to_owned(),
                     ],
                     relative_cwd: String::new(),
                     health_url: None,
@@ -257,6 +283,31 @@ fn subprocess_leave_running_owner_helper() {
                 "service fixture never wrote PIDs"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Verify pre-quit stdout & stderr were captured by DevOS without the shim stealing bytes!
+        let run_uuid = Uuid::parse_str(&run.run_id).unwrap();
+        let log_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let captured = supervisor
+                .get_run_logs(
+                    run_uuid,
+                    LogQueryCursor::validate(None, None, None).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(captured.status, LogBufferStatus::Available);
+            if captured.entries.len() >= 2 {
+                let texts: Vec<&str> = captured.entries.iter().map(|e| e.text.as_str()).collect();
+                assert!(texts.contains(&"pre-quit-stdout-ready"));
+                assert!(texts.contains(&"pre-quit-stderr-ready"));
+                break;
+            }
+            assert!(
+                Instant::now() < log_deadline,
+                "pre-quit logs did not arrive"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
         // Run the real Git worker (`--devos-git-status-worker`) while the service shim is active.
@@ -441,6 +492,7 @@ fn leave_running_and_quit_subprocess_releases_lock_and_shim_reaps_cleanly() {
         compile_rust_bin(&bin_dir, "session_manager_standin", SESSION_MANAGER_SRC);
     let info_file = temp.path().join("running_pids.txt");
     let trigger_file = temp.path().join("exit.trigger");
+    let post_quit_file = temp.path().join("post_quit_write.ok");
     let owner_done_file = temp.path().join("owner.done");
     let reaped_log_file = temp.path().join("reaped.log");
 
@@ -460,6 +512,7 @@ fn leave_running_and_quit_subprocess_releases_lock_and_shim_reaps_cleanly() {
         .env("DEVOS_SUBPROC_FIXTURE_BIN", &fixture_bin)
         .env("DEVOS_SUBPROC_INFO_FILE", &info_file)
         .env("DEVOS_SUBPROC_TRIGGER_FILE", &trigger_file)
+        .env("DEVOS_SUBPROC_POST_QUIT_FILE", &post_quit_file)
         .spawn()
         .unwrap();
 
@@ -532,6 +585,10 @@ fn leave_running_and_quit_subprocess_releases_lock_and_shim_reaps_cleanly() {
 
     let session_status = session_child.wait().unwrap();
     assert!(session_status.success());
+    assert_eq!(
+        fs::read_to_string(&post_quit_file).unwrap(),
+        "wrote-over-256kib-post-quit"
+    );
 
     assert!(!pid_exists(leader_pid));
     assert!(!pid_exists(escaped_pid));

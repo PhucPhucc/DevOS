@@ -27,6 +27,7 @@ fn main() {
         "stop_service",
         "force_stop_service",
         "list_service_runs",
+        "get_service_run_logs",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

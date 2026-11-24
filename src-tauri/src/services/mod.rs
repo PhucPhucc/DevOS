@@ -1,7 +1,13 @@
+pub mod logs;
 pub mod pidfd;
 pub mod shim;
 #[cfg(test)]
 mod tests;
+
+pub use self::logs::{
+    LogBufferStatus, LogQueryCursor, LogStream, LogUnavailableReason, MAX_RUN_LOG_BYTES,
+    ServiceLogEntryDto, ServiceRunLogsDto,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -37,8 +43,9 @@ use self::{
     },
     shim::{
         SHIM_ARGUMENT, SHIM_CWD_FD, SHIM_ENV_FD, SHIM_FIRST_CLOSED_FD, SHIM_GATE_FD, SHIM_PID_FD,
-        SHIM_STATUS_FD, STATUS_FRAME_LEN, TAG_EXEC_ERR, TAG_EXEC_OK, TAG_LEADER_EXITED,
-        TAG_LEADER_SIGNALED, decode_status_frame, encode_env_payload,
+        SHIM_STATUS_FD, SHIM_STDERR_DRAIN_FD, SHIM_STDERR_FD, SHIM_STDOUT_DRAIN_FD, SHIM_STDOUT_FD,
+        STATUS_FRAME_LEN, TAG_EXEC_ERR, TAG_EXEC_OK, TAG_LEADER_EXITED, TAG_LEADER_SIGNALED,
+        decode_status_frame, encode_env_payload,
     },
 };
 use crate::repositories::{
@@ -244,6 +251,7 @@ struct SupervisorInner {
     project_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     service_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     runs: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<RunRecord>>>>>,
+    logs: logs::LogRetentionStore,
     unflushed_terminal_runs: StdMutex<HashMap<String, ServiceRunDto>>,
     escaped_warnings: StdMutex<HashSet<String>>,
     eligible_force_stop_runs: StdMutex<HashSet<(String, String)>>,
@@ -311,6 +319,7 @@ struct RunRecord {
     pidfd: Option<Arc<PidFd>>,
     observed_group_pids: HashSet<u32>,
     cancel_monitor_write: Option<OwnedFd>,
+    cancel_log_readers_tx: Option<watch::Sender<bool>>,
     sigterm_tx: watch::Sender<u64>,
     sigterm_rx: watch::Receiver<u64>,
     done_tx: watch::Sender<bool>,
@@ -383,6 +392,7 @@ enum HandshakeOutcome {
         leader_pid: u32,
         pidfd: Arc<PidFd>,
         leader_starttime: u64,
+        status_read: Option<OwnedFd>,
     },
 }
 
@@ -394,10 +404,14 @@ enum LeaderExit {
 
 struct MonitorTarget {
     status_read: Option<OwnedFd>,
+    expect_leader_status: bool,
     pidfd: Arc<PidFd>,
     cancel_read: OwnedFd,
     leader_pid: u32,
     leader_starttime: u64,
+    cancel_log_readers_tx: watch::Sender<bool>,
+    stdout_reader_handle: tokio::task::JoinHandle<()>,
+    stderr_reader_handle: tokio::task::JoinHandle<()>,
 }
 
 enum LockOutcome {
@@ -507,6 +521,7 @@ impl ServiceSupervisor {
             project_locks: StdMutex::new(HashMap::new()),
             service_locks: StdMutex::new(HashMap::new()),
             runs: Arc::new(AsyncMutex::new(HashMap::new())),
+            logs: logs::LogRetentionStore::default(),
             unflushed_terminal_runs: StdMutex::new(HashMap::new()),
             escaped_warnings: StdMutex::new(HashSet::new()),
             eligible_force_stop_runs: StdMutex::new(HashSet::new()),
@@ -774,6 +789,26 @@ impl ServiceSupervisor {
         let Ok((env_read, env_write)) = cloexec_pipe() else {
             return Err(SupervisorError::SpawnFailed);
         };
+        let Ok((stdout_read_fd, stdout_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok((stderr_read_fd, stderr_write)) = cloexec_pipe() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok(stdout_drain) = stdout_read_fd.try_clone() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok(stderr_drain) = stderr_read_fd.try_clone() else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok(stdout_receiver) = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_read_fd)
+        else {
+            return Err(SupervisorError::SpawnFailed);
+        };
+        let Ok(stderr_receiver) = tokio::net::unix::pipe::Receiver::from_owned_fd(stderr_read_fd)
+        else {
+            return Err(SupervisorError::SpawnFailed);
+        };
 
         let run_id = Uuid::new_v4().to_string();
         let started_at: String = sqlx::query_scalar(
@@ -786,6 +821,8 @@ impl ServiceSupervisor {
         .fetch_one(&self.inner.pool)
         .await?;
 
+        let log_buffer = self.inner.logs.register_run(&service_id_str, &run_id);
+        let (cancel_log_readers_tx, cancel_log_readers_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         let (sigterm_tx, sigterm_rx) = watch::channel(0u64);
         let run_record = Arc::new(AsyncMutex::new(RunRecord {
@@ -811,6 +848,7 @@ impl ServiceSupervisor {
             pidfd: None,
             observed_group_pids: HashSet::new(),
             cancel_monitor_write: None,
+            cancel_log_readers_tx: Some(cancel_log_readers_tx.clone()),
             sigterm_tx,
             sigterm_rx,
             done_tx,
@@ -851,11 +889,15 @@ impl ServiceSupervisor {
         let gate_read_raw = gate_read.as_raw_fd();
         let status_write_raw = status_write.as_raw_fd();
         let env_read_raw = env_read.as_raw_fd();
+        let stdout_write_raw = stdout_write.as_raw_fd();
+        let stderr_write_raw = stderr_write.as_raw_fd();
+        let stdout_drain_raw = stdout_drain.as_raw_fd();
+        let stderr_drain_raw = stderr_drain.as_raw_fd();
         // SAFETY: `pre_exec` uses only async-signal-safe syscalls between fork and exec.
-        // Only descriptors `0..=2` (`/dev/null`) and `3..=7` (`SHIM_PID_FD`, `SHIM_GATE_FD`,
-        // `SHIM_STATUS_FD`, `SHIM_CWD_FD`, `SHIM_ENV_FD`) have `FD_CLOEXEC` cleared;
-        // `close_range(8, u32::MAX, CLOSE_RANGE_CLOEXEC)` ensures the kernel closes all app
-        // descriptors (including `supervisor.lock` and SQLite) when `execve` enters the per-run shim.
+        // Only descriptors `0..=2` (`/dev/null`) and `3..=11` (`SHIM_PID_FD`..=`SHIM_STDERR_DRAIN_FD`)
+        // have `FD_CLOEXEC` cleared; `close_range(12, u32::MAX, CLOSE_RANGE_CLOEXEC)` ensures the
+        // kernel closes all app descriptors (including `supervisor.lock` and SQLite) when `execve`
+        // enters the per-run shim.
         unsafe {
             command.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
@@ -882,6 +924,22 @@ impl ServiceSupervisor {
                 if tmp_env < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                let tmp_stdout = libc::fcntl(stdout_write_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_stdout < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_stderr = libc::fcntl(stderr_write_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_stderr < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_stdout_drain = libc::fcntl(stdout_drain_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_stdout_drain < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let tmp_stderr_drain = libc::fcntl(stderr_drain_raw, libc::F_DUPFD_CLOEXEC, min_fd);
+                if tmp_stderr_drain < 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 if libc::dup2(tmp_pid, SHIM_PID_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -895,6 +953,18 @@ impl ServiceSupervisor {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::dup2(tmp_env, SHIM_ENV_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_stdout, SHIM_STDOUT_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_stderr, SHIM_STDERR_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_stdout_drain, SHIM_STDOUT_DRAIN_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(tmp_stderr_drain, SHIM_STDERR_DRAIN_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::close_range(
@@ -923,6 +993,10 @@ impl ServiceSupervisor {
         drop(gate_read);
         drop(status_write);
         drop(env_read);
+        drop(stdout_write);
+        drop(stderr_write);
+        drop(stdout_drain);
+        drop(stderr_drain);
 
         let mut shim_child = match spawn_result {
             Ok(child) => child,
@@ -1031,6 +1105,7 @@ impl ServiceSupervisor {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    status_read: Some(status_read),
                 };
             }
 
@@ -1046,6 +1121,7 @@ impl ServiceSupervisor {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    status_read: Some(status_read),
                 };
             }
             let (tag, value, _) = decode_status_frame(&exec_frame);
@@ -1063,6 +1139,7 @@ impl ServiceSupervisor {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    status_read: Some(status_read),
                 }
             }
         })
@@ -1086,12 +1163,25 @@ impl ServiceSupervisor {
                 leader_pid,
                 pidfd,
                 leader_starttime,
+                status_read,
             } => {
                 // Keep the per-run subreaper alive so it continues reaping adopted/detached
                 // descendants even when `TAG_EXEC_OK` was lost after releasing the pre-exec gate.
                 tauri::async_runtime::spawn(async move {
                     let _ = shim_child.wait().await;
                 });
+                let stdout_reader_handle = tokio::spawn(logs::read_stream_loop(
+                    stdout_receiver,
+                    logs::LogStream::Stdout,
+                    Arc::clone(&log_buffer),
+                    cancel_log_readers_rx.clone(),
+                ));
+                let stderr_reader_handle = tokio::spawn(logs::read_stream_loop(
+                    stderr_receiver,
+                    logs::LogStream::Stderr,
+                    Arc::clone(&log_buffer),
+                    cancel_log_readers_rx,
+                ));
                 let mut done_rx = self
                     .apply_post_release_sigkill(
                         &run_id,
@@ -1106,11 +1196,15 @@ impl ServiceSupervisor {
                     inner,
                     Arc::clone(&run_record),
                     MonitorTarget {
-                        status_read: None,
+                        status_read,
+                        expect_leader_status: false,
                         pidfd,
                         cancel_read,
                         leader_pid,
                         leader_starttime,
+                        cancel_log_readers_tx,
+                        stdout_reader_handle,
+                        stderr_reader_handle,
                     },
                 ));
                 let _ = tokio::time::timeout(
@@ -1127,6 +1221,19 @@ impl ServiceSupervisor {
         tauri::async_runtime::spawn(async move {
             let _ = shim_child.wait().await;
         });
+
+        let stdout_reader_handle = tokio::spawn(logs::read_stream_loop(
+            stdout_receiver,
+            logs::LogStream::Stdout,
+            Arc::clone(&log_buffer),
+            cancel_log_readers_rx.clone(),
+        ));
+        let stderr_reader_handle = tokio::spawn(logs::read_stream_loop(
+            stderr_receiver,
+            logs::LogStream::Stderr,
+            Arc::clone(&log_buffer),
+            cancel_log_readers_rx,
+        ));
 
         let pending_stop = {
             let mut record = run_record.lock().await;
@@ -1146,10 +1253,14 @@ impl ServiceSupervisor {
             Arc::clone(&run_record),
             MonitorTarget {
                 status_read: Some(status_read),
+                expect_leader_status: true,
                 pidfd: Arc::clone(&pidfd),
                 cancel_read,
                 leader_pid,
                 leader_starttime,
+                cancel_log_readers_tx,
+                stdout_reader_handle,
+                stderr_reader_handle,
             },
         ));
 
@@ -1221,6 +1332,7 @@ impl ServiceSupervisor {
     pub(crate) async fn insert_starting_run_for_test(&self, service_id: Uuid) -> ServiceRunDto {
         let run_id = Uuid::new_v4().to_string();
         let service_id_str = service_id.to_string();
+        let _ = self.inner.logs.register_run(&service_id_str, &run_id);
         let started_at: String = sqlx::query_scalar(
             "INSERT INTO service_runs (id, service_id, state, started_at)
              VALUES (?, ?, 'starting', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -1257,6 +1369,7 @@ impl ServiceSupervisor {
             pidfd: None,
             observed_group_pids: HashSet::new(),
             cancel_monitor_write: None,
+            cancel_log_readers_tx: None,
             sigterm_tx,
             sigterm_rx,
             done_tx,
@@ -1646,6 +1759,7 @@ impl ServiceSupervisor {
             runs.values().cloned().collect()
         };
         if active_locks.is_empty() {
+            self.inner.logs.clear_all();
             return true;
         }
 
@@ -1696,6 +1810,9 @@ impl ServiceSupervisor {
         if self.has_active_runs() {
             all_finished = false;
         }
+        if all_finished {
+            self.inner.logs.clear_all();
+        }
         all_finished
     }
 
@@ -1706,6 +1823,7 @@ impl ServiceSupervisor {
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
         if entries.is_empty() {
+            self.inner.logs.clear_all();
             return Ok(());
         }
 
@@ -1741,6 +1859,9 @@ impl ServiceSupervisor {
             record.state = ServiceRunState::Unknown;
             record.outcome_reason = Some("left_running_on_exit".to_owned());
             record.graceful_stop_deadline = None;
+            if let Some(cancel_logs) = record.cancel_log_readers_tx.take() {
+                let _ = cancel_logs.send(true);
+            }
             record.cancel_monitor_write.take();
             if let Some(Some(ended_at)) = ended_timestamps.remove(&run_id) {
                 record.ended_at = Some(ended_at);
@@ -1748,7 +1869,78 @@ impl ServiceSupervisor {
             record.notify_sigterm_progress();
             let _ = record.done_tx.send(true);
         }
+        self.inner.logs.clear_all();
         Ok(())
+    }
+
+    pub fn purge_service_logs(&self, service_id: Uuid) {
+        self.inner.logs.purge_service(&service_id.to_string());
+    }
+
+    pub fn purge_project_logs(&self, service_ids: &[Uuid]) {
+        let ids: HashSet<String> = service_ids.iter().map(Uuid::to_string).collect();
+        self.inner.logs.purge_services(&ids);
+    }
+
+    pub async fn get_run_logs(
+        &self,
+        run_id: Uuid,
+        cursor: LogQueryCursor,
+    ) -> Result<ServiceRunLogsDto, SupervisorError> {
+        let run_id_str = run_id.to_string();
+        if self.inner.available
+            && let Some(buffer) = self.inner.logs.get_buffer(&run_id_str)
+        {
+            return Ok(buffer.lock().unwrap().query(cursor));
+        }
+
+        if let Some(unflushed) = self
+            .inner
+            .unflushed_terminal_runs
+            .lock()
+            .unwrap()
+            .get(&run_id_str)
+            .cloned()
+        {
+            let reason = if !self.inner.available {
+                LogUnavailableReason::SupervisorUnavailable
+            } else if unflushed.outcome_reason.as_deref() == Some("left_running_on_exit") {
+                LogUnavailableReason::LeftRunning
+            } else if self.inner.logs.was_evicted(&run_id_str) {
+                LogUnavailableReason::Evicted
+            } else {
+                LogUnavailableReason::PreviousSession
+            };
+            return Ok(ServiceRunLogsDto::unavailable(
+                unflushed.service_id,
+                run_id_str,
+                reason,
+            ));
+        }
+
+        let stored: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT service_id, outcome_reason FROM service_runs WHERE id = ?")
+                .bind(&run_id_str)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+
+        let Some((service_id, outcome_reason)) = stored else {
+            return Err(SupervisorError::RunNotFound);
+        };
+
+        let reason = if !self.inner.available {
+            LogUnavailableReason::SupervisorUnavailable
+        } else if outcome_reason.as_deref() == Some("left_running_on_exit") {
+            LogUnavailableReason::LeftRunning
+        } else if self.inner.logs.was_evicted(&run_id_str) {
+            LogUnavailableReason::Evicted
+        } else {
+            LogUnavailableReason::PreviousSession
+        };
+
+        Ok(ServiceRunLogsDto::unavailable(
+            service_id, run_id_str, reason,
+        ))
     }
 
     fn send_group_signal(&self, pidfd: &PidFd, signal: libc::c_int) -> io::Result<()> {
@@ -2097,10 +2289,30 @@ impl ServiceSupervisor {
             record.done_tx.clone()
         };
 
+        self.inner.logs.mark_terminal(run_id);
         if self.inner.runs.lock().await.remove(run_id).is_some() {
             self.inner.active_run_count.fetch_sub(1, Ordering::SeqCst);
         }
         let _ = done_tx.send(true);
+    }
+}
+
+async fn drain_and_join_log_readers(
+    cancel_log_readers_tx: &watch::Sender<bool>,
+    mut stdout_handle: tokio::task::JoinHandle<()>,
+    mut stderr_handle: tokio::task::JoinHandle<()>,
+) {
+    let drained = tokio::time::timeout(logs::LOG_POST_EXIT_DRAIN_TIMEOUT, async {
+        let _ = (&mut stdout_handle).await;
+        let _ = (&mut stderr_handle).await;
+    })
+    .await
+    .is_ok();
+
+    if !drained {
+        let _ = cancel_log_readers_tx.send(true);
+        let _ = stdout_handle.await;
+        let _ = stderr_handle.await;
     }
 }
 
@@ -2111,10 +2323,14 @@ async fn monitor_run(
 ) {
     let MonitorTarget {
         status_read,
+        expect_leader_status,
         pidfd,
         cancel_read,
         leader_pid,
         leader_starttime,
+        cancel_log_readers_tx,
+        stdout_reader_handle,
+        stderr_reader_handle,
     } = target;
     let pidfd_raw = pidfd.as_raw_fd();
     let exited = tokio::task::spawn_blocking(move || {
@@ -2125,6 +2341,8 @@ async fn monitor_run(
     .unwrap_or(false);
 
     if !exited {
+        let _ = cancel_log_readers_tx.send(true);
+        drop(status_read);
         return;
     }
 
@@ -2133,13 +2351,17 @@ async fn monitor_run(
     {
         let mut record = run_record.lock().await;
         if record.state == ServiceRunState::Unknown {
+            let _ = cancel_log_readers_tx.send(true);
+            drop(status_read);
             return;
         }
         refresh_escaped_warning(&mut record, &inner.proc_root());
     }
 
-    let leader_exit = match status_read {
-        Some(status_read) => tokio::task::spawn_blocking(move || {
+    // Retain `held_status_read` until group liveness is verified empty AND bounded post-exit
+    // log draining completes so the shim never sees `POLLERR` while outliving group children log.
+    let (leader_exit, held_status_read) = match (status_read, expect_leader_status) {
+        (Some(status_read), true) => tokio::task::spawn_blocking(move || {
             let mut frame = [0u8; STATUS_FRAME_LEN];
             if read_exact_with_timeout(
                 status_read.as_raw_fd(),
@@ -2148,23 +2370,27 @@ async fn monitor_run(
             )
             .is_err()
             {
-                return LeaderExit::Missing;
+                return (LeaderExit::Missing, Some(status_read));
             }
-            match decode_status_frame(&frame) {
+            let exit = match decode_status_frame(&frame) {
                 (TAG_LEADER_EXITED, code, _) => LeaderExit::Exited(code),
                 (TAG_LEADER_SIGNALED, sig, _) => LeaderExit::Signaled(sig),
                 _ => LeaderExit::Missing,
-            }
+            };
+            (exit, Some(status_read))
         })
         .await
-        .unwrap_or(LeaderExit::Missing),
-        None => LeaderExit::Missing,
+        .unwrap_or((LeaderExit::Missing, None)),
+        (held, false) => (LeaderExit::Missing, held),
+        (None, true) => (LeaderExit::Missing, None),
     };
 
     loop {
         let liveness = {
             let mut record = run_record.lock().await;
             if record.state == ServiceRunState::Unknown || record.cancel_monitor_write.is_none() {
+                let _ = cancel_log_readers_tx.send(true);
+                drop(held_status_read);
                 return;
             }
             #[cfg(test)]
@@ -2206,6 +2432,14 @@ async fn monitor_run(
         }
         tokio::time::sleep(GROUP_POLL_INTERVAL).await;
     }
+
+    drain_and_join_log_readers(
+        &cancel_log_readers_tx,
+        stdout_reader_handle,
+        stderr_reader_handle,
+    )
+    .await;
+    drop(held_status_read);
 
     let (exit_code, raw_signal) = match leader_exit {
         LeaderExit::Exited(code) => (Some(code), None),
@@ -2283,6 +2517,7 @@ async fn monitor_run(
         record.graceful_stop_deadline = None;
         record.pidfd = None;
         record.cancel_monitor_write = None;
+        record.cancel_log_readers_tx = None;
 
         if !persisted {
             inner
@@ -2299,6 +2534,7 @@ async fn monitor_run(
                 .unwrap()
                 .insert(record.run_id.clone());
         }
+        inner.logs.mark_terminal(&record.run_id);
         record.notify_sigterm_progress();
         (record.run_id.clone(), record.done_tx.clone())
     };

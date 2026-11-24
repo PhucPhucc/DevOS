@@ -2,18 +2,23 @@ import { mutationOptions, queryOptions, type QueryClient } from '@tanstack/react
 import { AttentionPoll, type PollClock, pollClock } from '../../app/attention-poll';
 import type { WindowAttention } from '../../app/window-attention';
 import {
+  getServiceRunLogs,
   listServiceDefinitions,
   listServiceRuns,
   startService,
   suggestProjectScripts,
   type ApprovalStatus,
   type ForceStopResult,
+  type GetServiceRunLogsInput,
+  type LogUnavailableReason,
   type ManifestReadStatus,
   type ProjectScripts,
   type ServiceDefinition,
+  type ServiceLogEntry,
   type ServiceMutationResult,
   type ServiceRun,
   type ServiceRunList,
+  type ServiceRunLogs,
   type ServiceRunState,
 } from '../../ipc/services';
 import { normalizeIpcError, type IpcError } from '../../ipc/settings';
@@ -400,5 +405,399 @@ export function formatForceStopFeedback(result: ForceStopResult): string {
         return 'Process group terminated, but final exit status could not be verified.';
       }
       return 'Service force-stopped.';
+  }
+}
+
+export const MAX_CLIENT_LOG_ENTRIES = 2_000;
+export const MAX_CACHED_LOG_RUNS = 5;
+export const DEFAULT_RENDERED_LOG_LINES = 300;
+export const DEFAULT_LOG_FETCH_LIMIT = 500;
+export const EARLIER_LOG_FETCH_LIMIT = 300;
+
+export const serviceLogsPrefixKey = ['services', 'logs'] as const;
+export const serviceRunLogsKey = (runId: string) => ['services', 'logs', runId] as const;
+export const serviceLogsLruKey = ['services', 'run-logs-lru'] as const;
+export const serviceRunLogsStatusKey = ['services', 'run-logs-status'] as const;
+
+export type ServiceRunLogsStatus = {
+  runId: string | null;
+  active: boolean;
+  fetching: boolean;
+  loadingEarlier: boolean;
+  failure: IpcError | null;
+};
+
+export const emptyServiceRunLogsStatus: ServiceRunLogsStatus = {
+  runId: null,
+  active: false,
+  fetching: false,
+  loadingEarlier: false,
+  failure: null,
+};
+
+export function safeLogText(value: string): string {
+  return Array.from(value, (character) => {
+    const code = character.codePointAt(0)!;
+    if (code === 9) return character;
+    const control = code < 32 || (code >= 127 && code <= 159);
+    const bidi =
+      code === 0x061c ||
+      (code >= 0x200e && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x206f);
+    return control || bidi ? `\\u{${code.toString(16)}}` : character;
+  }).join('');
+}
+
+export function formatLogUnavailableMessage(reason: LogUnavailableReason | null): string {
+  switch (reason) {
+    case 'evicted':
+      return 'Log buffer unavailable. Earlier session logs for this run were evicted after reaching the in-memory retention limit (logs are never stored on disk).';
+    case 'previousSession':
+      return 'Log buffer unavailable. Logs are kept in memory for the current DevOS session only and are not stored across app restarts.';
+    case 'leftRunning':
+      return 'Log buffer unavailable. This service was left running outside DevOS when an earlier session closed; logs are kept in memory for supervised runs only.';
+    case 'supervisorUnavailable':
+    case null:
+      return 'Log buffer unavailable while the service supervisor is inactive.';
+  }
+}
+
+function sortUniqueEntries(entries: readonly ServiceLogEntry[]): ServiceLogEntry[] {
+  const bySeq = new Map<number, ServiceLogEntry>();
+  for (const entry of entries) {
+    bySeq.set(entry.sequence, entry);
+  }
+  return [...bySeq.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
+export function mergeServiceRunLogs(
+  previous: ServiceRunLogs | undefined,
+  incoming: ServiceRunLogs,
+  mode: 'tail' | 'before' = 'tail',
+): ServiceRunLogs {
+  if (incoming.status === 'unavailable') {
+    return { ...incoming, entries: [] };
+  }
+
+  const minRetained = incoming.firstRetainedSequence;
+  if (!previous || previous.status !== 'available' || previous.runId !== incoming.runId) {
+    const sorted = sortUniqueEntries(incoming.entries).filter(
+      (entry) => minRetained === null || entry.sequence >= minRetained,
+    );
+    const bounded =
+      sorted.length > MAX_CLIENT_LOG_ENTRIES
+        ? sorted.slice(-MAX_CLIENT_LOG_ENTRIES)
+        : sorted;
+    const hasMoreBefore = Boolean(
+      incoming.hasMoreBefore ||
+        (minRetained !== null && bounded.length > 0 && bounded[0].sequence > minRetained),
+    );
+    return { ...incoming, entries: bounded, hasMoreBefore };
+  }
+
+  if (
+    mode === 'tail' &&
+    incoming.entries.length === 0 &&
+    incoming.firstRetainedSequence === previous.firstRetainedSequence &&
+    !incoming.gapBeforeCursor
+  ) {
+    return {
+      ...incoming,
+      entries: previous.entries,
+      hasMoreBefore: Boolean(
+        previous.hasMoreBefore ||
+          (minRetained !== null &&
+            previous.entries.length > 0 &&
+            previous.entries[0].sequence > minRetained),
+      ),
+      gapBeforeCursor: previous.gapBeforeCursor,
+    };
+  }
+
+  const retainedPrevious =
+    mode === 'tail' && incoming.gapBeforeCursor
+      ? []
+      : previous.entries.filter((entry) => minRetained === null || entry.sequence >= minRetained);
+
+  const combined = sortUniqueEntries(
+    mode === 'before'
+      ? [...incoming.entries, ...retainedPrevious]
+      : [...retainedPrevious, ...incoming.entries],
+  ).filter((entry) => minRetained === null || entry.sequence >= minRetained);
+
+  const bounded =
+    combined.length > MAX_CLIENT_LOG_ENTRIES
+      ? mode === 'before'
+        ? combined.slice(0, MAX_CLIENT_LOG_ENTRIES)
+        : combined.slice(-MAX_CLIENT_LOG_ENTRIES)
+      : combined;
+
+  const hasMoreBefore = Boolean(
+    (mode === 'before' ? incoming.hasMoreBefore : previous.hasMoreBefore || incoming.hasMoreBefore) ||
+      (minRetained !== null && bounded.length > 0 && bounded[0].sequence > minRetained),
+  );
+
+  return {
+    ...incoming,
+    entries: bounded,
+    lastSequence: mode === 'before' ? previous.lastSequence : incoming.lastSequence,
+    hasMoreBefore,
+    gapBeforeCursor: mode === 'tail' ? incoming.gapBeforeCursor : previous.gapBeforeCursor,
+  };
+}
+
+export function upsertServiceRunLogs(
+  client: QueryClient,
+  incoming: ServiceRunLogs,
+  mode: 'tail' | 'before' = 'tail',
+): ServiceRunLogs {
+  const key = serviceRunLogsKey(incoming.runId);
+  const previous = client.getQueryData<ServiceRunLogs>(key);
+  const merged = mergeServiceRunLogs(previous, incoming, mode);
+  client.setQueryData<ServiceRunLogs>(key, merged);
+
+  const currentLru = client.getQueryData<string[]>(serviceLogsLruKey) ?? [];
+  const nextLru = [...currentLru.filter((id) => id !== incoming.runId), incoming.runId];
+  while (nextLru.length > MAX_CACHED_LOG_RUNS) {
+    const evictedId = nextLru.shift();
+    if (evictedId) {
+      client.removeQueries({ queryKey: serviceRunLogsKey(evictedId), exact: true });
+    }
+  }
+  client.setQueryData<string[]>(serviceLogsLruKey, nextLru);
+  return merged;
+}
+
+export function purgeAllServiceLogs(client: QueryClient) {
+  client.removeQueries({ queryKey: serviceLogsPrefixKey });
+  client.removeQueries({ queryKey: serviceLogsLruKey });
+  client.removeQueries({ queryKey: serviceRunLogsStatusKey });
+}
+
+export function purgeServiceLogsForService(
+  client: QueryClient,
+  serviceId: string,
+  knownRunIds: readonly string[] = [],
+) {
+  const runIdsToRemove = new Set<string>(knownRunIds);
+  const queries = client.getQueryCache().findAll({ queryKey: serviceLogsPrefixKey });
+  for (const query of queries) {
+    const data = query.state.data as ServiceRunLogs | undefined;
+    const keyRunId = typeof query.queryKey[2] === 'string' ? query.queryKey[2] : undefined;
+    if (data?.serviceId === serviceId && keyRunId) {
+      runIdsToRemove.add(keyRunId);
+    }
+  }
+  if (runIdsToRemove.size === 0) return;
+
+  for (const runId of runIdsToRemove) {
+    client.removeQueries({ queryKey: serviceRunLogsKey(runId), exact: true });
+  }
+  const currentLru = client.getQueryData<string[]>(serviceLogsLruKey);
+  if (currentLru) {
+    client.setQueryData<string[]>(
+      serviceLogsLruKey,
+      currentLru.filter((id) => !runIdsToRemove.has(id)),
+    );
+  }
+}
+
+export type ServiceLogWatchTarget = {
+  runId: string;
+  active: boolean;
+};
+
+export class ServiceRunLogsMonitor {
+  private readonly poll: AttentionPoll;
+  private attention: WindowAttention = 'hidden';
+  private target: ServiceLogWatchTarget | null = null;
+  private readonly drainedTerminalRuns = new Set<string>();
+  private targetRevision = 0;
+
+  constructor(
+    private readonly client: QueryClient,
+    private readonly read: (input: GetServiceRunLogsInput) => Promise<ServiceRunLogs> = getServiceRunLogs,
+    time: PollClock = pollClock,
+  ) {
+    this.poll = new AttentionPoll(
+      {
+        interval: 1_000,
+        sample: (isCurrent) => this.sample(isCurrent),
+        onAttention: (active) =>
+          this.updateStatus((status) => ({
+            ...status,
+            active,
+            fetching: false,
+          })),
+        onStart: () =>
+          this.updateStatus((status) => ({
+            ...status,
+            fetching: true,
+          })),
+      },
+      time,
+    );
+  }
+
+  setAttention = (mode: WindowAttention) => {
+    this.attention = mode;
+    if (mode !== 'hidden') {
+      this.poll.setInterval(mode === 'focused' ? 1_000 : 5_000);
+    }
+    this.syncPoll();
+  };
+
+  setTarget = (next: ServiceLogWatchTarget | null) => {
+    const prev = this.target;
+    if (prev?.runId === next?.runId && prev?.active === next?.active) {
+      return;
+    }
+
+    const sameRunBecameTerminal =
+      Boolean(prev && next && prev.runId === next.runId && prev.active && !next.active);
+    const sameRunReactivated =
+      Boolean(prev && next && prev.runId === next.runId && !prev.active && next.active);
+
+    if (sameRunReactivated && next) {
+      this.drainedTerminalRuns.delete(next.runId);
+    }
+
+    const runChanged = prev?.runId !== next?.runId;
+    this.target = next;
+
+    if (runChanged) {
+      this.targetRevision++;
+      this.poll.setActive(false);
+      this.updateStatus(() => ({
+        runId: next?.runId ?? null,
+        active: false,
+        fetching: false,
+        loadingEarlier: false,
+        failure: null,
+      }));
+    }
+
+    this.syncPoll();
+
+    if (sameRunBecameTerminal && this.attention !== 'hidden') {
+      void this.poll.refresh();
+    }
+  };
+
+  manualRefresh = async () => {
+    const current = this.target;
+    if (!current || this.attention === 'hidden') return;
+    if (!current.active && this.drainedTerminalRuns.has(current.runId)) {
+      this.drainedTerminalRuns.delete(current.runId);
+      this.syncPoll();
+    }
+    await this.poll.refresh();
+  };
+
+  loadEarlier = async (limit: number = EARLIER_LOG_FETCH_LIMIT): Promise<boolean> => {
+    const current = this.target;
+    if (!current) return false;
+    const cached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(current.runId));
+    const firstSeq = cached?.entries[0]?.sequence;
+    if (!cached || cached.status !== 'available' || firstSeq === undefined) return false;
+    if (cached.entries.length >= MAX_CLIENT_LOG_ENTRIES) return false;
+
+    const revision = this.targetRevision;
+    const runId = current.runId;
+    this.updateStatus((status) => ({ ...status, loadingEarlier: true, failure: null }));
+    try {
+      const snapshot = await this.read({
+        runId,
+        beforeSequence: firstSeq,
+        limit,
+      });
+      if (this.targetRevision !== revision || this.target?.runId !== runId) return false;
+      upsertServiceRunLogs(this.client, snapshot, 'before');
+      this.updateStatus((status) => ({ ...status, loadingEarlier: false, failure: null }));
+      return true;
+    } catch (error) {
+      if (this.targetRevision !== revision || this.target?.runId !== runId) return false;
+      this.updateStatus((status) => ({
+        ...status,
+        loadingEarlier: false,
+        failure: normalizeIpcError(error, 'DevOS could not load earlier service logs.'),
+      }));
+      return false;
+    }
+  };
+
+  private shouldPoll(): boolean {
+    if (this.attention === 'hidden' || !this.target) return false;
+    if (this.target.active) return true;
+    return !this.drainedTerminalRuns.has(this.target.runId);
+  }
+
+  private syncPoll() {
+    this.poll.setActive(this.shouldPoll());
+  }
+
+  private async sample(isCurrent: () => boolean): Promise<boolean> {
+    const startedTarget = this.target;
+    if (!startedTarget) return false;
+    const revision = this.targetRevision;
+    const { runId, active: startedWhileActive } = startedTarget;
+
+    const readTail = async () => {
+      const cached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(runId));
+      const afterSequence = cached?.status === 'available' ? cached.lastSequence : undefined;
+      const result = await this.read({
+        runId,
+        ...(afterSequence !== undefined ? { afterSequence } : {}),
+        limit: DEFAULT_LOG_FETCH_LIMIT,
+      });
+      if (!isCurrent() || this.targetRevision !== revision || this.target?.runId !== runId) {
+        return false;
+      }
+      upsertServiceRunLogs(this.client, result, 'tail');
+      this.updateStatus((status) => ({
+        ...status,
+        runId,
+        fetching: false,
+        failure: null,
+      }));
+      return true;
+    };
+
+    try {
+      if (!(await readTail())) return false;
+
+      if (startedWhileActive && this.target && !this.target.active) {
+        this.updateStatus((status) => ({ ...status, fetching: true }));
+        if (!(await readTail())) return false;
+      }
+
+      if (this.target && !this.target.active) {
+        this.drainedTerminalRuns.add(runId);
+        this.poll.setActive(false);
+      }
+      return true;
+    } catch (error) {
+      if (!isCurrent() || this.targetRevision !== revision || this.target?.runId !== runId) {
+        return false;
+      }
+      this.updateStatus((status) => ({
+        ...status,
+        runId,
+        fetching: false,
+        failure: normalizeIpcError(error, 'DevOS could not refresh service logs.'),
+      }));
+      if (this.target && !this.target.active) {
+        this.poll.setActive(false);
+      }
+      return true;
+    }
+  }
+
+  private updateStatus(reduce: (state: ServiceRunLogsStatus) => ServiceRunLogsStatus) {
+    this.client.setQueryData<ServiceRunLogsStatus>(
+      serviceRunLogsStatusKey,
+      (state) => reduce(state ?? emptyServiceRunLogsStatus),
+    );
   }
 }

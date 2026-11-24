@@ -15,15 +15,17 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 use super::{
-    ForceStopResult, ForceStopTarget, ServiceRunState, ServiceSupervisor, SupervisorError,
+    ForceStopResult, ForceStopTarget, LogBufferStatus, LogQueryCursor, LogStream,
+    LogUnavailableReason, MAX_RUN_LOG_BYTES, ServiceRunState, ServiceSupervisor, SupervisorError,
     TestHold,
     pidfd::{
         GroupLiveness, PidFd, check_process_group_liveness, group_has_live_members,
         parse_proc_stat, read_leader_stat, scan_proc_group_with_limit,
     },
     shim::{
-        CLOSE_RANGE_CLOEXEC_FLAG, MAX_ENV_BYTES, MAX_ENV_VARS, O_CLOEXEC_FLAG, SHIM_STATUS_FD,
-        decode_env_payload, encode_env_payload,
+        CLOSE_RANGE_CLOEXEC_FLAG, MAX_ENV_BYTES, MAX_ENV_VARS, O_CLOEXEC_FLAG, O_NONBLOCK_FLAG,
+        SHIM_FIRST_CLOSED_FD, SHIM_STATUS_FD, SHIM_STDERR_DRAIN_FD, SHIM_STDERR_FD,
+        SHIM_STDOUT_DRAIN_FD, SHIM_STDOUT_FD, decode_env_payload, encode_env_payload,
     },
 };
 use crate::repositories::{
@@ -222,6 +224,85 @@ fn main() -> ExitCode {
             let _ = fs::write(leader_marker, format!("{}", std::process::id()));
             if leader_ms > 0 {
                 thread::sleep(Duration::from_millis(leader_ms));
+            }
+            ExitCode::SUCCESS
+        }
+        "emit-rich-logs" => {
+            // Split multi-byte UTF-8 🚀 (F0 9F 9A 80), progress \r, ANSI/OSC/bidi, secrets, and group child stderr.
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            out.write_all(&b"rocket="[..]).unwrap();
+            out.write_all(&"🚀".as_bytes()[..2]).unwrap();
+            out.flush().unwrap();
+            thread::sleep(Duration::from_millis(15));
+            out.write_all(&"🚀\r\n".as_bytes()[2..]).unwrap();
+            out.write_all(b"Step 1/3\rStep 2/3\rStep 3/3\r\n").unwrap();
+            out.write_all(
+                "\x1b[32mINFO\x1b[0m\t\x1b]8;;https://bad.invalid\x1b\\bidi=\u{202e}clean\n"
+                    .as_bytes(),
+            )
+            .unwrap();
+            out.write_all(
+                b"conn=postgres://user:pass123@localhost:5432/app Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret token=ghp_abcdefghijklmnopqrstuvwx12\n",
+            )
+            .unwrap();
+            out.flush().unwrap();
+
+            let child = unsafe { fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                thread::sleep(Duration::from_millis(120));
+                err.write_all(b"group-child-final-stderr --api-key=supersecret\n")
+                    .unwrap();
+                err.flush().unwrap();
+                unsafe { _exit(0); }
+            }
+            ExitCode::SUCCESS
+        }
+        "emit-flood-and-long" => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            let empties = vec![b'\n'; 8_500];
+            out.write_all(&empties).unwrap();
+            let mut long_line = vec![b'L'; 65_536];
+            long_line.push(b'\n');
+            err.write_all(&long_line).unwrap();
+            err.flush().unwrap();
+            let mut row = vec![b'M'; 2_048];
+            row.push(b'\n');
+            for idx in 0..620 {
+                if idx == 619 {
+                    let tail = format!("FINAL-SEQ-{idx}\n");
+                    out.write_all(tail.as_bytes()).unwrap();
+                } else {
+                    out.write_all(&row).unwrap();
+                }
+            }
+            out.flush().unwrap();
+            ExitCode::SUCCESS
+        }
+        "escaped-stdio-writer" => {
+            let done_marker = args.get(2).expect("done marker");
+            let mut out = std::io::stdout();
+            out.write_all(b"leader-before-exit\n").unwrap();
+            out.flush().unwrap();
+
+            let pid = unsafe { fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe { setsid(); }
+                // Keep inherited stdout/stderr open past the 150ms post-exit drain and write > 128 KiB
+                // after DevOS detaches so any missing shim drain would raise SIGPIPE or block!
+                let chunk = vec![b'E'; 4_096];
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(12));
+                    if out.write_all(&chunk).is_err() || out.write_all(b"\n").is_err() {
+                        unsafe { _exit(91); }
+                    }
+                    let _ = out.flush();
+                }
+                fs::write(done_marker, "escaped-wrote-cleanly").unwrap();
+                unsafe { _exit(0); }
             }
             ExitCode::SUCCESS
         }
@@ -3348,6 +3429,12 @@ fn shim_and_target_enforce_strict_fd_isolation_and_exclude_lock_and_sqlite_fds()
         libc::CLOSE_RANGE_CLOEXEC
     );
     assert_eq!(O_CLOEXEC_FLAG, libc::O_CLOEXEC);
+    assert_eq!(O_NONBLOCK_FLAG, libc::O_NONBLOCK);
+    assert_eq!(SHIM_STDOUT_FD, 8);
+    assert_eq!(SHIM_STDERR_FD, 9);
+    assert_eq!(SHIM_STDOUT_DRAIN_FD, 10);
+    assert_eq!(SHIM_STDERR_DRAIN_FD, 11);
+    assert_eq!(SHIM_FIRST_CLOSED_FD, 12);
     block_on(async {
         let fixture = tempdir().unwrap();
         let app_data = fixture.path().join("app-data");
@@ -3434,6 +3521,19 @@ fn shim_and_target_enforce_strict_fd_isolation_and_exclude_lock_and_sqlite_fds()
             vec![0, 1, 2],
             "approved target must inherit only stdin, stdout, and stderr"
         );
+        let leader_stdin = fs::read_link(format!("/proc/{leader_pid}/fd/0")).unwrap();
+        let leader_stdout = fs::read_link(format!("/proc/{leader_pid}/fd/1"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let leader_stderr = fs::read_link(format!("/proc/{leader_pid}/fd/2"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(leader_stdin, Path::new("/dev/null"));
+        assert!(leader_stdout.starts_with("pipe:["));
+        assert!(leader_stderr.starts_with("pipe:["));
+        assert_ne!(leader_stdout, leader_stderr);
 
         let mut shim_fds = Vec::new();
         for entry in fs::read_dir(format!("/proc/{shim_pid}/fd")).unwrap() {
@@ -3451,8 +3551,15 @@ fn shim_and_target_enforce_strict_fd_isolation_and_exclude_lock_and_sqlite_fds()
         shim_fds.sort_unstable();
         assert_eq!(
             shim_fds,
-            vec![0, 1, 2, SHIM_STATUS_FD as u32],
-            "live shim after spawn must hold only stdio (0..=2) and status_write (5)"
+            vec![
+                0,
+                1,
+                2,
+                SHIM_STATUS_FD as u32,
+                SHIM_STDOUT_DRAIN_FD as u32,
+                SHIM_STDERR_DRAIN_FD as u32,
+            ],
+            "live shim after spawn must hold only stdio (0..=2), status_write (5), and backup drain read ends (10, 11)"
         );
         let shim_environ = fs::read(format!("/proc/{shim_pid}/environ")).unwrap();
         assert!(
@@ -3706,6 +3813,10 @@ fn spawn_with_handshake(env_cstrs: &[CString]) -> i32 {
         let _ = close(3);
         let _ = close(4);
         let _ = close(6);
+        let _ = close(8);
+        let _ = close(9);
+        let _ = close(10);
+        let _ = close(11);
     }
     pid
 }
@@ -4114,7 +4225,7 @@ fn shim_isolates_startup_environ_and_cwd_from_poison_vars_while_forwarding_allow
         ]);
 
         // 1. Live shim run: verify /proc/<shim_pid>/environ is empty, /proc/<shim_pid>/cwd is /,
-        //    and descriptors remain strictly [0, 1, 2, SHIM_STATUS_FD] while target gets [0, 1, 2].
+        //    and descriptors remain strictly [0, 1, 2, 5, 10, 11] while target gets [0, 1, 2].
         let live_run = supervisor
             .start_service_with_env(live_svc, isolated_env.clone())
             .await
@@ -4137,7 +4248,17 @@ fn shim_isolates_startup_environ_and_cwd_from_poison_vars_while_forwarding_allow
             .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
             .collect();
         shim_fds.sort_unstable();
-        assert_eq!(shim_fds, vec![0, 1, 2, SHIM_STATUS_FD as u32]);
+        assert_eq!(
+            shim_fds,
+            vec![
+                0,
+                1,
+                2,
+                SHIM_STATUS_FD as u32,
+                SHIM_STDOUT_DRAIN_FD as u32,
+                SHIM_STDERR_DRAIN_FD as u32,
+            ]
+        );
 
         let mut leader_fds: Vec<u32> = fs::read_dir(format!("/proc/{leader_pid}/fd"))
             .unwrap()
@@ -4769,5 +4890,304 @@ fn rollback_during_accepted_sigkill_cleanup_sends_no_duplicate_sigkill_and_prese
         assert_eq!(settled.outcome_reason.as_deref(), Some("force_stopped"));
         assert_eq!(settled.signal.as_deref(), Some("SIGKILL"));
         assert!(!supervisor.has_active_runs());
+    });
+}
+
+#[test]
+fn service_logs_capture_stdout_stderr_preserve_utf8_and_redact_secrets_and_ansi() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (_, svc_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-logs-rich"),
+            &bin_dir,
+            "RichLogsSvc",
+            &bin,
+            vec!["emit-rich-logs".into()],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+
+        let run = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let done = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        assert_eq!(done.state, ServiceRunState::Exited);
+
+        let run_uuid = Uuid::parse_str(&run.run_id).unwrap();
+        let logs = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(None, None, None).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logs.status, LogBufferStatus::Available);
+        assert_eq!(logs.unavailable_reason, None);
+        assert_eq!(logs.max_bytes, MAX_RUN_LOG_BYTES);
+        assert_eq!(logs.entries.len(), 5);
+        assert_eq!(logs.redacted_count, 2);
+
+        assert_eq!(logs.entries[0].stream, LogStream::Stdout);
+        assert_eq!(logs.entries[0].text, "rocket=🚀");
+        assert!(!logs.entries[0].redacted);
+
+        assert_eq!(logs.entries[1].text, "Step 3/3");
+        assert_eq!(logs.entries[2].text, "INFO\tbidi=\\u{202e}clean");
+
+        assert!(logs.entries[3].redacted);
+        assert!(!logs.entries[3].text.contains("pass123"));
+        assert!(!logs.entries[3].text.contains("eyJhbGciOi"));
+        assert!(!logs.entries[3].text.contains("ghp_abcdef"));
+
+        // Outliving group child stderr written 120ms after leader exit must be captured intact!
+        assert_eq!(logs.entries[4].stream, LogStream::Stderr);
+        assert_eq!(
+            logs.entries[4].text,
+            "group-child-final-stderr --api-key=[REDACTED]"
+        );
+        assert!(logs.entries[4].redacted);
+    });
+}
+
+#[test]
+fn service_logs_bound_floods_over_1mib_empty_lines_and_64kib_single_lines() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (_, svc_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-logs-flood"),
+            &bin_dir,
+            "FloodLogsSvc",
+            &bin,
+            vec!["emit-flood-and-long".into()],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+
+        let run = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let done = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        assert_eq!(done.state, ServiceRunState::Exited);
+
+        let run_uuid = Uuid::parse_str(&run.run_id).unwrap();
+        let logs = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(None, None, Some(200)).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logs.status, LogBufferStatus::Available);
+        assert!(logs.retained_bytes <= MAX_RUN_LOG_BYTES);
+        assert!(logs.dropped_lines > 8_000);
+        assert!(logs.dropped_bytes > 0);
+        assert_eq!(logs.truncated_lines, 15);
+        assert_eq!(logs.entries.len(), 200);
+        assert!(logs.has_more_before);
+        assert!(!logs.gap_before_cursor);
+        assert_eq!(logs.entries.last().unwrap().text, "FINAL-SEQ-619");
+
+        let incremental_gap = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(Some(1), None, Some(50)).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(incremental_gap.entries.len(), 50);
+        assert!(incremental_gap.gap_before_cursor);
+    });
+}
+
+#[test]
+fn escaped_setsid_descendant_holding_stdio_pipes_never_blocks_completion_or_hits_sigpipe() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+        let escaped_done = fixture.path().join("escaped-stdio.done");
+
+        let (_, svc_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-escaped-stdio"),
+            &bin_dir,
+            "EscapedStdioSvc",
+            &bin,
+            vec![
+                "escaped-stdio-writer".into(),
+                escaped_done.to_str().unwrap().to_owned(),
+            ],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(150),
+            Probe::Linux,
+        )
+        .await;
+
+        let started_wall = std::time::Instant::now();
+        let run = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let done = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        // Escaped child keeps writing for ~480ms, so `monitor_run` must finish right after the
+        // 150ms post-exit drain without waiting for the escaped descendant to close stdout!
+        assert!(
+            started_wall.elapsed() < Duration::from_millis(450),
+            "monitor_run blocked on escaped setsid() stdout writer: {:?}",
+            started_wall.elapsed()
+        );
+        assert_eq!(done.state, ServiceRunState::Exited);
+        assert!(done.escaped_descendants_warning);
+
+        // Wait for escaped descendant to finish writing >160 KiB post-detach; shim fallback drain
+        // must absorb all writes without SIGPIPE or 64 KiB pipe-full hang!
+        let msg = wait_for_file(&escaped_done).await;
+        assert_eq!(msg, "escaped-wrote-cleanly");
+    });
+}
+
+#[test]
+fn service_logs_report_evicted_previous_session_left_running_supervisor_unavailable_and_purge() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (proj_a, svc_a) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-ret-a"),
+            &bin_dir,
+            "RetSvcA",
+            &bin,
+            vec!["exit-0".into()],
+            "",
+        )
+        .await;
+        let (_proj_b, svc_b) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-ret-b"),
+            &bin_dir,
+            "RetSvcB",
+            &bin,
+            vec!["sleep".into(), "5000".into()],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(120),
+            Probe::Linux,
+        )
+        .await;
+
+        let mut run_ids = Vec::new();
+        for _ in 0..9 {
+            let r = supervisor
+                .start_service_with_env(svc_a, test_exec_env(&bin_dir))
+                .await
+                .unwrap();
+            let _ = wait_for_run_terminal(&supervisor, &r.run_id).await;
+            run_ids.push(Uuid::parse_str(&r.run_id).unwrap());
+        }
+
+        let cursor = LogQueryCursor::validate(None, None, None).unwrap();
+        let evicted = supervisor.get_run_logs(run_ids[0], cursor).await.unwrap();
+        assert_eq!(evicted.status, LogBufferStatus::Unavailable);
+        assert_eq!(
+            evicted.unavailable_reason,
+            Some(LogUnavailableReason::Evicted)
+        );
+        let retained = supervisor.get_run_logs(run_ids[8], cursor).await.unwrap();
+        assert_eq!(retained.status, LogBufferStatus::Available);
+
+        // Secondary supervisor instance cannot claim lock -> returns `SupervisorUnavailable`.
+        let second_sup = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(120),
+            Probe::Linux,
+        )
+        .await;
+        assert!(!second_sup.is_available());
+        let locked_out = second_sup.get_run_logs(run_ids[8], cursor).await.unwrap();
+        assert_eq!(locked_out.status, LogBufferStatus::Unavailable);
+        assert_eq!(
+            locked_out.unavailable_reason,
+            Some(LogUnavailableReason::SupervisorUnavailable)
+        );
+        drop(second_sup);
+
+        // Purge service A logs (`delete_service_definition` / `remove_project` path).
+        let _ = proj_a;
+        supervisor.purge_project_logs(&[svc_a]);
+        let after_purge = supervisor.get_run_logs(run_ids[8], cursor).await.unwrap();
+        assert_eq!(after_purge.status, LogBufferStatus::Unavailable);
+        assert_eq!(
+            after_purge.unavailable_reason,
+            Some(LogUnavailableReason::PreviousSession)
+        );
+
+        // Leave running & quit marks active run `left_running_on_exit` -> `LeftRunning`.
+        let live = supervisor
+            .start_service_with_env(svc_b, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let live_uuid = Uuid::parse_str(&live.run_id).unwrap();
+        assert!(supervisor.begin_close_check().await);
+        supervisor.leave_running_on_exit().await.unwrap();
+        let left_logs = supervisor.get_run_logs(live_uuid, cursor).await.unwrap();
+        assert_eq!(left_logs.status, LogBufferStatus::Unavailable);
+        assert_eq!(
+            left_logs.unavailable_reason,
+            Some(LogUnavailableReason::LeftRunning)
+        );
     });
 }

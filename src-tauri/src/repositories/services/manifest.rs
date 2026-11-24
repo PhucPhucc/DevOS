@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs::File,
     io::Read,
     os::fd::{AsFd, OwnedFd},
@@ -11,7 +12,10 @@ use rustix::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::validation::display_text;
+use super::{
+    env::ExecutionEnv,
+    validation::{display_text, resolve_executable},
+};
 
 pub const MAX_PACKAGE_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_SCRIPT_SUGGESTIONS: usize = 128;
@@ -85,6 +89,22 @@ pub fn infer_runner(root_fd: impl AsFd) -> (&'static str, RunnerSource) {
             && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
         {
             return (runner, RunnerSource::Lockfile);
+        }
+    }
+    ("bun", RunnerSource::Default)
+}
+
+pub fn infer_runner_with_env(
+    root_fd: impl AsFd,
+    path_env: Option<&OsStr>,
+) -> (&'static str, RunnerSource) {
+    let (runner, source) = infer_runner(root_fd);
+    if source == RunnerSource::Lockfile {
+        return (runner, RunnerSource::Lockfile);
+    }
+    for candidate in ["bun", "pnpm", "yarn", "npm"] {
+        if resolve_executable(candidate, path_env).is_ok() {
+            return (candidate, RunnerSource::Default);
         }
     }
     ("bun", RunnerSource::Default)
@@ -168,7 +188,16 @@ pub fn read_package_json_scripts(root_fd: impl AsFd) -> PackageJsonRead {
 }
 
 pub fn suggest_scripts(project_id: &str, root_fd: impl AsFd) -> ProjectScriptsDto {
-    let (runner, runner_source) = infer_runner(&root_fd);
+    let exec_env = ExecutionEnv::from_process();
+    suggest_scripts_with_env(project_id, root_fd, exec_env.path_os.as_deref())
+}
+
+pub fn suggest_scripts_with_env(
+    project_id: &str,
+    root_fd: impl AsFd,
+    path_env: Option<&OsStr>,
+) -> ProjectScriptsDto {
+    let (runner, runner_source) = infer_runner_with_env(&root_fd, path_env);
     match read_package_json_scripts(&root_fd) {
         PackageJsonRead::Failure(status) => ProjectScriptsDto {
             project_id: project_id.to_owned(),

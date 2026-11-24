@@ -1,9 +1,15 @@
 use std::{
-    collections::BTreeSet,
-    ffi::{OsStr, OsString},
+    collections::{BTreeSet, HashSet},
+    ffi::{CStr, OsStr, OsString},
+    fs,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
 };
 
+use rustix::fs::FileType;
 use serde::Serialize;
+
+const MAX_NVM_NODE_ENTRIES: usize = 64;
 
 const EXACT_DENYLIST: &[&str] = &[
     "DATABASE_URL",
@@ -59,10 +65,62 @@ pub struct ExecutionEnv {
 
 impl ExecutionEnv {
     pub fn from_process() -> Self {
-        Self {
-            path_os: std::env::var_os("PATH"),
-            vars: std::env::vars_os().collect(),
+        Self::from_env_with_user_dirs(
+            std::env::vars_os().collect(),
+            None,
+            None,
+            rustix::process::geteuid().as_raw(),
+        )
+    }
+
+    pub fn from_env_with_user_dirs(
+        mut vars: Vec<(OsString, OsString)>,
+        home_override: Option<&Path>,
+        xdg_data_override: Option<&Path>,
+        expected_uid: u32,
+    ) -> Self {
+        let existing_path = vars
+            .iter()
+            .rfind(|(key, _)| key == OsStr::new("PATH"))
+            .map(|(_, value)| value.clone());
+
+        let home_dir = match home_override {
+            Some(path) => {
+                (!path.as_os_str().is_empty() && path.is_absolute()).then(|| path.to_path_buf())
+            }
+            None => find_absolute_env_path(&vars, "HOME").or_else(|| passwd_home_dir(expected_uid)),
+        };
+
+        let xdg_data_home = match xdg_data_override {
+            Some(path) if !path.as_os_str().is_empty() && path.is_absolute() => {
+                Some(path.to_path_buf())
+            }
+            Some(_) => home_dir.as_ref().map(|home| home.join(".local/share")),
+            None => find_absolute_env_path(&vars, "XDG_DATA_HOME")
+                .or_else(|| home_dir.as_ref().map(|home| home.join(".local/share"))),
+        };
+
+        let path_os = augment_path_with_user_toolchains(
+            existing_path,
+            home_dir.as_deref(),
+            xdg_data_home.as_deref(),
+            expected_uid,
+        );
+
+        if let Some(ref resolved_path) = path_os {
+            let mut updated = false;
+            for (key, value) in &mut vars {
+                if key == OsStr::new("PATH") {
+                    *value = resolved_path.clone();
+                    updated = true;
+                }
+            }
+            if !updated {
+                vars.push((OsString::from("PATH"), resolved_path.clone()));
+            }
         }
+
+        Self { path_os, vars }
     }
 
     pub fn preview(&self) -> EnvPreviewDto {
@@ -137,4 +195,223 @@ pub fn is_denied_env_name(name: &str) -> bool {
         || SUBSTRING_DENYLIST
             .iter()
             .any(|needle| upper.contains(needle))
+}
+
+fn find_absolute_env_path(vars: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
+    vars.iter()
+        .rfind(|(key, _)| key == OsStr::new(name))
+        .and_then(|(_, val)| {
+            if val.is_empty() {
+                return None;
+            }
+            let path = Path::new(val);
+            path.is_absolute().then(|| path.to_path_buf())
+        })
+}
+
+fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
+    // SAFETY: `sysconf(_SC_GETPW_R_SIZE_MAX)` returns buffer upper bound or -1.
+    let buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => (n as usize).clamp(1024, 64 * 1024),
+        _ => 16 * 1024,
+    };
+    let mut buf = vec![0u8; buf_len];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getpwuid_r` writes into caller-owned `pwd` and `buf`, storing pointer in `result`.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid as libc::uid_t,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `result` is non-null and points into initialized `pwd` backed by `buf`.
+    let pw_dir = unsafe { CStr::from_ptr((*result).pw_dir) };
+    let path = PathBuf::from(OsStr::from_bytes(pw_dir.to_bytes()));
+    (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
+}
+
+fn has_clean_path_bytes(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes
+        .iter()
+        .any(|&b| b == b':' || b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && text.chars().any(|ch| ch.is_control())
+    {
+        return false;
+    }
+    std::env::join_paths([path]).is_ok()
+}
+
+fn validate_user_toolchain_dir(candidate: &Path, expected_uid: u32) -> Option<PathBuf> {
+    if !candidate.is_absolute() || !has_clean_path_bytes(candidate) {
+        return None;
+    }
+    let lmeta = rustix::fs::lstat(candidate).ok()?;
+    if lmeta.st_uid != expected_uid {
+        return None;
+    }
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if !canonical.is_absolute() || !has_clean_path_bytes(&canonical) {
+        return None;
+    }
+    let cmeta = rustix::fs::stat(&canonical).ok()?;
+    if FileType::from_raw_mode(cmeta.st_mode) != FileType::Directory {
+        return None;
+    }
+    if cmeta.st_uid != expected_uid || (cmeta.st_mode & 0o022) != 0 {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn parse_nvm_node_semver(name: &OsStr) -> Option<(u64, u64, u64)> {
+    let text = name.to_str()?.strip_prefix('v')?;
+    let mut parts = text.split('.');
+    let major_str = parts.next()?;
+    let minor_str = parts.next()?;
+    let patch_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_ascii_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !is_ascii_digits(major_str) || !is_ascii_digits(minor_str) || !is_ascii_digits(patch_str) {
+        return None;
+    }
+    Some((
+        major_str.parse().ok()?,
+        minor_str.parse().ok()?,
+        patch_str.parse().ok()?,
+    ))
+}
+
+fn highest_nvm_version_bin(home_dir: &Path, expected_uid: u32) -> Option<PathBuf> {
+    let versions_dir = home_dir.join(".nvm/versions/node");
+    let canonical_versions = validate_user_toolchain_dir(&versions_dir, expected_uid)?;
+    let entries = fs::read_dir(&canonical_versions).ok()?;
+    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
+    for entry in entries.take(MAX_NVM_NODE_ENTRIES).flatten() {
+        let Some(semver) = parse_nvm_node_semver(&entry.file_name()) else {
+            continue;
+        };
+        if validate_user_toolchain_dir(&entry.path(), expected_uid).is_none() {
+            continue;
+        }
+        let bin_dir = entry.path().join("bin");
+        if validate_user_toolchain_dir(&bin_dir, expected_uid).is_none() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_ver, _)| semver > *best_ver) {
+            best = Some((semver, bin_dir));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn candidate_toolchain_dirs(
+    home_dir: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    expected_uid: u32,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let default_xdg = home_dir.map(|home| home.join(".local/share"));
+
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".local/bin"));
+        candidates.push(home.join(".bun/bin"));
+        candidates.push(home.join(".cargo/bin"));
+    }
+
+    if let Some(xdg) = xdg_data_home {
+        candidates.push(xdg.join("pnpm"));
+    }
+    if let Some(ref default_share) = default_xdg
+        && xdg_data_home != Some(default_share.as_path())
+    {
+        candidates.push(default_share.join("pnpm"));
+    }
+
+    if let Some(xdg) = xdg_data_home {
+        candidates.push(xdg.join("mise/shims"));
+    }
+    if let Some(ref default_share) = default_xdg
+        && xdg_data_home != Some(default_share.as_path())
+    {
+        candidates.push(default_share.join("mise/shims"));
+    }
+
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".volta/bin"));
+        candidates.push(home.join(".asdf/shims"));
+        candidates.push(home.join(".fnm/current/bin"));
+    }
+    if let Some(xdg) = xdg_data_home {
+        candidates.push(xdg.join("fnm/aliases/default/bin"));
+    }
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".nvm/current/bin"));
+        if let Some(nvm_bin) = highest_nvm_version_bin(home, expected_uid) {
+            candidates.push(nvm_bin);
+        }
+        candidates.push(home.join(".deno/bin"));
+        candidates.push(home.join("go/bin"));
+    }
+
+    candidates
+}
+
+fn augment_path_with_user_toolchains(
+    existing_path: Option<OsString>,
+    home_dir: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    expected_uid: u32,
+) -> Option<OsString> {
+    let mut seen_raw: HashSet<PathBuf> = HashSet::new();
+    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+    let mut final_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Some(ref current) = existing_path {
+        for dir in std::env::split_paths(current) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            seen_raw.insert(dir.clone());
+            if let Ok(canonical) = fs::canonicalize(&dir) {
+                seen_canonical.insert(canonical);
+            }
+            final_dirs.push(dir);
+        }
+    }
+
+    let mut appended = false;
+    for candidate in candidate_toolchain_dirs(home_dir, xdg_data_home, expected_uid) {
+        let Some(canonical) = validate_user_toolchain_dir(&candidate, expected_uid) else {
+            continue;
+        };
+        if seen_raw.contains(&candidate)
+            || seen_raw.contains(&canonical)
+            || seen_canonical.contains(&canonical)
+        {
+            continue;
+        }
+        seen_raw.insert(candidate);
+        seen_canonical.insert(canonical.clone());
+        final_dirs.push(canonical);
+        appended = true;
+    }
+
+    if !appended {
+        return existing_path;
+    }
+    std::env::join_paths(final_dirs).ok().or(existing_path)
 }

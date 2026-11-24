@@ -1,11 +1,12 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Info, OctagonAlert, Play, Plus, ShieldAlert, Square, Trash2 } from 'lucide-react';
+import { FileText, Info, OctagonAlert, Play, Plus, ShieldAlert, Square, Trash2 } from 'lucide-react';
 import { ToolbarSlot } from '../../app/toolbar-context';
 import { observeWindowAttention } from '../../app/window-attention';
 import { CapabilityBanner } from '../../components/ui/capability-banner';
 import { DataTable, navigateTableRows, visibleTableRowButtons, type DataColumn } from '../../components/ui/data-table';
 import { FilterBar } from '../../components/ui/filter-bar';
+import { LogViewer, type LogStreamFilter, type LogViewerState } from '../../components/ui/log-viewer';
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
 import { StatusIndicator } from '../../components/ui/status-indicator';
@@ -21,12 +22,14 @@ import {
   updateServiceDefinition,
   type CreateServiceInput,
   type ForceStopResult,
+  type LogUnavailableReason,
   type ProjectScripts,
   type ServiceDefinition,
   type ServiceDeleteResult,
   type ServiceMutationResult,
   type ServiceRun,
   type ServiceRunList,
+  type ServiceRunLogs,
   type UpdateServiceInput,
 } from '../../ipc/services';
 import type { IpcError } from '../../ipc/settings';
@@ -36,6 +39,9 @@ import type { Feed } from './listener-monitor';
 import { useListenerMonitor } from './listener-provider';
 import {
   approvalStatusMeta,
+  DEFAULT_RENDERED_LOG_LINES,
+  EARLIER_LOG_FETCH_LIMIT,
+  emptyServiceRunLogsStatus,
   emptyServiceRunsStatus,
   formatCommandPreview,
   formatForceStopFeedback,
@@ -48,14 +54,21 @@ import {
   isNameOnlyServiceEdit,
   manifestStatusText,
   matchesTrackedScriptCommand,
+  MAX_CLIENT_LOG_ENTRIES,
   projectScriptsQuery,
+  purgeServiceLogsForService,
   refreshServiceRuns,
   serviceDefinitionsQuery,
+  ServiceRunLogsMonitor,
+  serviceRunLogsKey,
+  serviceRunLogsStatusKey,
   ServiceRunsMonitor,
   serviceRunsQuery,
   serviceRunsStatusKey,
   startServiceMutationOptions,
   upsertServiceRun,
+  type ServiceLogWatchTarget,
+  type ServiceRunLogsStatus,
   type ServiceRunsStatus,
 } from './services-data';
 
@@ -103,8 +116,19 @@ export type ProjectScriptsState = {
   error?: string;
 };
 
+export type ServiceInspectorTab = 'details' | 'logs';
+
+export type ServiceLogsState = {
+  snapshotsByRunId?: Readonly<Record<string, ServiceRunLogs | undefined>>;
+  isPending?: boolean;
+  loadingEarlier?: boolean;
+  error?: string;
+  onRetry?: () => void;
+  onLoadEarlier?: () => Promise<boolean> | void;
+};
+
 export type ServicesInspectorMode =
-  | { kind: 'service'; serviceId: string }
+  | { kind: 'service'; serviceId: string; tab?: ServiceInspectorTab; logRunId?: string }
   | { kind: 'socket'; socketId: string }
   | { kind: 'create'; projectId?: string }
   | { kind: 'edit'; serviceId: string };
@@ -382,15 +406,38 @@ function SocketInspector({ entry, owners, onClose }: {
   );
 }
 
+function inferUnavailableReason(
+  run: ServiceRun | undefined,
+  supervisorAvailable: boolean,
+  explicit: LogUnavailableReason | null,
+): LogUnavailableReason | null {
+  if (explicit) return explicit;
+  if (!supervisorAvailable) return 'supervisorUnavailable';
+  if (run?.outcomeReason === 'app_restarted') return 'previousSession';
+  if (run?.outcomeReason === 'left_running_on_exit') return 'leftRunning';
+  return 'evicted';
+}
+
+function formatRunOptionLabel(run: ServiceRun, isLatest: boolean): string {
+  const badge = formatRunStateBadge(run);
+  const stamp = run.startedAt.length >= 19 ? `${run.startedAt.slice(11, 19)} UTC` : run.startedAt;
+  return `${run.runId.slice(0, 8)} · ${badge.label} · ${stamp}${isLatest ? ' (latest)' : ''}`;
+}
+
 function ServiceInspector({
   service,
   serviceRuns = [],
   supervisorAvailable = true,
   supervisorIssue,
+  activeTab = 'details',
+  pinnedLogRunId = null,
+  logs,
   pending,
   lifecycleBusy = false,
   feedback,
   error,
+  onSelectTab,
+  onSelectLogRun,
   onStart,
   onStop,
   onForceStop,
@@ -403,10 +450,15 @@ function ServiceInspector({
   serviceRuns?: readonly ServiceRun[];
   supervisorAvailable?: boolean;
   supervisorIssue?: string | null;
+  activeTab?: ServiceInspectorTab;
+  pinnedLogRunId?: string | null;
+  logs?: ServiceLogsState;
   pending?: boolean;
   lifecycleBusy?: boolean;
   feedback?: string;
   error?: string;
+  onSelectTab?: (tab: ServiceInspectorTab, logRunId?: string | null) => void;
+  onSelectLogRun?: (runId: string | null) => void;
   onStart?: (serviceId: string) => void;
   onStop?: (runId: string) => void;
   onForceStop?: (runId: string) => void;
@@ -415,6 +467,10 @@ function ServiceInspector({
   onDelete?: (serviceId: string) => void;
   onClose: () => void;
 }) {
+  const tabIdPrefix = useId();
+  const detailsTabRef = useRef<HTMLButtonElement>(null);
+  const logsTabRef = useRef<HTMLButtonElement>(null);
+
   const meta = approvalStatusMeta[service.approvalStatus];
   const latestRun = serviceRuns[0];
   const latestBadge = formatRunStateBadge(latestRun);
@@ -423,217 +479,565 @@ function ServiceInspector({
   const canDirectApprove = service.approvalStatus !== 'approved' && !hasRootMismatch;
   const controlsDisabled = Boolean(pending || lifecycleBusy);
   const latestReason = latestRun ? formatOutcomeReason(latestRun.outcomeReason) : null;
+
+  const pinnedRun = pinnedLogRunId
+    ? serviceRuns.find((entry) => entry.runId === pinnedLogRunId)
+    : undefined;
+  const selectedLogRun = pinnedRun ?? latestRun;
+  const selectedLogRunActive = Boolean(selectedLogRun && isActiveRunState(selectedLogRun.state));
+  const isPinnedToOlderRun = Boolean(
+    pinnedRun && latestRun && pinnedRun.runId !== latestRun.runId,
+  );
+  const liveRunAvailableWhilePinned = Boolean(isPinnedToOlderRun && activeRun);
+
+  const [streamFilter, setStreamFilter] = useState<LogStreamFilter>('all');
+  const [followByRun, setFollowByRun] = useState<Record<string, boolean>>({});
+  const [renderLimitByRun, setRenderLimitByRun] = useState<Record<string, number>>({});
+  const [clearedThroughByRun, setClearedThroughByRun] = useState<Record<string, number>>({});
+  const [seenSeqByRun, setSeenSeqByRun] = useState<Record<string, number>>({});
+
+  const currentRunId = selectedLogRun?.runId ?? '';
+  const follow = currentRunId
+    ? (followByRun[currentRunId] ?? selectedLogRunActive)
+    : false;
+  const renderLimit = currentRunId
+    ? (renderLimitByRun[currentRunId] ?? DEFAULT_RENDERED_LOG_LINES)
+    : DEFAULT_RENDERED_LOG_LINES;
+  const clearedThrough = currentRunId ? (clearedThroughByRun[currentRunId] ?? 0) : 0;
+
+  const snapshot = currentRunId ? logs?.snapshotsByRunId?.[currentRunId] : undefined;
+  const latestAvailableSequence =
+    snapshot?.status === 'available' && snapshot.entries.length > 0
+      ? snapshot.entries[snapshot.entries.length - 1].sequence
+      : 0;
+
+  useEffect(() => {
+    if (!currentRunId || !follow || latestAvailableSequence === 0) return;
+    setSeenSeqByRun((previous) =>
+      previous[currentRunId] === latestAvailableSequence
+        ? previous
+        : { ...previous, [currentRunId]: latestAvailableSequence },
+    );
+  }, [currentRunId, follow, latestAvailableSequence]);
+
+  const setFollow = useCallback(
+    (next: boolean) => {
+      if (!currentRunId) return;
+      setFollowByRun((previous) => ({ ...previous, [currentRunId]: next }));
+      if (next) {
+        setRenderLimitByRun((previous) => ({
+          ...previous,
+          [currentRunId]: DEFAULT_RENDERED_LOG_LINES,
+        }));
+        if (latestAvailableSequence > 0) {
+          setSeenSeqByRun((previous) => ({
+            ...previous,
+            [currentRunId]: latestAvailableSequence,
+          }));
+        }
+      }
+    },
+    [currentRunId, latestAvailableSequence],
+  );
+
+  const logComputation = useMemo(() => {
+    if (!selectedLogRun) {
+      return {
+        viewerState: { kind: 'noRuns' } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+    if (!supervisorAvailable && !snapshot) {
+      return {
+        viewerState: { kind: 'unavailable', reason: 'supervisorUnavailable' } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+    if (!snapshot) {
+      if (logs?.error) {
+        return {
+          viewerState: { kind: 'error', message: logs.error, onRetry: logs.onRetry } as LogViewerState,
+          clearedCount: 0,
+          canClear: false,
+          unreadBelow: 0,
+        };
+      }
+      return {
+        viewerState: { kind: 'loading' } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+    if (snapshot.status === 'unavailable') {
+      return {
+        viewerState: {
+          kind: 'unavailable',
+          reason: inferUnavailableReason(selectedLogRun, supervisorAvailable, snapshot.unavailableReason),
+        } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+
+    const allEntries = snapshot.entries;
+    if (allEntries.length === 0) {
+      return {
+        viewerState: { kind: 'empty', activeRun: selectedLogRunActive } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+
+    const uncleared =
+      clearedThrough > 0
+        ? allEntries.filter((entry) => entry.sequence > clearedThrough)
+        : allEntries;
+    const clearedCount = allEntries.length - uncleared.length;
+    const filtered =
+      streamFilter === 'all'
+        ? uncleared
+        : uncleared.filter((entry) => entry.stream === streamFilter);
+    const boundedLimit = Math.min(MAX_CLIENT_LOG_ENTRIES, Math.max(DEFAULT_RENDERED_LOG_LINES, renderLimit));
+    const shown = filtered.length > boundedLimit ? filtered.slice(-boundedLimit) : filtered;
+    const seenSeq = seenSeqByRun[currentRunId] ?? (follow ? latestAvailableSequence : 0);
+    const unreadBelow = follow
+      ? 0
+      : filtered.reduce((count, entry) => (entry.sequence > seenSeq ? count + 1 : count), 0);
+
+    return {
+      viewerState: {
+        kind: 'ready',
+        entries: shown,
+        copyEntries: filtered,
+        totalFilteredCount: filtered.length,
+        totalRetainedCount: allEntries.length,
+        activeRun: selectedLogRunActive,
+      } as LogViewerState,
+      clearedCount,
+      canClear: uncleared.length > 0,
+      unreadBelow,
+    };
+  }, [
+    clearedThrough,
+    currentRunId,
+    follow,
+    latestAvailableSequence,
+    logs?.error,
+    logs?.onRetry,
+    renderLimit,
+    seenSeqByRun,
+    selectedLogRun,
+    selectedLogRunActive,
+    snapshot,
+    streamFilter,
+    supervisorAvailable,
+  ]);
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const nextTab: ServiceInspectorTab =
+      event.key === 'Home'
+        ? 'details'
+        : event.key === 'End'
+          ? 'logs'
+          : activeTab === 'details'
+            ? 'logs'
+            : 'details';
+    onSelectTab?.(nextTab);
+    (nextTab === 'details' ? detailsTabRef.current : logsTabRef.current)?.focus();
+  }
+
+  const detailsTabId = `${tabIdPrefix}-tab-details`;
+  const logsTabId = `${tabIdPrefix}-tab-logs`;
+  const panelId = `${tabIdPrefix}-panel`;
+
   return (
-    <InspectorPane label={'Service details for ' + displayPath(service.name)} onClose={onClose}>
-      <div className="service-inspector-header">
-        <h2>{displayPath(service.name)}</h2>
-        <p className="muted">{displayPath(service.projectName)}</p>
-        <div className="service-inspector-badges">
-          <StatusIndicator label={meta.label} tone={meta.tone} />
-          <StatusIndicator label={latestBadge.label} tone={latestBadge.tone} />
+    <InspectorPane
+      label={'Service details for ' + displayPath(service.name)}
+      layout={activeTab === 'logs' ? 'fill' : 'scroll'}
+      onClose={onClose}
+    >
+      <div className="service-inspector-top">
+        <div className="service-inspector-header">
+          <h2>{displayPath(service.name)}</h2>
+          <p className="muted">{displayPath(service.projectName)}</p>
+          <div className="service-inspector-badges">
+            <StatusIndicator label={meta.label} tone={meta.tone} />
+            <StatusIndicator label={latestBadge.label} tone={latestBadge.tone} />
+          </div>
         </div>
-      </div>
 
-      <div className="service-inspector-actions">
-        <ServiceLifecycleControl
-          service={service}
-          latestRun={latestRun}
-          supervisorAvailable={supervisorAvailable}
-          busy={controlsDisabled}
-          primary={service.approvalStatus === 'approved'}
-          onStart={onStart}
-          onStop={onStop}
-          onForceStop={onForceStop}
-        />
-        {canDirectApprove && (
-          <button type="button" className="button primary-button" disabled={controlsDisabled || activeRun}
-            onClick={() => onApprove?.(service.id)}>Review &amp; approve</button>
-        )}
-        <button type="button" className={hasRootMismatch ? 'button primary-button' : 'button secondary-button'}
-          disabled={controlsDisabled || activeRun}
-          title={activeRun ? 'Stop the active service run before editing.' : undefined}
-          onClick={() => onEdit?.(service)}>
-          {hasRootMismatch ? 'Edit to resolve' : 'Edit'}
-        </button>
-        <button type="button" className="button secondary-button service-delete-button"
-          disabled={controlsDisabled || activeRun}
-          title={activeRun ? 'Stop the active service run before deleting.' : undefined}
-          onClick={() => onDelete?.(service.id)}>
-          <Trash2 size={14} aria-hidden="true" />Delete
-        </button>
-      </div>
-
-      {activeRun && (
-        <p className="muted" role="status">Stop this service before editing or deleting its definition.</p>
-      )}
-      {!supervisorAvailable && (
-        <div className="service-supervisor-banner">
-          <CapabilityBanner title={supervisorIssue ?? 'Service supervisor is unavailable.'} tone="warning" />
-        </div>
-      )}
-
-      {feedback && <p className="service-form-feedback" role="status">{feedback}</p>}
-      {error && <p className="service-form-error" role="alert">{error}</p>}
-
-      {latestRun?.state === 'stopping' && (
-        <section className="service-lifecycle-notice" aria-label="Stop status">
-          <h3><OctagonAlert size={14} aria-hidden="true" /> {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
-            ? 'Waiting for process group cleanup'
-            : latestRun.outcomeReason === 'exited_pending_reconciliation'
-            ? 'Reconciling exited service'
-            : latestRun.stopRetryAvailable
-            ? 'Stop signal could not be sent'
-            : latestRun.outcomeReason === 'liveness_uncertain'
-            ? 'Process group liveness uncertain'
-            : latestRun.forceStopAvailable ? 'Graceful stop timed out' : 'Stopping service'}</h3>
-          <p className="selectable">
-            {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
-              ? 'SIGKILL was sent to the process group. Waiting for all owned processes to exit cleanup.'
-              : latestRun.outcomeReason === 'exited_pending_reconciliation'
-              ? 'The process group had already exited before the stop signal could be sent. Waiting for final exit reconciliation.'
-              : latestRun.stopRetryAvailable
-              ? 'DevOS retained supervision of this process group, but the previous stop signal could not be delivered. Use Retry Stop to send SIGTERM and start the 5-second graceful stop deadline.'
-              : latestRun.outcomeReason === 'liveness_uncertain'
-              ? (latestRun.forceStopAvailable
-                ? 'Process group liveness could not be verified and the graceful stop deadline has elapsed. DevOS kept supervision active; use Force stop to send SIGKILL if needed.'
-                : 'Process group liveness could not be verified. DevOS kept supervision active while waiting for the 5-second graceful stop deadline.')
-              : latestRun.forceStopAvailable
-              ? 'The service did not exit after the 5-second graceful stop timeout. Use Force stop to confirm sending SIGKILL to its process group.'
-              : 'Waiting for the service process group to exit after SIGTERM…'}
-          </p>
-        </section>
-      )}
-
-      {latestRun?.escapedDescendantsWarning && (
-        <section className="service-drift-box" aria-label="Escaped descendants warning">
-          <h3><ShieldAlert size={14} aria-hidden="true" /> Escaped descendants detected</h3>
-          <p className="selectable">
-            One or more child processes left this service’s process group (for example via setsid) and may still be running outside DevOS supervision.
-          </p>
-        </section>
-      )}
-
-      {service.approvalStatus === 'scriptChanged' && service.scriptDrift && (
-        <section className="service-drift-box" aria-label="Script change detected">
-          <h3><ShieldAlert size={14} aria-hidden="true" /> Script changed since approval</h3>
-          <p className="muted">The script hash covers the package.json script string only, not imported files or dependencies.</p>
-          {service.scriptDrift.previewIdentical && (
-            <p className="muted">
-              The 1,024-character preview matches, so the change occurs later in the script. Open Review &amp; approve to inspect the complete current script.
-            </p>
+        <div className="service-inspector-actions">
+          <ServiceLifecycleControl
+            service={service}
+            latestRun={latestRun}
+            supervisorAvailable={supervisorAvailable}
+            busy={controlsDisabled}
+            primary={service.approvalStatus === 'approved'}
+            onStart={onStart}
+            onStop={onStop}
+            onForceStop={onForceStop}
+          />
+          {canDirectApprove && (
+            <button type="button" className="button primary-button" disabled={controlsDisabled || activeRun}
+              onClick={() => onApprove?.(service.id)}>Review &amp; approve</button>
           )}
-          <dl className="socket-details">
-            <dt>Approved script preview</dt>
-            <dd className="selectable"><code>{service.scriptDrift.approvedScript}</code></dd>
-            <dt>Current script preview</dt>
-            <dd className="selectable"><code>{service.scriptDrift.currentScript}</code></dd>
+          <button type="button" className={hasRootMismatch ? 'button primary-button' : 'button secondary-button'}
+            disabled={controlsDisabled || activeRun}
+            title={activeRun ? 'Stop the active service run before editing.' : undefined}
+            onClick={() => onEdit?.(service)}>
+            {hasRootMismatch ? 'Edit to resolve' : 'Edit'}
+          </button>
+          <button type="button" className="button secondary-button service-delete-button"
+            disabled={controlsDisabled || activeRun}
+            title={activeRun ? 'Stop the active service run before deleting.' : undefined}
+            onClick={() => onDelete?.(service.id)}>
+            <Trash2 size={14} aria-hidden="true" />Delete
+          </button>
+        </div>
+
+        <div className="service-inspector-tabs" role="tablist" aria-label="Service inspector view" onKeyDown={onTabKeyDown}>
+          <button
+            ref={detailsTabRef}
+            id={detailsTabId}
+            type="button"
+            role="tab"
+            className="service-inspector-tab"
+            aria-selected={activeTab === 'details'}
+            aria-controls={panelId}
+            tabIndex={activeTab === 'details' ? 0 : -1}
+            onClick={() => onSelectTab?.('details')}
+          >
+            Details
+          </button>
+          <button
+            ref={logsTabRef}
+            id={logsTabId}
+            type="button"
+            role="tab"
+            className="service-inspector-tab"
+            aria-selected={activeTab === 'logs'}
+            aria-controls={panelId}
+            tabIndex={activeTab === 'logs' ? 0 : -1}
+            onClick={() => onSelectTab?.('logs')}
+          >
+            Logs
+          </button>
+        </div>
+
+        {!supervisorAvailable && (
+          <div className="service-supervisor-banner">
+            <CapabilityBanner title={supervisorIssue ?? 'Service supervisor is unavailable.'} tone="warning" />
+          </div>
+        )}
+
+        {feedback && <p className="service-form-feedback" role="status">{feedback}</p>}
+        {error && <p className="service-form-error" role="alert">{error}</p>}
+      </div>
+
+      {activeTab === 'logs' ? (
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={logsTabId}
+          className="service-inspector-logs-panel"
+        >
+          <LogViewer
+            label={`Logs for ${displayPath(service.name)}`}
+            state={logComputation.viewerState}
+            streamFilter={streamFilter}
+            onStreamFilterChange={setStreamFilter}
+            follow={follow}
+            onFollowChange={setFollow}
+            canFollow={selectedLogRunActive}
+            unreadBelowCount={logComputation.unreadBelow}
+            onJumpToLatest={() => setFollow(true)}
+            hasMoreBefore={Boolean(snapshot?.status === 'available' && snapshot.hasMoreBefore)}
+            loadingEarlier={Boolean(logs?.loadingEarlier)}
+            canLoadMoreServer={Boolean(
+              snapshot?.status === 'available' &&
+                snapshot.entries.length < MAX_CLIENT_LOG_ENTRIES &&
+                clearedThrough === 0,
+            )}
+            earlierCachedStep={DEFAULT_RENDERED_LOG_LINES}
+            onShowEarlierCached={() => {
+              if (!currentRunId) return;
+              setFollowByRun((previous) => ({ ...previous, [currentRunId]: false }));
+              setRenderLimitByRun((previous) => ({
+                ...previous,
+                [currentRunId]: Math.min(
+                  MAX_CLIENT_LOG_ENTRIES,
+                  (previous[currentRunId] ?? DEFAULT_RENDERED_LOG_LINES) + DEFAULT_RENDERED_LOG_LINES,
+                ),
+              }));
+            }}
+            onLoadEarlierServer={() => {
+              if (!currentRunId) return;
+              setFollowByRun((previous) => ({ ...previous, [currentRunId]: false }));
+              setRenderLimitByRun((previous) => ({
+                ...previous,
+                [currentRunId]: Math.min(
+                  MAX_CLIENT_LOG_ENTRIES,
+                  (previous[currentRunId] ?? DEFAULT_RENDERED_LOG_LINES) + EARLIER_LOG_FETCH_LIMIT,
+                ),
+              }));
+              void logs?.onLoadEarlier?.();
+            }}
+            clearedCount={logComputation.clearedCount}
+            canClear={logComputation.canClear}
+            onClearView={() => {
+              if (!currentRunId || !snapshot || snapshot.status !== 'available') return;
+              setClearedThroughByRun((previous) => ({
+                ...previous,
+                [currentRunId]: snapshot.lastSequence,
+              }));
+            }}
+            onRestoreCleared={() => {
+              if (!currentRunId) return;
+              setClearedThroughByRun((previous) => ({ ...previous, [currentRunId]: 0 }));
+            }}
+            droppedLines={snapshot?.status === 'available' ? snapshot.droppedLines : 0}
+            droppedBytes={snapshot?.status === 'available' ? snapshot.droppedBytes : 0}
+            maxBytes={snapshot?.status === 'available' ? snapshot.maxBytes : 1_048_576}
+            truncatedLines={snapshot?.status === 'available' ? snapshot.truncatedLines : 0}
+            redactedCount={snapshot?.status === 'available' ? snapshot.redactedCount : 0}
+            gapBeforeCursor={Boolean(snapshot?.status === 'available' && snapshot.gapBeforeCursor)}
+            staleError={snapshot ? logs?.error : undefined}
+            headerSlot={
+              serviceRuns.length > 0 ? (
+                <>
+                  <label className="log-run-selector">
+                    <span>Run</span>
+                    <select
+                      aria-label="Select service run"
+                      value={selectedLogRun?.runId ?? ''}
+                      onChange={(event) => {
+                        const chosen = event.target.value;
+                        onSelectLogRun?.(chosen === latestRun?.runId ? null : chosen);
+                      }}
+                    >
+                      {serviceRuns.map((run, idx) => (
+                        <option key={run.runId} value={run.runId}>
+                          {formatRunOptionLabel(run, idx === 0)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {liveRunAvailableWhilePinned && (
+                    <div className="log-viewer-live-notice" role="status">
+                      <span>Active run in progress</span>
+                      <button
+                        type="button"
+                        className="button secondary-button log-toolbar-button"
+                        onClick={() => onSelectLogRun?.(null)}
+                      >
+                        Switch to live run
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : undefined
+            }
+          />
+        </div>
+      ) : (
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={detailsTabId}
+          className="service-inspector-details-panel"
+        >
+          {activeRun && (
+            <p className="muted" role="status">Stop this service before editing or deleting its definition.</p>
+          )}
+
+          {latestRun?.state === 'stopping' && (
+            <section className="service-lifecycle-notice" aria-label="Stop status">
+              <h3><OctagonAlert size={14} aria-hidden="true" /> {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
+                ? 'Waiting for process group cleanup'
+                : latestRun.outcomeReason === 'exited_pending_reconciliation'
+                ? 'Reconciling exited service'
+                : latestRun.stopRetryAvailable
+                ? 'Stop signal could not be sent'
+                : latestRun.outcomeReason === 'liveness_uncertain'
+                ? 'Process group liveness uncertain'
+                : latestRun.forceStopAvailable ? 'Graceful stop timed out' : 'Stopping service'}</h3>
+              <p className="selectable">
+                {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
+                  ? 'SIGKILL was sent to the process group. Waiting for all owned processes to exit cleanup.'
+                  : latestRun.outcomeReason === 'exited_pending_reconciliation'
+                  ? 'The process group had already exited before the stop signal could be sent. Waiting for final exit reconciliation.'
+                  : latestRun.stopRetryAvailable
+                  ? 'DevOS retained supervision of this process group, but the previous stop signal could not be delivered. Use Retry Stop to send SIGTERM and start the 5-second graceful stop deadline.'
+                  : latestRun.outcomeReason === 'liveness_uncertain'
+                  ? (latestRun.forceStopAvailable
+                    ? 'Process group liveness could not be verified and the graceful stop deadline has elapsed. DevOS kept supervision active; use Force stop to send SIGKILL if needed.'
+                    : 'Process group liveness could not be verified. DevOS kept supervision active while waiting for the 5-second graceful stop deadline.')
+                  : latestRun.forceStopAvailable
+                  ? 'The service did not exit after the 5-second graceful stop timeout. Use Force stop to confirm sending SIGKILL to its process group.'
+                  : 'Waiting for the service process group to exit after SIGTERM…'}
+              </p>
+            </section>
+          )}
+
+          {latestRun?.escapedDescendantsWarning && (
+            <section className="service-drift-box" aria-label="Escaped descendants warning">
+              <h3><ShieldAlert size={14} aria-hidden="true" /> Escaped descendants detected</h3>
+              <p className="selectable">
+                One or more child processes left this service’s process group (for example via setsid) and may still be running outside DevOS supervision.
+              </p>
+            </section>
+          )}
+
+          {service.approvalStatus === 'scriptChanged' && service.scriptDrift && (
+            <section className="service-drift-box" aria-label="Script change detected">
+              <h3><ShieldAlert size={14} aria-hidden="true" /> Script changed since approval</h3>
+              <p className="muted">The script hash covers the package.json script string only, not imported files or dependencies.</p>
+              {service.scriptDrift.previewIdentical && (
+                <p className="muted">
+                  The 1,024-character preview matches, so the change occurs later in the script. Open Review &amp; approve to inspect the complete current script.
+                </p>
+              )}
+              <dl className="socket-details">
+                <dt>Approved script preview</dt>
+                <dd className="selectable"><code>{service.scriptDrift.approvedScript}</code></dd>
+                <dt>Current script preview</dt>
+                <dd className="selectable"><code>{service.scriptDrift.currentScript}</code></dd>
+              </dl>
+            </section>
+          )}
+
+          {service.approvalStatus !== 'approved' && service.approvalStatus !== 'scriptChanged' && (
+            <section className="service-drift-box" aria-label="Approval notice">
+              <h3><ShieldAlert size={14} aria-hidden="true" /> {meta.label}</h3>
+              <p className="selectable">
+                {hasRootMismatch
+                  ? 'Tracked package.json scripts must run in the registered project root (.). Edit this service to use the project root or convert it to a manual command before approval.'
+                  : meta.detail}
+              </p>
+              {service.approvedScriptPreview && (
+                <p className="muted selectable">Previously approved script preview: <code>{service.approvedScriptPreview}</code></p>
+              )}
+            </section>
+          )}
+
+          <dl className="socket-details tabular">
+            <dt>Approval</dt>
+            <dd>{meta.label} · <SampleTime time={service.approvedAt} /></dd>
+            {latestRun && (
+              <>
+                <dt>Run state</dt>
+                <dd>{latestBadge.label} · <SampleTime time={latestRun.startedAt} /></dd>
+                {latestRun.endedAt && (
+                  <>
+                    <dt>Run ended</dt>
+                    <dd><SampleTime time={latestRun.endedAt} /></dd>
+                  </>
+                )}
+                {latestRun.exitCode !== null && (
+                  <>
+                    <dt>Exit code</dt>
+                    <dd>{latestRun.exitCode}</dd>
+                  </>
+                )}
+                {latestRun.signal !== null && (
+                  <>
+                    <dt>Signal</dt>
+                    <dd>{latestRun.signal}</dd>
+                  </>
+                )}
+                {latestReason && (
+                  <>
+                    <dt>Outcome</dt>
+                    <dd className="selectable">{latestReason}</dd>
+                  </>
+                )}
+              </>
+            )}
+            <dt>Resolved executable</dt>
+            <dd className="selectable">{service.resolvedExecutable ? displayPath(service.resolvedExecutable) : 'Unavailable'}</dd>
+            <dt>Executable</dt>
+            <dd className="selectable">{displayPath(service.executable)}</dd>
+            <dt>Arguments</dt>
+            <dd className="selectable">{service.args.length
+              ? service.args.map((arg, idx) => `[${idx}] ${displayPath(arg)}`).join(' ')
+              : 'None'}</dd>
+            <dt>Working folder</dt>
+            <dd className="selectable">{displayPath(service.verifiedCwd)}</dd>
+            <dt>Health URL</dt>
+            <dd className="selectable">{service.healthUrl ? displayPath(service.healthUrl) : 'Not configured'}</dd>
+            <dt>Script tracking</dt>
+            <dd className="selectable">{service.manifestSource && service.manifestScriptName
+              ? `${service.manifestSource} · scripts.${displayPath(service.manifestScriptName)}`
+              : 'Manual command'}</dd>
+            <dt>Environment</dt>
+            <dd>{service.envPreview.passedNames.length} passed · {service.envPreview.filteredCount} filtered (values never shown; .env files not read)</dd>
           </dl>
-        </section>
-      )}
 
-      {service.approvalStatus !== 'approved' && service.approvalStatus !== 'scriptChanged' && (
-        <section className="service-drift-box" aria-label="Approval notice">
-          <h3><ShieldAlert size={14} aria-hidden="true" /> {meta.label}</h3>
-          <p className="selectable">
-            {hasRootMismatch
-              ? 'Tracked package.json scripts must run in the registered project root (.). Edit this service to use the project root or convert it to a manual command before approval.'
-              : meta.detail}
-          </p>
-          {service.approvedScriptPreview && (
-            <p className="muted selectable">Previously approved script preview: <code>{service.approvedScriptPreview}</code></p>
-          )}
-        </section>
-      )}
+          <section className="service-env-section" aria-label="Passed environment variable names">
+            <h3>Environment variable names passed</h3>
+            <div className="service-env-names selectable">
+              <code>{service.envPreview.passedNames.length ? service.envPreview.passedNames.join(', ') : '(none)'}</code>
+            </div>
+          </section>
 
-      <dl className="socket-details tabular">
-        <dt>Approval</dt>
-        <dd>{meta.label} · <SampleTime time={service.approvedAt} /></dd>
-        {latestRun && (
-          <>
-            <dt>Run state</dt>
-            <dd>{latestBadge.label} · <SampleTime time={latestRun.startedAt} /></dd>
-            {latestRun.endedAt && (
-              <>
-                <dt>Run ended</dt>
-                <dd><SampleTime time={latestRun.endedAt} /></dd>
-              </>
+          <section className="service-env-section" aria-label="Recent runs">
+            <h3>Recent runs</h3>
+            {serviceRuns.length === 0 ? (
+              <p className="muted">No runs recorded yet.</p>
+            ) : (
+              <ul className="service-runs-list tabular">
+                {serviceRuns.map((run, idx) => {
+                  const badge = formatRunStateBadge(run);
+                  const reason = formatOutcomeReason(run.outcomeReason);
+                  return (
+                    <li className="service-run-item" key={run.runId}>
+                      <div className="service-run-head">
+                        <code className="selectable">{run.runId.slice(0, 8)}</code>
+                        <div className="service-run-actions">
+                          <StatusIndicator label={badge.label} tone={badge.tone} />
+                          <button
+                            type="button"
+                            className="button secondary-button log-toolbar-button"
+                            aria-label={`Logs for run ${run.runId.slice(0, 8)}`}
+                            onClick={() => onSelectTab?.('logs', idx === 0 ? null : run.runId)}
+                          >
+                            <FileText size={12} aria-hidden="true" />
+                            <span>Logs</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="service-run-meta muted">
+                        <span>Started <SampleTime time={run.startedAt} /></span>
+                        {run.endedAt && <span>Ended <SampleTime time={run.endedAt} /></span>}
+                        {run.exitCode !== null && <span>Exit {run.exitCode}</span>}
+                        {run.signal !== null && <span>Signal {run.signal}</span>}
+                        {reason && <span className="selectable">{reason}</span>}
+                        {run.escapedDescendantsWarning && <span>Escaped descendants detected</span>}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
-            {latestRun.exitCode !== null && (
-              <>
-                <dt>Exit code</dt>
-                <dd>{latestRun.exitCode}</dd>
-              </>
-            )}
-            {latestRun.signal !== null && (
-              <>
-                <dt>Signal</dt>
-                <dd>{latestRun.signal}</dd>
-              </>
-            )}
-            {latestReason && (
-              <>
-                <dt>Outcome</dt>
-                <dd className="selectable">{latestReason}</dd>
-              </>
-            )}
-          </>
-        )}
-        <dt>Resolved executable</dt>
-        <dd className="selectable">{service.resolvedExecutable ? displayPath(service.resolvedExecutable) : 'Unavailable'}</dd>
-        <dt>Executable</dt>
-        <dd className="selectable">{displayPath(service.executable)}</dd>
-        <dt>Arguments</dt>
-        <dd className="selectable">{service.args.length
-          ? service.args.map((arg, idx) => `[${idx}] ${displayPath(arg)}`).join(' ')
-          : 'None'}</dd>
-        <dt>Working folder</dt>
-        <dd className="selectable">{displayPath(service.verifiedCwd)}</dd>
-        <dt>Health URL</dt>
-        <dd className="selectable">{service.healthUrl ? displayPath(service.healthUrl) : 'Not configured'}</dd>
-        <dt>Script tracking</dt>
-        <dd className="selectable">{service.manifestSource && service.manifestScriptName
-          ? `${service.manifestSource} · scripts.${displayPath(service.manifestScriptName)}`
-          : 'Manual command'}</dd>
-        <dt>Environment</dt>
-        <dd>{service.envPreview.passedNames.length} passed · {service.envPreview.filteredCount} filtered (values never shown; .env files not read)</dd>
-      </dl>
-
-      <section className="service-env-section" aria-label="Passed environment variable names">
-        <h3>Environment variable names passed</h3>
-        <div className="service-env-names selectable">
-          <code>{service.envPreview.passedNames.length ? service.envPreview.passedNames.join(', ') : '(none)'}</code>
+          </section>
         </div>
-      </section>
-
-      <section className="service-env-section" aria-label="Recent runs">
-        <h3>Recent runs</h3>
-        {serviceRuns.length === 0 ? (
-          <p className="muted">No runs recorded yet.</p>
-        ) : (
-          <ul className="service-runs-list tabular">
-            {serviceRuns.map((run) => {
-              const badge = formatRunStateBadge(run);
-              const reason = formatOutcomeReason(run.outcomeReason);
-              return (
-                <li className="service-run-item" key={run.runId}>
-                  <div className="service-run-head">
-                    <code className="selectable">{run.runId.slice(0, 8)}</code>
-                    <StatusIndicator label={badge.label} tone={badge.tone} />
-                  </div>
-                  <div className="service-run-meta muted">
-                    <span>Started <SampleTime time={run.startedAt} /></span>
-                    {run.endedAt && <span>Ended <SampleTime time={run.endedAt} /></span>}
-                    {run.exitCode !== null && <span>Exit {run.exitCode}</span>}
-                    {run.signal !== null && <span>Signal {run.signal}</span>}
-                    {reason && <span className="selectable">{reason}</span>}
-                    {run.escapedDescendantsWarning && <span>Escaped descendants detected</span>}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
+      )}
     </InspectorPane>
   );
 }
@@ -965,6 +1369,8 @@ export function ServicesScreen({
   onSearch,
   services,
   runs,
+  logs,
+  onWatchLogRun,
   projectChoices = noProjects,
   selectedFormProjectId,
   onSelectFormProject,
@@ -991,6 +1397,8 @@ export function ServicesScreen({
   onSearch?: (value: string) => void;
   services?: ServicesFeedState;
   runs?: ServiceRunsState;
+  logs?: ServiceLogsState;
+  onWatchLogRun?: (target: ServiceLogWatchTarget | null) => void;
   projectChoices?: readonly Project[];
   selectedFormProjectId?: string;
   onSelectFormProject?: (projectId: string) => void;
@@ -1068,9 +1476,45 @@ export function ServicesScreen({
   const chooseService = useCallback((id: string) => {
     returnFocusToAdd.current = false;
     onClearFeedback?.();
-    setMode({ kind: 'service', serviceId: id });
+    setMode((previous) => {
+      const keepTab = previous?.kind === 'service' ? previous.tab : undefined;
+      return { kind: 'service', serviceId: id, tab: keepTab };
+    });
     setInspectorClosed(false);
   }, [onClearFeedback]);
+
+  const selectedServiceRuns = selectedService ? runsByService.get(selectedService.id) : undefined;
+  const activeInspectorTab: ServiceInspectorTab =
+    activeMode?.kind === 'service' ? (activeMode.tab ?? 'details') : 'details';
+  const pinnedInspectorLogRunId: string | null =
+    activeMode?.kind === 'service' ? (activeMode.logRunId ?? null) : null;
+  const watchedLogRun = useMemo(() => {
+    if (activeMode?.kind !== 'service' || activeInspectorTab !== 'logs' || !selectedService) {
+      return undefined;
+    }
+    const entries = selectedServiceRuns ?? [];
+    if (entries.length === 0) return undefined;
+    const pinned = pinnedInspectorLogRunId
+      ? entries.find((run) => run.runId === pinnedInspectorLogRunId)
+      : undefined;
+    return pinned ?? entries[0];
+  }, [activeInspectorTab, activeMode?.kind, pinnedInspectorLogRunId, selectedService, selectedServiceRuns]);
+
+  const watchedLogRunId = watchedLogRun?.runId ?? null;
+  const watchedLogRunActive = Boolean(watchedLogRun && isActiveRunState(watchedLogRun.state));
+
+  useEffect(() => {
+    if (!onWatchLogRun) return;
+    if (watchedLogRunId) {
+      onWatchLogRun({ runId: watchedLogRunId, active: watchedLogRunActive });
+    } else {
+      onWatchLogRun(null);
+    }
+  }, [onWatchLogRun, watchedLogRunActive, watchedLogRunId]);
+
+  useEffect(() => () => {
+    onWatchLogRun?.(null);
+  }, [onWatchLogRun]);
 
   const chooseSocket = useCallback((id: string) => {
     returnFocusToAdd.current = false;
@@ -1174,16 +1618,35 @@ export function ServicesScreen({
   ) : activeMode?.kind === 'service' && selectedService ? (
     <ServiceInspector
       service={selectedService}
-      serviceRuns={runsByService.get(selectedService.id)}
+      serviceRuns={selectedServiceRuns}
       supervisorAvailable={supervisorAvailable}
       supervisorIssue={supervisorIssue}
+      activeTab={activeInspectorTab}
+      pinnedLogRunId={pinnedInspectorLogRunId}
+      logs={logs}
       pending={mutationPending}
       lifecycleBusy={Boolean(
         runs?.pendingServiceId === selectedService.id ||
-        (runs?.pendingRunId && runsByService.get(selectedService.id)?.[0]?.runId === runs.pendingRunId),
+        (runs?.pendingRunId && selectedServiceRuns?.[0]?.runId === runs.pendingRunId),
       )}
       feedback={mutationFeedback}
       error={mutationError}
+      onSelectTab={(tab, nextLogRunId) => {
+        setMode({
+          kind: 'service',
+          serviceId: selectedService.id,
+          tab,
+          logRunId: nextLogRunId !== undefined ? (nextLogRunId ?? undefined) : activeMode.logRunId,
+        });
+      }}
+      onSelectLogRun={(nextLogRunId) => {
+        setMode({
+          kind: 'service',
+          serviceId: selectedService.id,
+          tab: 'logs',
+          logRunId: nextLogRunId ?? undefined,
+        });
+      }}
       onStart={(serviceId) => { void onStartService?.(serviceId); }}
       onStop={(runId) => { void onStopService?.(runId); }}
       onForceStop={(runId) => { void onForceStopService?.(runId); }}
@@ -1315,11 +1778,19 @@ export function ServicesPage() {
   const [selectedProjectId, setSelectedProjectId] = useState('');
   const [feedback, setFeedback] = useState<string>();
   const [errorMessage, setErrorMessage] = useState<string>();
+  const [watchedLogRunId, setWatchedLogRunId] = useState<string | null>(null);
 
   const client = useQueryClient();
   const monitor = useListenerMonitor();
   const [runsMonitor] = useState(() => new ServiceRunsMonitor(client));
+  const [logsMonitor] = useState(() => new ServiceRunLogsMonitor(client));
   useEffect(() => observeWindowAttention(runsMonitor.setAttention), [runsMonitor]);
+  useEffect(() => observeWindowAttention(logsMonitor.setAttention), [logsMonitor]);
+
+  const handleWatchLogRun = useCallback((target: ServiceLogWatchTarget | null) => {
+    setWatchedLogRunId(target?.runId ?? null);
+    logsMonitor.setTarget(target);
+  }, [logsMonitor]);
 
   const registry = useQuery(workspaceProjects);
   const serviceDefs = useQuery(serviceDefinitionsQuery);
@@ -1332,6 +1803,17 @@ export function ServicesPage() {
     queryKey: serviceRunsStatusKey,
     queryFn: skipToken,
     initialData: emptyServiceRunsStatus,
+    gcTime: Infinity,
+  });
+  const watchedLogsQuery = useQuery<ServiceRunLogs>({
+    queryKey: watchedLogRunId ? serviceRunLogsKey(watchedLogRunId) : ['services', 'logs', '__none'],
+    queryFn: skipToken,
+    gcTime: Infinity,
+  });
+  const logsStatus = useQuery<ServiceRunLogsStatus>({
+    queryKey: serviceRunLogsStatusKey,
+    queryFn: skipToken,
+    initialData: emptyServiceRunLogsStatus,
     gcTime: Infinity,
   });
 
@@ -1418,11 +1900,15 @@ export function ServicesPage() {
       setFeedback(undefined);
       setErrorMessage(undefined);
     },
-    onSuccess: async (result) => {
+    onSuccess: async (result, deletedServiceId) => {
       if (result.outcome === 'cancelled') {
         setFeedback('Deletion cancelled.');
         return;
       }
+      const knownRunIds = (runsQuery.data?.runs ?? [])
+        .filter((entry) => entry.serviceId === deletedServiceId)
+        .map((entry) => entry.runId);
+      purgeServiceLogsForService(client, deletedServiceId, knownRunIds);
       setFeedback('Service definition deleted.');
       await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
       await runsMonitor.refresh();
@@ -1497,10 +1983,16 @@ export function ServicesPage() {
     await Promise.all([
       monitor.refresh(),
       runsMonitor.refresh(),
+      logsMonitor.manualRefresh(),
       serviceDefs.refetch(),
       registry.refetch(),
     ]);
-  }, [monitor, registry, runsMonitor, serviceDefs]);
+  }, [logsMonitor, monitor, registry, runsMonitor, serviceDefs]);
+
+  const snapshotsByRunId = useMemo(
+    () => (watchedLogRunId ? { [watchedLogRunId]: watchedLogsQuery.data } : undefined),
+    [watchedLogRunId, watchedLogsQuery.data],
+  );
 
   const mutationPending =
     createMutation.isPending ||
@@ -1533,6 +2025,18 @@ export function ServicesPage() {
             ? forceStopMutation.variables
             : undefined,
       }}
+      logs={{
+        snapshotsByRunId,
+        isPending: Boolean(watchedLogRunId && logsStatus.data?.fetching && !watchedLogsQuery.data),
+        loadingEarlier: Boolean(logsStatus.data?.loadingEarlier),
+        error:
+          logsStatus.data?.runId === watchedLogRunId
+            ? logsStatus.data?.failure?.message
+            : undefined,
+        onRetry: () => { void logsMonitor.manualRefresh(); },
+        onLoadEarlier: () => logsMonitor.loadEarlier(),
+      }}
+      onWatchLogRun={handleWatchLogRun}
       projectChoices={availableProjects}
       selectedFormProjectId={activeProjectId}
       onSelectFormProject={setSelectedProjectId}

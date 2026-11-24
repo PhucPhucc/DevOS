@@ -20,7 +20,8 @@ use crate::{
         validation::{ManifestSource, display_text},
     },
     services::{
-        ForceStopResult, ServiceRunDto, ServiceRunList, ServiceSupervisor, SupervisorError,
+        ForceStopResult, LogQueryCursor, LogUnavailableReason, ServiceRunDto, ServiceRunList,
+        ServiceRunLogsDto, ServiceSupervisor, SupervisorError,
     },
 };
 
@@ -40,6 +41,15 @@ struct ServiceIdRequest {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RunIdRequest {
     run_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GetServiceRunLogsRequest {
+    run_id: Uuid,
+    after_sequence: Option<u64>,
+    before_sequence: Option<u64>,
+    limit: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +300,7 @@ pub(super) async fn delete_service_definition<R: Runtime>(
         .delete(input.service_id)
         .await
         .map_err(service_error)?;
+    supervisor.purge_service_logs(input.service_id);
     Ok(ServiceDeleteResult::Deleted)
 }
 
@@ -402,6 +413,45 @@ pub(super) async fn list_service_runs<R: Runtime>(
         });
     };
     supervisor.list_runs().await.map_err(supervisor_error)
+}
+
+#[tauri::command]
+pub(super) async fn get_service_run_logs<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<ServiceRunLogsDto, IpcError> {
+    let input = validate::<GetServiceRunLogsRequest, _>(&webview, request)?;
+    let cursor = LogQueryCursor::validate(input.after_sequence, input.before_sequence, input.limit)
+        .map_err(|message| IpcError::new(ErrorCode::InvalidInput, message, false))?;
+    let storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let Some(supervisor) = webview.try_state::<ServiceSupervisor>() else {
+        let run_id_str = input.run_id.to_string();
+        let stored_service_id: Option<String> =
+            sqlx::query_scalar("SELECT service_id FROM service_runs WHERE id = ?")
+                .bind(&run_id_str)
+                .fetch_optional(storage.pool())
+                .await
+                .map_err(|db_err| operation_error(&SettingsError::Database(db_err)))?;
+        let Some(service_id) = stored_service_id else {
+            return Err(IpcError::new(
+                ErrorCode::ServiceRunNotFound,
+                "This service run was not found.",
+                false,
+            ));
+        };
+        return Ok(ServiceRunLogsDto::unavailable(
+            service_id,
+            run_id_str,
+            LogUnavailableReason::SupervisorUnavailable,
+        ));
+    };
+    supervisor
+        .get_run_logs(input.run_id, cursor)
+        .await
+        .map_err(supervisor_error)
 }
 
 pub(crate) struct ApprovalDialogContent {

@@ -160,7 +160,8 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             services::start_service,
             services::stop_service,
             services::force_stop_service,
-            services::list_service_runs
+            services::list_service_runs,
+            services::get_service_run_logs
         ])
 }
 
