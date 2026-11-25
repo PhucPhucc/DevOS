@@ -796,3 +796,53 @@ fn locked_database_returns_busy_without_overwriting_preference() {
         store.pool.close().await;
     });
 }
+
+#[test]
+fn docker_enabled_persists_independently_and_rejects_corrupt_json() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = isolated_app_data(&fixture);
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+
+        let initial = store.get().await.unwrap();
+        assert!(!initial.docker_enabled);
+        assert_eq!(initial.motion_preference, MotionPreference::System);
+
+        let enabled = store
+            .update(SettingsPatch {
+                motion_preference: None,
+                docker_enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        assert!(enabled.docker_enabled);
+        assert_eq!(enabled.motion_preference, MotionPreference::System);
+        assert!(enabled.updated_at.is_some());
+
+        let motion_updated = store
+            .update(SettingsPatch {
+                motion_preference: Some(MotionPreference::Reduced),
+                docker_enabled: None,
+            })
+            .await
+            .unwrap();
+        assert!(motion_updated.docker_enabled);
+        assert_eq!(motion_updated.motion_preference, MotionPreference::Reduced);
+
+        let reopened = SettingsRepository::open(&app_data).await.unwrap();
+        assert_eq!(reopened.get().await.unwrap(), motion_updated);
+
+        sqlx::query("UPDATE settings SET value_json = '\"yes\"' WHERE key = ?")
+            .bind(DOCKER_ENABLED_KEY)
+            .execute(&reopened.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reopened.get().await,
+            Err(SettingsError::InvalidValue(_))
+        ));
+
+        reopened.pool.close().await;
+        store.pool.close().await;
+    });
+}

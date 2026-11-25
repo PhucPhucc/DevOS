@@ -14,6 +14,7 @@ use sqlx::{
 };
 
 const MOTION_PREFERENCE_KEY: &str = "motionPreference";
+const DOCKER_ENABLED_KEY: &str = "dockerEnabled";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 static MIGRATIONS: Migrator = sqlx::migrate!();
@@ -26,10 +27,17 @@ pub enum MotionPreference {
     Reduced,
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Settings {
     pub motion_preference: MotionPreference,
+    pub docker_enabled: bool,
     pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SettingsPatch {
+    pub motion_preference: Option<MotionPreference>,
+    pub docker_enabled: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -186,44 +194,86 @@ impl SettingsRepository {
     }
 
     pub async fn get(&self) -> Result<Settings, SettingsError> {
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT value_json, updated_at FROM settings WHERE key = ?")
-                .bind(MOTION_PREFERENCE_KEY)
-                .fetch_optional(&self.pool)
-                .await?;
+        Self::read_settings(&self.pool).await
+    }
 
-        match row {
-            Some((value, updated_at)) => Ok(Settings {
-                motion_preference: serde_json::from_str(&value)?,
-                updated_at: Some(updated_at),
-            }),
-            None => Ok(Settings::default()),
+    pub async fn update(&self, patch: SettingsPatch) -> Result<Settings, SettingsError> {
+        let mut transaction = self.pool.begin().await?;
+        if let Some(motion_preference) = patch.motion_preference {
+            let value = serde_json::to_string(&motion_preference)?;
+            sqlx::query(
+                "INSERT INTO settings (key, value_json, updated_at)
+                 VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+            )
+            .bind(MOTION_PREFERENCE_KEY)
+            .bind(value)
+            .execute(&mut *transaction)
+            .await?;
         }
+        if let Some(docker_enabled) = patch.docker_enabled {
+            let value = serde_json::to_string(&docker_enabled)?;
+            sqlx::query(
+                "INSERT INTO settings (key, value_json, updated_at)
+                 VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+            )
+            .bind(DOCKER_ENABLED_KEY)
+            .bind(value)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        let settings = Self::read_settings(&mut *transaction).await?;
+        transaction.commit().await?;
+        Ok(settings)
     }
 
     pub async fn set_motion_preference(
         &self,
         motion_preference: MotionPreference,
     ) -> Result<Settings, SettingsError> {
-        let value = serde_json::to_string(&motion_preference)?;
-        let mut transaction = self.pool.begin().await?;
-        let updated_at: String = sqlx::query_scalar(
-            "INSERT INTO settings (key, value_json, updated_at)
-             VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-             ON CONFLICT(key) DO UPDATE SET
-                 value_json = excluded.value_json,
-                 updated_at = excluded.updated_at
-             RETURNING updated_at",
-        )
-        .bind(MOTION_PREFERENCE_KEY)
-        .bind(value)
-        .fetch_one(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-
-        Ok(Settings {
-            motion_preference,
-            updated_at: Some(updated_at),
+        self.update(SettingsPatch {
+            motion_preference: Some(motion_preference),
+            docker_enabled: None,
         })
+        .await
+    }
+
+    async fn read_settings<'e, E>(executor: E) -> Result<Settings, SettingsError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT key, value_json, updated_at FROM settings WHERE key IN (?, ?)")
+                .bind(MOTION_PREFERENCE_KEY)
+                .bind(DOCKER_ENABLED_KEY)
+                .fetch_all(executor)
+                .await?;
+
+        let mut settings = Settings::default();
+        for (key, value, updated_at) in rows {
+            match key.as_str() {
+                MOTION_PREFERENCE_KEY => {
+                    settings.motion_preference = serde_json::from_str(&value)?;
+                }
+                DOCKER_ENABLED_KEY => {
+                    settings.docker_enabled = serde_json::from_str(&value)?;
+                }
+                _ => continue,
+            }
+            if settings
+                .updated_at
+                .as_ref()
+                .is_none_or(|current| updated_at > *current)
+            {
+                settings.updated_at = Some(updated_at);
+            }
+        }
+        Ok(settings)
     }
 }

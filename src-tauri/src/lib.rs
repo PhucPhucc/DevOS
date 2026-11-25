@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod containers;
 mod editor;
 pub mod git_status;
 mod listeners;

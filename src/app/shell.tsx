@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Link, Outlet, useRouter, useRouterState } from '@tanstack/react-router';
 import { PanelLeftClose, PanelLeftOpen, Terminal } from 'lucide-react';
+import { ContainerProvider } from '../features/containers/container-provider';
 import { ListenerProvider } from '../features/services/listener-provider';
 import { SettingsProvider, useSettingsStorage } from '../features/settings/settings-storage';
 import { SystemMonitorProvider } from '../features/system/system-provider';
@@ -51,10 +52,11 @@ function ShellLayout() {
   useEffect(() => {
     function onShortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.metaKey || event.shiftKey) return;
-      if (event.ctrlKey && /^[1-5]$/.test(event.key)) {
+      const digit = Number(event.key);
+      if (event.ctrlKey && Number.isInteger(digit) && digit >= 1 && digit <= routes.length) {
         if (document.querySelector('dialog[open]')) return;
         event.preventDefault();
-        void router.navigate({ to: routes[Number(event.key) - 1].to });
+        void router.navigate({ to: routes[digit - 1].to });
       } else if (!event.ctrlKey && event.key === '/') {
         if (document.querySelector('dialog[open]') ||
           (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) return;
@@ -102,16 +104,18 @@ function ShellLayout() {
             <main id="main-content" ref={main} className="main-content" tabIndex={-1}>
               <SystemMonitorProvider requested={monitorRequested} onAttention={setAttention}>
                 <ListenerProvider requested={path === '/services'} onAttention={setAttention}>
-                  <div className="route-content" ref={content} data-view={path}>
-                    <Outlet />
-                  </div>
+                  <ContainerProvider requested={path === '/containers' && Boolean(settings.data?.dockerEnabled)} onAttention={setAttention}>
+                    <div className="route-content" ref={content} data-view={path}>
+                      <Outlet />
+                    </div>
+                  </ContainerProvider>
                 </ListenerProvider>
               </SystemMonitorProvider>
             </main>
           </ToolbarProvider>
         </div>
       </div>
-      <StatusBar polling={path === '/services' || monitorRequested} attention={attention} />
+      <StatusBar polling={path === '/services' || monitorRequested || (path === '/containers' && Boolean(settings.data?.dockerEnabled))} attention={attention} />
     </div>
   );
 }

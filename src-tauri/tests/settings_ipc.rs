@@ -77,11 +77,22 @@ fn main_webview_reads_and_commits_settings() {
     )
     .unwrap();
     assert_eq!(saved["motionPreference"], "reduced");
+    assert_eq!(saved["dockerEnabled"], false);
     assert!(saved["updatedAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(
         invoke(&main, "get_settings", APP_ORIGIN, json!({})).unwrap(),
         saved
     );
+
+    let docker_saved = invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"dockerEnabled": true}),
+    )
+    .unwrap();
+    assert_eq!(docker_saved["motionPreference"], "reduced");
+    assert_eq!(docker_saved["dockerEnabled"], true);
 }
 
 #[test]
@@ -194,6 +205,11 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("force_stop_service", json!({"runId": uuid::Uuid::nil()})),
         ("list_service_runs", json!({})),
         ("get_service_run_logs", json!({"runId": uuid::Uuid::nil()})),
+        ("list_containers", json!({})),
+        (
+            "get_container_details",
+            json!({"containerId": "abcdef012345"}),
+        ),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -1196,4 +1212,64 @@ fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
         reverify_after_unlock.1.unwrap_err()["code"],
         "INVALID_INPUT"
     );
+}
+
+#[test]
+fn containers_ipc_defaults_disabled_and_validates_requests() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let repository =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    // Extra fields rejected
+    assert_eq!(
+        invoke(&main, "list_containers", APP_ORIGIN, json!({"extra": true})).unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "get_container_details",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "extra": true})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+
+    // Disabled by default -> adapterStatus == "disabled" without touching socket
+    let disabled_snap = invoke(&main, "list_containers", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(disabled_snap["adapterStatus"], "disabled");
+    assert_eq!(disabled_snap["containers"], json!([]));
+    assert_eq!(disabled_snap["images"], json!([]));
+    assert_eq!(disabled_snap["networks"], json!([]));
+    assert_eq!(disabled_snap["volumes"], json!([]));
+
+    let detail_disabled = invoke(
+        &main,
+        "get_container_details",
+        APP_ORIGIN,
+        json!({"containerId": "abcdef012345"}),
+    )
+    .unwrap_err();
+    assert_eq!(detail_disabled["code"], "DOCKER_DISABLED");
+
+    // Once enabled, invalid container IDs are rejected before probing socket
+    invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"dockerEnabled": true}),
+    )
+    .unwrap();
+    let invalid_id = invoke(
+        &main,
+        "get_container_details",
+        APP_ORIGIN,
+        json!({"containerId": "../version"}),
+    )
+    .unwrap_err();
+    assert_eq!(invalid_id["code"], "INVALID_INPUT");
 }

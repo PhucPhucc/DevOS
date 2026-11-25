@@ -1,3 +1,4 @@
+mod containers;
 mod listeners;
 mod services;
 mod workspace;
@@ -11,8 +12,11 @@ use tauri::{
 };
 
 use crate::{
+    containers::Containers,
     metrics::{Metrics, SampleError, SystemSnapshot},
-    repositories::settings::{MotionPreference, Settings, SettingsError, SettingsRepository},
+    repositories::settings::{
+        MotionPreference, Settings, SettingsError, SettingsPatch, SettingsRepository,
+    },
     webview::MAIN_WEBVIEW,
 };
 
@@ -53,6 +57,9 @@ enum ErrorCode {
     ServiceSpawnFailed,
     ServiceStopFailed,
     ForceStopNotReady,
+    DockerDisabled,
+    DockerUnavailable,
+    ContainerNotFound,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +114,7 @@ struct CapabilityDto {
 #[serde(rename_all = "camelCase")]
 struct SettingsDto {
     motion_preference: MotionPreference,
+    docker_enabled: bool,
     updated_at: Option<String>,
 }
 
@@ -114,6 +122,7 @@ impl From<Settings> for SettingsDto {
     fn from(settings: Settings) -> Self {
         Self {
             motion_preference: settings.motion_preference,
+            docker_enabled: settings.docker_enabled,
             updated_at: settings.updated_at,
         }
     }
@@ -126,7 +135,8 @@ struct EmptyRequest {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct UpdateRequest {
-    motion_preference: MotionPreference,
+    motion_preference: Option<MotionPreference>,
+    docker_enabled: Option<bool>,
 }
 
 pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
@@ -134,6 +144,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         .manage(workspace::ProjectDialogs::default())
         .manage(Metrics::default())
         .manage(crate::listeners::Listeners::default())
+        .manage(Containers::default())
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             get_settings,
@@ -161,7 +172,9 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             services::stop_service,
             services::force_stop_service,
             services::list_service_runs,
-            services::get_service_run_logs
+            services::get_service_run_logs,
+            containers::list_containers,
+            containers::get_container_details
         ])
 }
 
@@ -254,13 +267,28 @@ async fn update_settings<R: Runtime>(
     request: Request<'_>,
 ) -> Result<SettingsDto, IpcError> {
     let patch = validate_settings_request::<UpdateRequest, _>(&webview, request)?;
+    if patch.motion_preference.is_none() && patch.docker_enabled.is_none() {
+        return Err(IpcError::new(
+            ErrorCode::InvalidInput,
+            "The settings request is invalid.",
+            false,
+        ));
+    }
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?;
-    repository
-        .set_motion_preference(patch.motion_preference)
+    let updated = repository
+        .update(SettingsPatch {
+            motion_preference: patch.motion_preference,
+            docker_enabled: patch.docker_enabled,
+        })
         .await
-        .map(SettingsDto::from)
-        .map_err(|error| operation_error(&error))
+        .map_err(|error| operation_error(&error))?;
+    if !updated.docker_enabled
+        && let Some(containers) = webview.try_state::<Containers>()
+    {
+        containers.clear_cache().await;
+    }
+    Ok(SettingsDto::from(updated))
 }
 
 fn validate_settings_request<T: DeserializeOwned, R: Runtime>(

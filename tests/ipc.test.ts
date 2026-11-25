@@ -1,6 +1,12 @@
 import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import {
+  getContainerDetails,
+  listContainers,
+  type ContainerDetail,
+  type ContainerInventorySnapshot,
+} from '../src/ipc/containers';
+import {
   getListenerCounts,
   getListenerProcesses,
   listListeners,
@@ -315,7 +321,7 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
   }
 });
 
-test('normalizeIpcError preserves all 25 declared ErrorCode variants and rejects malformed envelopes', () => {
+test('normalizeIpcError preserves all 28 declared ErrorCode variants and rejects malformed envelopes', () => {
   const allCodes: IpcError['code'][] = [
     'INVALID_INPUT',
     'PERMISSION_DENIED',
@@ -342,6 +348,9 @@ test('normalizeIpcError preserves all 25 declared ErrorCode variants and rejects
     'SERVICE_SPAWN_FAILED',
     'SERVICE_STOP_FAILED',
     'FORCE_STOP_NOT_READY',
+    'DOCKER_DISABLED',
+    'DOCKER_UNAVAILABLE',
+    'CONTAINER_NOT_FOUND',
   ];
 
   for (const code of allCodes) {
@@ -378,6 +387,7 @@ test('settings IPC wrappers pass expected arguments and normalize errors', async
   ];
   const sampleSettings: Settings = {
     motionPreference: 'reduced',
+    dockerEnabled: false,
     updatedAt: '2026-11-25T04:00:00.000Z',
   };
 
@@ -393,10 +403,12 @@ test('settings IPC wrappers pass expected arguments and normalize errors', async
     expect(await getCapabilities()).toEqual(sampleCapabilities);
     expect(await getSettings()).toEqual(sampleSettings);
     expect(await updateSettings('reduced')).toEqual(sampleSettings);
+    expect(await updateSettings({ dockerEnabled: true })).toEqual(sampleSettings);
     expect(calls).toEqual([
       { cmd: 'get_capabilities', payload: {} },
       { cmd: 'get_settings', payload: {} },
       { cmd: 'update_settings', payload: { motionPreference: 'reduced' } },
+      { cmd: 'update_settings', payload: { dockerEnabled: true } },
     ]);
 
     mockIPC((cmd) => {
@@ -796,5 +808,95 @@ test('services IPC wrappers cover all remaining definition and lifecycle command
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('containers IPC wrappers cover list_containers and get_container_details and enforce visibility gate', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const page = { visibilityState: 'hidden' };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+
+  const snapshot: ContainerInventorySnapshot = {
+    sampledAt: '2026-11-26T00:00:00.000Z',
+    adapterStatus: 'available',
+    socketScope: 'system',
+    engineVersion: '28.1.0',
+    apiVersion: '1.47',
+    containers: [],
+    images: [],
+    networks: [],
+    volumes: [],
+    issues: [],
+  };
+  const detail: ContainerDetail = {
+    sampledAt: '2026-11-26T00:00:00.000Z',
+    id: 'abcdef0123456789',
+    shortId: 'abcdef012345',
+    name: 'api',
+    image: 'node:22',
+    imageId: '111122223333',
+    state: 'running',
+    statusText: 'running',
+    health: 'healthy',
+    exitCode: 0,
+    errorMessage: null,
+    createdAt: '2026-11-26T00:00:00.000Z',
+    startedAt: '2026-11-26T00:00:01.000Z',
+    finishedAt: null,
+    command: ['node', 'server.js'],
+    workingDir: '/app',
+    restartPolicy: 'unless-stopped',
+    restartMaxRetries: 3,
+    networkMode: 'bridge',
+    ports: [],
+    networks: [],
+    mounts: [],
+    envPreview: { visibleNames: ['PORT'], redactedCount: 1 },
+    compose: null,
+  };
+
+  try {
+    await expect(listContainers()).rejects.toEqual({
+      code: 'UNAVAILABLE',
+      message: 'Container monitoring paused.',
+      retryable: true,
+    });
+
+    page.visibilityState = 'visible';
+    mockIPC((cmd, payload) => {
+      if (cmd === 'list_containers') {
+        expect(payload).toEqual({});
+        return snapshot;
+      }
+      if (cmd === 'get_container_details') {
+        expect(payload).toEqual({ containerId: detail.id });
+        return detail;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    expect(await listContainers()).toEqual(snapshot);
+    expect(await getContainerDetails(detail.id)).toEqual(detail);
+
+    mockIPC(() =>
+      Promise.reject({
+        code: 'CONTAINER_NOT_FOUND',
+        message: 'The requested container was not found.',
+        retryable: false,
+      }),
+    );
+    await expect(getContainerDetails('000000000000')).rejects.toEqual({
+      code: 'CONTAINER_NOT_FOUND',
+      message: 'The requested container was not found.',
+      retryable: false,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
   }
 });

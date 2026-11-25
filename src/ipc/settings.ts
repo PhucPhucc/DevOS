@@ -4,7 +4,13 @@ export type MotionPreference = 'system' | 'reduced';
 
 export type Settings = {
   motionPreference: MotionPreference;
+  dockerEnabled: boolean;
   updatedAt: string | null;
+};
+
+export type SettingsPatch = {
+  motionPreference?: MotionPreference;
+  dockerEnabled?: boolean;
 };
 
 export type SettingsCapability = { id: 'settingsStorage' } & (
@@ -22,6 +28,7 @@ const errorCodes = [
   'SERVICE_NOT_APPROVED', 'SERVICE_ALREADY_RUNNING', 'SERVICE_NOT_RUNNING',
   'SERVICE_RUN_NOT_FOUND', 'SERVICE_RUNNING', 'SERVICE_SPAWN_FAILED',
   'SERVICE_STOP_FAILED', 'FORCE_STOP_NOT_READY',
+  'DOCKER_DISABLED', 'DOCKER_UNAVAILABLE', 'CONTAINER_NOT_FOUND',
 ] as const;
 
 export type IpcError = {
@@ -46,7 +53,7 @@ export function normalizeIpcError(error: unknown, fallback = 'DevOS could not co
 type Commands = {
   get_capabilities: { args: Record<string, never>; result: [SettingsCapability] };
   get_settings: { args: Record<string, never>; result: Settings };
-  update_settings: { args: { motionPreference: MotionPreference }; result: Settings };
+  update_settings: { args: SettingsPatch; result: Settings };
 };
 
 async function invokeSettings<T extends keyof Commands>(command: T, args: Commands[T]['args']): Promise<Commands[T]['result']> {
@@ -65,6 +72,7 @@ export function getSettings() {
   return invokeSettings('get_settings', {});
 }
 
-export function updateSettings(motionPreference: MotionPreference) {
-  return invokeSettings('update_settings', { motionPreference });
+export function updateSettings(patch: MotionPreference | SettingsPatch) {
+  const args: SettingsPatch = typeof patch === 'string' ? { motionPreference: patch } : patch;
+  return invokeSettings('update_settings', args);
 }

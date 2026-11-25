@@ -47,6 +47,20 @@ pub struct Project {
     manifests: Option<Vec<Manifest>>,
 }
 
+impl Project {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn canonical_path(&self) -> &str {
+        &self.canonical_path
+    }
+
+    pub fn root_state(&self) -> RootState {
+        self.root_state
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReverifySnapshot {
     pub id: String,

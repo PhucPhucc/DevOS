@@ -12,9 +12,14 @@ export function motionSaveOptions(queryClient: QueryClient) {
     onSuccess: (committed) => {
       queryClient.setQueryData(settingsKey, committed);
       void queryClient.invalidateQueries({ queryKey: settingsKey });
+      if (!committed.dockerEnabled) {
+        queryClient.removeQueries({ queryKey: ['containers'] });
+      }
     },
   });
 }
+
+export const settingsSaveOptions = motionSaveOptions;
 
 function useStorageQueries() {
   const queryClient = useQueryClient();

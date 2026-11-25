@@ -21,9 +21,11 @@ test('storage readiness keeps startup, denied, and unavailable states distinct',
 
 test('a save updates the shared preference only after native confirmation', async () => {
   const client = new QueryClient();
-  const original: Settings = { motionPreference: 'system', updatedAt: null };
-  const committed: Settings = { motionPreference: 'reduced', updatedAt: '2026-11-22T00:00:00.000Z' };
+  const original: Settings = { motionPreference: 'system', dockerEnabled: false, updatedAt: null };
+  const committed: Settings = { motionPreference: 'reduced', dockerEnabled: false, updatedAt: '2026-11-22T00:00:00.000Z' };
+  const dockerCommitted: Settings = { motionPreference: 'reduced', dockerEnabled: true, updatedAt: '2026-11-22T00:00:05.000Z' };
   client.setQueryData(settingsKey, original);
+  client.setQueryData(['containers', 'inventory'], { stale: true });
   const denied = new Error('Save failed');
   const failedSave = new MutationObserver(client, {
     ...motionSaveOptions(client),
@@ -43,5 +45,13 @@ test('a save updates the shared preference only after native confirmation', asyn
   confirm(committed);
   await expect(pending).resolves.toEqual(committed);
   expect(client.getQueryData<Settings>(settingsKey)).toEqual(committed);
+  expect(client.getQueryData(['containers', 'inventory'])).toBeUndefined();
+
+  const dockerSave = new MutationObserver(client, {
+    ...motionSaveOptions(client),
+    mutationFn: () => Promise.resolve(dockerCommitted),
+  });
+  await expect(dockerSave.mutate({ dockerEnabled: true })).resolves.toEqual(dockerCommitted);
+  expect(client.getQueryData<Settings>(settingsKey)).toEqual(dockerCommitted);
   client.clear();
 });

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "devos-main",
-  "description": "Settings, Workspace, System and Services IPC for the local main webview",
+  "description": "Settings, Workspace, System, Services, and Containers IPC for the local main webview",
   "local": true,
   "webviews": ["main"],
   "permissions": [
@@ -31,6 +31,8 @@
     "allow-stop-service",
     "allow-force-stop-service",
     "allow-list-service-runs",
-    "allow-get-service-run-logs"
+    "allow-get-service-run-logs",
+    "allow-list-containers",
+    "allow-get-container-details"
   ]
 }
