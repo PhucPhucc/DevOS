@@ -488,7 +488,7 @@ async fn sleep_or_cancel(duration: Duration, cancel_rx: &mut watch::Receiver<boo
         .is_some()
 }
 
-async fn race_with_cancel<T, F: Future<Output = T>>(
+pub(crate) async fn race_with_cancel<T, F: Future<Output = T>>(
     fut: F,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<T> {

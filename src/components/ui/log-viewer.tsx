@@ -1,8 +1,31 @@
 import { memo, useCallback, useEffect, useId, useRef, useState, type ReactNode, type UIEvent } from 'react';
 import { ArrowDown, Copy, Eraser, RotateCcw } from 'lucide-react';
 import { formatBytes } from '../../features/system/system-display';
-import { formatLogUnavailableMessage, safeLogText } from '../../features/services/services-data';
-import type { LogStream, LogUnavailableReason, ServiceLogEntry } from '../../ipc/services';
+
+export type LogStream = 'stdout' | 'stderr';
+
+export type LogEntry = {
+  sequence: number;
+  timestamp: string;
+  stream: LogStream;
+  text: string;
+  truncated: boolean;
+  redacted: boolean;
+};
+
+export function safeLogText(value: string): string {
+  return Array.from(value, (character) => {
+    const code = character.codePointAt(0)!;
+    if (code === 9) return character;
+    const control = code < 32 || (code >= 127 && code <= 159);
+    const bidi =
+      code === 0x061c ||
+      (code >= 0x200e && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x206f);
+    return control || bidi ? `\\u{${code.toString(16)}}` : character;
+  }).join('');
+}
 
 export type LogStreamFilter = 'all' | LogStream;
 
@@ -10,12 +33,12 @@ export type LogViewerState =
   | { kind: 'noRuns' }
   | { kind: 'loading' }
   | { kind: 'empty'; activeRun: boolean }
-  | { kind: 'unavailable'; reason: LogUnavailableReason | null }
+  | { kind: 'unavailable'; message: string }
   | { kind: 'error'; message: string; onRetry?: () => void }
   | {
       kind: 'ready';
-      entries: readonly ServiceLogEntry[];
-      copyEntries: readonly ServiceLogEntry[];
+      entries: readonly LogEntry[];
+      copyEntries: readonly LogEntry[];
       totalFilteredCount: number;
       totalRetainedCount: number;
       hiddenEarlierCount?: number;
@@ -50,6 +73,13 @@ export type LogViewerProps = {
   gapBeforeCursor?: boolean;
   staleError?: string;
   headerSlot?: ReactNode;
+  noTargetText?: string;
+  loadingText?: string;
+  emptyActiveText?: string;
+  emptyInactiveText?: string;
+  earlierBufferText?: string;
+  footerNote?: string;
+  unitLabel?: string;
 };
 
 const streamOptions: readonly { value: LogStreamFilter; label: string }[] = [
@@ -115,7 +145,7 @@ async function copyTextWithFallback(text: string, trigger: HTMLButtonElement): P
   }
 }
 
-const LogLineRow = memo(function LogLineRow({ entry }: { entry: ServiceLogEntry }) {
+const LogLineRow = memo(function LogLineRow({ entry }: { entry: LogEntry }) {
   return (
     <div
       className="log-line"
@@ -166,6 +196,13 @@ export function LogViewer({
   gapBeforeCursor = false,
   staleError,
   headerSlot,
+  noTargetText = 'No runs recorded yet. Start this service to capture stdout and stderr.',
+  loadingText = 'Loading run logs…',
+  emptyActiveText = 'No log output yet. Waiting for stdout or stderr…',
+  emptyInactiveText = 'This run exited without writing to stdout or stderr.',
+  earlierBufferText = 'Earlier retained lines exist in the 1 MiB run buffer',
+  footerNote = 'In-memory only (1 MiB/run) · Redaction is best-effort; avoid logging secrets.',
+  unitLabel = 'per run',
 }: LogViewerProps) {
   const filterGroupName = useId();
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -349,7 +386,7 @@ export function LogViewer({
           {(droppedLines > 0 || droppedBytes > 0) && (
             <span>
               {droppedLines.toLocaleString()} earlier {droppedLines === 1 ? 'line' : 'lines'} (
-              {formatBytes(droppedBytes)}) dropped — bounded to {formatBytes(maxBytes)} per run.
+              {formatBytes(droppedBytes)}) dropped — bounded to {formatBytes(maxBytes)} {unitLabel}.
             </span>
           )}
           {gapBeforeCursor && (
@@ -404,21 +441,17 @@ export function LogViewer({
         tabIndex={0}
         onScroll={handleScroll}
       >
-        {state.kind === 'noRuns' && (
-          <p className="log-viewer-empty muted">
-            No runs recorded yet. Start this service to capture stdout and stderr.
-          </p>
-        )}
+        {state.kind === 'noRuns' && <p className="log-viewer-empty muted">{noTargetText}</p>}
 
         {state.kind === 'loading' && (
           <p className="log-viewer-empty muted" role="status">
-            Loading run logs…
+            {loadingText}
           </p>
         )}
 
         {state.kind === 'unavailable' && (
           <p className="log-viewer-empty muted selectable" role="status">
-            {formatLogUnavailableMessage(state.reason)}
+            {state.message}
           </p>
         )}
 
@@ -441,9 +474,7 @@ export function LogViewer({
 
         {state.kind === 'empty' && (
           <p className="log-viewer-empty muted" role="status">
-            {state.activeRun
-              ? 'No log output yet. Waiting for stdout or stderr…'
-              : 'This run exited without writing to stdout or stderr.'}
+            {state.activeRun ? emptyActiveText : emptyInactiveText}
           </p>
         )}
 
@@ -467,7 +498,7 @@ export function LogViewer({
 
             {hiddenCachedCount === 0 && hasMoreBefore && canLoadMoreServer && onLoadEarlierServer && (
               <div className="log-viewer-window-bar tabular">
-                <span className="muted">Earlier retained lines exist in the 1 MiB run buffer</span>
+                <span className="muted">{earlierBufferText}</span>
                 <button
                   type="button"
                   className="button secondary-button log-toolbar-button"
@@ -499,9 +530,7 @@ export function LogViewer({
                 </div>
               ) : (
                 <p className="log-viewer-empty muted" role="status">
-                  {state.activeRun
-                    ? 'No log output yet. Waiting for stdout or stderr…'
-                    : 'This run exited without writing to stdout or stderr.'}
+                  {state.activeRun ? emptyActiveText : emptyInactiveText}
                 </p>
               )
             ) : (
@@ -517,7 +546,7 @@ export function LogViewer({
 
       <footer className="log-viewer-footer muted tabular">
         <span>
-          In-memory only (1 MiB/run) · Redaction is best-effort; avoid logging secrets.
+          {footerNote}
           {redactedCount > 0 ? ` (${redactedCount.toLocaleString()} redacted)` : ''}
         </span>
         {copyStatus && (

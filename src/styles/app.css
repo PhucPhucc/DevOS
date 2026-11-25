@@ -1307,19 +1307,22 @@ kbd {
     inset-inline-end: var(--space-3);
     float: none;
   }
-  .service-inspector-logs-panel {
+  .service-inspector-logs-panel,
+  .container-inspector-logs-panel {
     display: flex;
     flex-direction: column;
     flex: 1 1 0;
     min-height: 0;
     overflow: hidden;
   }
-  .service-inspector-logs-panel > .log-viewer {
+  .service-inspector-logs-panel > .log-viewer,
+  .container-inspector-logs-panel > .log-viewer {
     flex: 1 1 0;
     min-height: 0;
     overflow: hidden;
   }
-  .service-inspector-logs-panel .log-viewer-viewport {
+  .service-inspector-logs-panel .log-viewer-viewport,
+  .container-inspector-logs-panel .log-viewer-viewport {
     flex: 1 1 0;
     min-height: 0;
     overflow-y: auto;
@@ -1331,7 +1334,8 @@ kbd {
     display: block;
     overflow: auto;
   }
-  .service-inspector-logs-panel .log-viewer-viewport {
+  .service-inspector-logs-panel .log-viewer-viewport,
+  .container-inspector-logs-panel .log-viewer-viewport {
     overflow: visible;
     flex: none;
   }

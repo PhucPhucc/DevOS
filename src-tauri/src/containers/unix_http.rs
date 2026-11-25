@@ -178,40 +178,18 @@ pub async fn post_empty(
     .await
 }
 
-async fn send_http_request(
+async fn open_http_connection(
     socket: &VerifiedSocket,
     method: &str,
     request_path: &str,
     extra_headers: &str,
-    max_body_bytes: usize,
-    deadline: Instant,
-) -> Result<(u16, Vec<u8>), ProbeError> {
+) -> Result<(UnixStream, ParsedHeaders, Vec<u8>), ProbeError> {
     if !request_path.starts_with('/') || request_path.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(ProbeError::ProtocolError(
             "Invalid Docker request path.".to_owned(),
         ));
     }
 
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or(ProbeError::Timeout)?;
-
-    tokio::time::timeout(
-        remaining,
-        send_http_request_inner(socket, method, request_path, extra_headers, max_body_bytes),
-    )
-    .await
-    .map_err(|_| ProbeError::Timeout)?
-}
-
-async fn send_http_request_inner(
-    socket: &VerifiedSocket,
-    method: &str,
-    request_path: &str,
-    extra_headers: &str,
-    max_body_bytes: usize,
-) -> Result<(u16, Vec<u8>), ProbeError> {
     let mut stream = UnixStream::connect(&socket.path)
         .await
         .map_err(map_connect_error)?;
@@ -275,24 +253,284 @@ async fn send_http_request_inner(
     if parsed.status == 404 {
         return Err(ProbeError::NotFound);
     }
-    if parsed.status == 204 || parsed.status == 304 {
-        return Ok((parsed.status, Vec::new()));
-    }
-    if (300..400).contains(&parsed.status) {
+    if parsed.status != 304 && (300..400).contains(&parsed.status) {
         return Err(ProbeError::ProtocolError(
             "Unexpected HTTP redirect from Docker socket.".to_owned(),
         ));
     }
+    let initial_body = raw.split_off(header_end + 4);
+    Ok((stream, parsed, initial_body))
+}
 
-    let initial_body = &raw[header_end + 4..];
+async fn send_http_request(
+    socket: &VerifiedSocket,
+    method: &str,
+    request_path: &str,
+    extra_headers: &str,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>), ProbeError> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(ProbeError::Timeout)?;
+
+    tokio::time::timeout(
+        remaining,
+        send_http_request_inner(socket, method, request_path, extra_headers, max_body_bytes),
+    )
+    .await
+    .map_err(|_| ProbeError::Timeout)?
+}
+
+async fn send_http_request_inner(
+    socket: &VerifiedSocket,
+    method: &str,
+    request_path: &str,
+    extra_headers: &str,
+    max_body_bytes: usize,
+) -> Result<(u16, Vec<u8>), ProbeError> {
+    let (mut stream, parsed, initial_body) =
+        open_http_connection(socket, method, request_path, extra_headers).await?;
+    if parsed.status == 204 || parsed.status == 304 {
+        return Ok((parsed.status, Vec::new()));
+    }
+
     let body = if parsed.chunked {
-        read_chunked_body(&mut stream, initial_body, max_body_bytes).await?
+        read_chunked_body(&mut stream, &initial_body, max_body_bytes).await?
     } else if let Some(content_len) = parsed.content_length {
-        read_exact_length_body(&mut stream, initial_body, content_len, max_body_bytes).await?
+        read_exact_length_body(&mut stream, &initial_body, content_len, max_body_bytes).await?
     } else {
-        read_eof_body(&mut stream, initial_body, max_body_bytes).await?
+        read_eof_body(&mut stream, &initial_body, max_body_bytes).await?
     };
     Ok((parsed.status, body))
+}
+
+#[derive(Debug)]
+enum BodyStreamMode {
+    Empty,
+    ContentLength {
+        remaining: usize,
+    },
+    UntilEof,
+    Chunked {
+        remaining_in_chunk: usize,
+        need_trailing_crlf: bool,
+        eof: bool,
+    },
+}
+
+pub struct HttpBodyReader {
+    stream: UnixStream,
+    mode: BodyStreamMode,
+    pending: Vec<u8>,
+}
+
+impl HttpBodyReader {
+    fn from_parts(stream: UnixStream, parsed: &ParsedHeaders, initial_body: Vec<u8>) -> Self {
+        let mode = if parsed.status == 204 || parsed.status == 304 {
+            BodyStreamMode::Empty
+        } else if parsed.chunked {
+            BodyStreamMode::Chunked {
+                remaining_in_chunk: 0,
+                need_trailing_crlf: false,
+                eof: false,
+            }
+        } else if let Some(content_len) = parsed.content_length {
+            BodyStreamMode::ContentLength {
+                remaining: content_len,
+            }
+        } else {
+            BodyStreamMode::UntilEof
+        };
+        Self {
+            stream,
+            mode,
+            pending: initial_body,
+        }
+    }
+
+    pub async fn next_body_bytes(
+        &mut self,
+        max_read: usize,
+    ) -> Result<Option<Vec<u8>>, ProbeError> {
+        let cap = max_read.clamp(1, 64 * 1024);
+        match &mut self.mode {
+            BodyStreamMode::Empty => Ok(None),
+            BodyStreamMode::ContentLength { remaining } => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                let take = (*remaining).min(cap);
+                if !self.pending.is_empty() {
+                    let n = self.pending.len().min(take);
+                    let out: Vec<u8> = self.pending.drain(..n).collect();
+                    *remaining -= n;
+                    return Ok(Some(out));
+                }
+                let mut buf = vec![0u8; take];
+                let read = self
+                    .stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|_| ProbeError::DaemonUnavailable)?;
+                if read == 0 {
+                    return Err(ProbeError::ProtocolError(
+                        "Docker socket closed before sending full body.".to_owned(),
+                    ));
+                }
+                buf.truncate(read);
+                *remaining -= read;
+                Ok(Some(buf))
+            }
+            BodyStreamMode::UntilEof => {
+                if !self.pending.is_empty() {
+                    let n = self.pending.len().min(cap);
+                    let out: Vec<u8> = self.pending.drain(..n).collect();
+                    return Ok(Some(out));
+                }
+                let mut buf = vec![0u8; cap];
+                let read = self
+                    .stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|_| ProbeError::DaemonUnavailable)?;
+                if read == 0 {
+                    return Ok(None);
+                }
+                buf.truncate(read);
+                Ok(Some(buf))
+            }
+            BodyStreamMode::Chunked {
+                remaining_in_chunk,
+                need_trailing_crlf,
+                eof,
+            } => {
+                let mut scratch = [0u8; 8192];
+                if *eof {
+                    return Ok(None);
+                }
+                if *need_trailing_crlf {
+                    while self.pending.len() < 2 {
+                        let read = self
+                            .stream
+                            .read(&mut scratch)
+                            .await
+                            .map_err(|_| ProbeError::DaemonUnavailable)?;
+                        if read == 0 {
+                            return Err(ProbeError::ProtocolError(
+                                "Docker socket closed mid-chunk payload.".to_owned(),
+                            ));
+                        }
+                        self.pending.extend_from_slice(&scratch[..read]);
+                    }
+                    if &self.pending[..2] != b"\r\n" {
+                        return Err(ProbeError::ProtocolError(
+                            "Missing CRLF after HTTP chunk.".to_owned(),
+                        ));
+                    }
+                    self.pending.drain(..2);
+                    *need_trailing_crlf = false;
+                }
+
+                if *remaining_in_chunk == 0 {
+                    let line_end = loop {
+                        if let Some(pos) = self.pending.windows(2).position(|w| w == b"\r\n") {
+                            break pos;
+                        }
+                        if self.pending.len() > 256 {
+                            return Err(ProbeError::ProtocolError(
+                                "Invalid HTTP chunk header.".to_owned(),
+                            ));
+                        }
+                        let read = self
+                            .stream
+                            .read(&mut scratch)
+                            .await
+                            .map_err(|_| ProbeError::DaemonUnavailable)?;
+                        if read == 0 {
+                            return Err(ProbeError::ProtocolError(
+                                "Docker socket closed mid-chunk header.".to_owned(),
+                            ));
+                        }
+                        self.pending.extend_from_slice(&scratch[..read]);
+                    };
+                    let chunk_size = parse_chunk_size_line(&self.pending[..line_end])?;
+                    self.pending.drain(..line_end + 2);
+                    if chunk_size == 0 {
+                        *eof = true;
+                        return Ok(None);
+                    }
+                    *remaining_in_chunk = chunk_size;
+                }
+
+                let take = (*remaining_in_chunk).min(cap);
+                if !self.pending.is_empty() {
+                    let n = self.pending.len().min(take);
+                    let out: Vec<u8> = self.pending.drain(..n).collect();
+                    *remaining_in_chunk -= n;
+                    if *remaining_in_chunk == 0 {
+                        *need_trailing_crlf = true;
+                    }
+                    return Ok(Some(out));
+                }
+
+                let mut buf = vec![0u8; take];
+                let read = self
+                    .stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|_| ProbeError::DaemonUnavailable)?;
+                if read == 0 {
+                    return Err(ProbeError::ProtocolError(
+                        "Docker socket closed mid-chunk payload.".to_owned(),
+                    ));
+                }
+                buf.truncate(read);
+                *remaining_in_chunk -= read;
+                if *remaining_in_chunk == 0 {
+                    *need_trailing_crlf = true;
+                }
+                Ok(Some(buf))
+            }
+        }
+    }
+
+    pub async fn read_all_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, ProbeError> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.next_body_bytes(8192).await? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(ProbeError::ProtocolError(
+                    "Docker response exceeded byte limit.".to_owned(),
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+}
+
+pub async fn open_get_stream(
+    socket: &VerifiedSocket,
+    request_path: &str,
+    handshake_deadline: Instant,
+) -> Result<(u16, HttpBodyReader), ProbeError> {
+    let remaining = handshake_deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(ProbeError::Timeout)?;
+
+    let (stream, parsed, initial_body) = tokio::time::timeout(
+        remaining,
+        open_http_connection(socket, "GET", request_path, ""),
+    )
+    .await
+    .map_err(|_| ProbeError::Timeout)??;
+
+    Ok((
+        parsed.status,
+        HttpBodyReader::from_parts(stream, &parsed, initial_body),
+    ))
 }
 
 fn map_connect_error(error: io::Error) -> ProbeError {
@@ -475,11 +713,7 @@ async fn read_chunked_body(
             pending.extend_from_slice(&scratch[..read]);
         };
 
-        let header_line = std::str::from_utf8(&pending[..line_end])
-            .map_err(|_| ProbeError::ProtocolError("Invalid UTF-8 in chunk size.".to_owned()))?;
-        let hex_part = header_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| ProbeError::ProtocolError("Invalid hex chunk size.".to_owned()))?;
+        let chunk_size = parse_chunk_size_line(&pending[..line_end])?;
         pending.drain(..line_end + 2);
 
         if chunk_size == 0 {
@@ -526,4 +760,12 @@ pub fn default_deadline() -> Instant {
 
 pub fn action_deadline() -> Instant {
     Instant::now() + Duration::from_secs(15)
+}
+
+fn parse_chunk_size_line(line: &[u8]) -> Result<usize, ProbeError> {
+    let header_line = std::str::from_utf8(line)
+        .map_err(|_| ProbeError::ProtocolError("Invalid UTF-8 in chunk size.".to_owned()))?;
+    let hex_part = header_line.split(';').next().unwrap_or("").trim();
+    usize::from_str_radix(hex_part, 16)
+        .map_err(|_| ProbeError::ProtocolError("Invalid hex chunk size.".to_owned()))
 }

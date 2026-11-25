@@ -12,6 +12,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { PollClock } from '../src/app/attention-poll';
 import { routes } from '../src/app/navigation';
 import {
+  ContainerLogsMonitor,
+  containerLogsKey,
+} from '../src/features/containers/container-logs';
+import {
   ContainerMonitor,
   containerInventoryKey,
   emptyContainerFeed,
@@ -21,7 +25,7 @@ import {
   ContainersScreen,
   formatContainerActionFeedback,
 } from '../src/features/containers/containers-page';
-import type { ContainerDetail, ContainerInventorySnapshot } from '../src/ipc/containers';
+import type { ContainerDetail, ContainerInventorySnapshot, ContainerLogs } from '../src/ipc/containers';
 import type { Project } from '../src/ipc/workspace';
 
 const stamp = '2026-11-26T00:00:00.000Z';
@@ -377,5 +381,202 @@ test('ContainerMonitor schedules 2s focused, 5s unfocused, stops on hidden/reset
   monitor.reset();
   expect(queue.size).toBe(0);
   expect(client.getQueryData<ContainerFeed>(containerInventoryKey)).toEqual(emptyContainerFeed);
+  client.clear();
+});
+
+test('ContainerInspector Details | Logs tabs render demuxed entries, ANSI/bidi escaping, wrap/redaction notices, and controls', () => {
+  const snapshot: ContainerLogs = {
+    containerId: sampleDetail.id,
+    sessionId: 'clog-1',
+    active: true,
+    status: 'available',
+    unavailableReason: null,
+    streamError: null,
+    entries: [
+      {
+        sequence: 2,
+        timestamp: '2026-11-26T00:00:01Z',
+        stream: 'stdout',
+        text: 'GET /health\x1b[32m 200\u202e',
+        truncated: false,
+        redacted: true,
+      },
+      {
+        sequence: 3,
+        timestamp: '2026-11-26T00:00:02Z',
+        stream: 'stderr',
+        text: 'slow upstream response',
+        truncated: true,
+        redacted: false,
+      },
+    ],
+    firstRetainedSequence: 1,
+    lastSequence: 3,
+    hasMoreBefore: true,
+    gapBeforeCursor: false,
+    retainedBytes: 512,
+    maxBytes: 1_048_576,
+    droppedLines: 4,
+    droppedBytes: 1024,
+    truncatedLines: 1,
+    redactedCount: 1,
+  };
+
+  const logsHtml = render({
+    initialInspectorTab: 'logs',
+    logs: { snapshot },
+  });
+  expect(logsHtml).toContain('role="tablist"');
+  expect(logsHtml).toContain('Details');
+  expect(logsHtml).toContain('Logs');
+  expect(logsHtml).toContain('Following');
+  expect(logsHtml).toContain('Clear view');
+  expect(logsHtml).toContain('Copy');
+  expect(logsHtml).toContain('OUT');
+  expect(logsHtml).toContain('ERR');
+  expect(logsHtml).toContain('GET /health\\u{1b}[32m 200\\u{202e}');
+  expect(logsHtml).toContain('slow upstream response');
+  expect(logsHtml).toContain('[line truncated]');
+  expect(logsHtml).toContain('Load earlier');
+  expect(logsHtml).toContain('1 redacted');
+  expect(logsHtml).toContain('In-memory only (1 MiB/container)');
+
+  const emptyExitedHtml = render({
+    initialInspectorTab: 'logs',
+    logs: {
+      snapshot: {
+        ...snapshot,
+        active: false,
+        entries: [],
+        droppedLines: 0,
+        droppedBytes: 0,
+        truncatedLines: 0,
+        redactedCount: 0,
+        hasMoreBefore: false,
+      },
+    },
+  });
+  expect(emptyExitedHtml).toContain('This container has no retained stdout or stderr output.');
+
+  const unavailableHtml = render({
+    initialInspectorTab: 'logs',
+    logs: {
+      snapshot: {
+        ...snapshot,
+        active: false,
+        status: 'unavailable',
+        unavailableReason: 'malformedStream',
+        streamError: 'Docker returned a malformed container log stream.',
+        entries: [],
+      },
+    },
+  });
+  expect(unavailableHtml).toContain('Docker returned a malformed container log stream.');
+});
+
+test('ContainerLogsMonitor polls active containers, stops when exited, resets on session change, enforces 5-container LRU, and purges on reset', async () => {
+  const client = new QueryClient();
+  let elapsed = 0;
+  const queue = new Map<() => void, number>();
+  const clock: PollClock = {
+    elapsed: () => elapsed,
+    schedule(run, delay) {
+      queue.set(run, elapsed + delay);
+      return () => {
+        queue.delete(run);
+      };
+    },
+  };
+
+  let call = 0;
+  const monitor = new ContainerLogsMonitor(
+    client,
+    async (input) => {
+      call += 1;
+      const active = input.containerId === sampleDetail.id;
+      return {
+        containerId: input.containerId,
+        sessionId: call >= 3 ? 'clog-reopened' : `clog-${input.containerId.slice(0, 4)}`,
+        active,
+        status: 'available',
+        unavailableReason: null,
+        streamError: null,
+        entries: [
+          {
+            sequence: call >= 3 ? 1 : call,
+            timestamp: '2026-11-26T00:00:00Z',
+            stream: 'stdout',
+            text: `line-${call}`,
+            truncated: false,
+            redacted: false,
+          },
+        ],
+        firstRetainedSequence: 1,
+        lastSequence: call >= 3 ? 1 : call,
+        hasMoreBefore: false,
+        gapBeforeCursor: false,
+        retainedBytes: 32,
+        maxBytes: 1_048_576,
+        droppedLines: 0,
+        droppedBytes: 0,
+        truncatedLines: 0,
+        redactedCount: 0,
+      };
+    },
+    clock,
+  );
+
+  async function advance(to: number) {
+    elapsed = to;
+    for (const [run, due] of [...queue]) {
+      if (due > elapsed) continue;
+      queue.delete(run);
+      run();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  monitor.setAttention('focused');
+  monitor.setTarget({ containerId: sampleDetail.id, enabled: true });
+  await advance(0);
+  expect(client.getQueryData<ContainerLogs>(containerLogsKey(sampleDetail.id))?.entries.map((e) => e.text)).toEqual([
+    'line-1',
+  ]);
+  expect([...queue.values()]).toEqual([1_000]);
+
+  await advance(1_000);
+  expect(client.getQueryData<ContainerLogs>(containerLogsKey(sampleDetail.id))?.entries.map((e) => e.text)).toEqual([
+    'line-1',
+    'line-2',
+  ]);
+
+  // Session change replaces prior entries cleanly
+  await advance(2_000);
+  expect(client.getQueryData<ContainerLogs>(containerLogsKey(sampleDetail.id))?.sessionId).toBe(
+    'clog-reopened',
+  );
+  expect(client.getQueryData<ContainerLogs>(containerLogsKey(sampleDetail.id))?.entries.map((e) => e.text)).toEqual([
+    'line-3',
+  ]);
+
+  // Exited container stops calling readLogs after first fetch
+  const callsBeforeExited = call;
+  for (let i = 1; i <= 5; i += 1) {
+    const cid = `${i.toString().repeat(12)}`;
+    monitor.setTarget({ containerId: cid, enabled: true });
+    await advance(2_000 + i * 1_000);
+  }
+  expect(call).toBe(callsBeforeExited + 5);
+  // First active container was evicted from the 5-container client LRU cache
+  expect(client.getQueryData(containerLogsKey(sampleDetail.id))).toBeUndefined();
+  // Re-advancing 1s on already-fetched exited container does not trigger extra IPC calls
+  await advance(8_000);
+  expect(call).toBe(callsBeforeExited + 5);
+
+  // reset() purges all client log queries and cancels timers
+  monitor.reset();
+  expect(queue.size).toBe(0);
+  expect(client.getQueryData(containerLogsKey('555555555555'))).toBeUndefined();
   client.clear();
 });

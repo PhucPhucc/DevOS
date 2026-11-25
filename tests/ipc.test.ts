@@ -3,10 +3,12 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import {
   containerAction,
   getContainerDetails,
+  getContainerLogs,
   listContainers,
   type ContainerActionResult,
   type ContainerDetail,
   type ContainerInventorySnapshot,
+  type ContainerLogs,
 } from '../src/ipc/containers';
 import {
   getListenerCounts,
@@ -908,6 +910,68 @@ test('containers IPC wrappers cover list_containers and get_container_details an
     await expect(containerAction('000000000000', 'stop')).rejects.toEqual({
       code: 'CONTAINER_NOT_FOUND',
       message: 'The requested container was not found.',
+      retryable: false,
+    });
+
+    const sampleLogs: ContainerLogs = {
+      containerId: detail.id,
+      sessionId: 'clog-1',
+      active: true,
+      status: 'available',
+      unavailableReason: null,
+      streamError: null,
+      entries: [
+        {
+          sequence: 1,
+          timestamp: '2026-11-26T00:00:00Z',
+          stream: 'stdout',
+          text: 'ready on port 3000',
+          truncated: false,
+          redacted: false,
+        },
+      ],
+      firstRetainedSequence: 1,
+      lastSequence: 1,
+      hasMoreBefore: false,
+      gapBeforeCursor: false,
+      retainedBytes: 18,
+      maxBytes: 1_048_576,
+      droppedLines: 0,
+      droppedBytes: 0,
+      truncatedLines: 0,
+      redactedCount: 0,
+    };
+    mockIPC((cmd, payload) => {
+      if (cmd === 'get_container_logs') {
+        expect(payload).toEqual({
+          containerId: detail.id,
+          sessionId: 'clog-1',
+          afterSequence: 1,
+          limit: 300,
+        });
+        return sampleLogs;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    expect(
+      await getContainerLogs({
+        containerId: detail.id,
+        sessionId: 'clog-1',
+        afterSequence: 1,
+        limit: 300,
+      }),
+    ).toEqual(sampleLogs);
+
+    mockIPC(() =>
+      Promise.reject({
+        code: 'DOCKER_DISABLED',
+        message: 'Docker integration is disabled in Settings.',
+        retryable: false,
+      }),
+    );
+    await expect(getContainerLogs({ containerId: detail.id })).rejects.toEqual({
+      code: 'DOCKER_DISABLED',
+      message: 'Docker integration is disabled in Settings.',
       retryable: false,
     });
   } finally {

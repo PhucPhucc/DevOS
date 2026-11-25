@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Box, FolderGit2, HardDrive, Layers, Network, Play, RotateCw, Square } from 'lucide-react';
@@ -13,6 +13,7 @@ import {
 import { EmptyState } from '../../components/ui/empty-state';
 import { ErrorState } from '../../components/ui/error-state';
 import { FilterBar } from '../../components/ui/filter-bar';
+import { LogViewer, type LogStreamFilter, type LogViewerState } from '../../components/ui/log-viewer';
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
 import { StatusIndicator } from '../../components/ui/status-indicator';
@@ -24,6 +25,7 @@ import {
   type ContainerDetail,
   type ContainerHealthStatus,
   type ContainerInventorySnapshot,
+  type ContainerLogs,
   type ContainerPortBinding,
   type ContainerState,
   type ContainerSummary,
@@ -35,14 +37,24 @@ import type { Project } from '../../ipc/workspace';
 import { useSettingsStorage } from '../settings/settings-storage';
 import { formatBytes } from '../system/system-display';
 import { workspaceProjects } from '../workspace/workspace-data';
+import {
+  containerLogsKey,
+  DEFAULT_RENDERED_LOG_LINES,
+  EARLIER_LOG_FETCH_LIMIT,
+  formatContainerLogUnavailableMessage,
+  MAX_CLIENT_LOG_ENTRIES,
+  sliceRenderedLogWindow,
+} from './container-logs';
 import type { ContainerFeed } from './container-monitor';
 import {
   containerDetailQueryKey,
   useContainerDetail,
+  useContainerLogs,
   useContainerMonitor,
 } from './container-provider';
 
 export type ContainerInventoryTab = 'containers' | 'images' | 'networks' | 'volumes';
+export type ContainerInspectorTab = 'details' | 'logs';
 
 type ContainerGroup = {
   key: string;
@@ -299,10 +311,12 @@ function pendingActionLabel(action: ContainerAction): string {
 export function ContainersPage() {
   const queryClient = useQueryClient();
   const { ready, settings, save } = useSettingsStorage();
-  const { inventory, refresh } = useContainerMonitor();
+  const { inventory, refresh, refreshLogs } = useContainerMonitor();
   const projectsQuery = useQuery({ ...workspaceProjects, enabled: ready });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [inspectorClosed, setInspectorClosed] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<ContainerInspectorTab>('details');
+  const [logsPaused, setLogsPaused] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingContainerAction | null>(null);
   const [actionNotice, setActionNotice] = useState<ContainerActionNotice | null>(null);
 
@@ -319,6 +333,9 @@ export function ContainersPage() {
   }, [dockerEnabled, inspectorClosed, selectedId, shown]);
 
   const detailQuery = useContainerDetail(activeContainerId, dockerEnabled && Boolean(activeContainerId));
+  const logsTargetId =
+    dockerEnabled && inspectorTab === 'logs' && !inspectorClosed ? activeContainerId : null;
+  const logsState = useContainerLogs(logsTargetId, Boolean(logsTargetId), logsPaused);
 
   const actionMutation = useMutation({
     mutationFn: ({ containerId, action }: PendingContainerAction) =>
@@ -330,6 +347,15 @@ export function ContainersPage() {
     onSuccess: (result, variables) => {
       if (result.outcome !== 'cancelled') {
         queryClient.setQueryData(containerDetailQueryKey(variables.containerId), result.detail);
+        if (variables.action !== 'stop') {
+          queryClient.removeQueries({
+            queryKey: containerLogsKey(variables.containerId),
+            exact: true,
+          });
+          if (inspectorTab === 'logs' && activeContainerId === variables.containerId) {
+            void refreshLogs();
+          }
+        }
         void refresh();
       }
       setActionNotice({
@@ -363,6 +389,15 @@ export function ContainersPage() {
       inventory={inventory}
       projects={projectsQuery.data?.projects ?? []}
       selectedContainerId={activeContainerId}
+      inspectorTab={inspectorTab}
+      onSelectInspectorTab={(nextTab) => {
+        setInspectorTab(nextTab);
+        if (nextTab === 'details') {
+          setLogsPaused(false);
+        }
+      }}
+      logs={logsTargetId ? logsState : undefined}
+      onLogFollowChange={(_id, paused) => setLogsPaused(paused)}
       pendingAction={pendingAction}
       actionNotice={actionNotice}
       onContainerAction={(containerId, action) => {
@@ -373,9 +408,13 @@ export function ContainersPage() {
       onSelectContainer={(id) => {
         setSelectedId(id);
         setInspectorClosed(false);
+        setLogsPaused(false);
         setActionNotice(null);
       }}
-      onCloseInspector={() => setInspectorClosed(true)}
+      onCloseInspector={() => {
+        setInspectorClosed(true);
+        setLogsPaused(false);
+      }}
       detail={
         activeContainerId
           ? {
@@ -398,6 +437,15 @@ export type ContainerDetailState = {
   onRetry?: () => void;
 };
 
+export type ContainerLogsViewState = {
+  snapshot: ContainerLogs | null;
+  fetching?: boolean;
+  loadingEarlier?: boolean;
+  error?: string;
+  onRetry?: () => void;
+  onLoadEarlier?: () => void | Promise<unknown>;
+};
+
 export function ContainersScreen({
   dockerEnabled,
   settingsReady = true,
@@ -407,6 +455,11 @@ export function ContainersScreen({
   inventory,
   projects = [],
   selectedContainerId = null,
+  inspectorTab,
+  initialInspectorTab = 'details',
+  logs,
+  onSelectInspectorTab,
+  onLogFollowChange,
   pendingAction = null,
   actionNotice = null,
   initialTab = 'containers',
@@ -425,6 +478,11 @@ export function ContainersScreen({
   inventory: ContainerFeed;
   projects?: readonly Project[];
   selectedContainerId?: string | null;
+  inspectorTab?: ContainerInspectorTab;
+  initialInspectorTab?: ContainerInspectorTab;
+  logs?: ContainerLogsViewState;
+  onSelectInspectorTab?: (nextTab: ContainerInspectorTab) => void;
+  onLogFollowChange?: (containerId: string, paused: boolean) => void;
   pendingAction?: PendingContainerAction | null;
   actionNotice?: ContainerActionNotice | null;
   initialTab?: ContainerInventoryTab;
@@ -436,6 +494,18 @@ export function ContainersScreen({
   onRefresh?: () => void | Promise<unknown>;
 }) {
   const [tab, setTab] = useState<ContainerInventoryTab>(initialTab);
+  const [uncontrolledInspectorTab, setUncontrolledInspectorTab] =
+    useState<ContainerInspectorTab>(initialInspectorTab);
+  const activeInspectorTab = inspectorTab ?? uncontrolledInspectorTab;
+  const selectInspectorTab = useCallback(
+    (nextTab: ContainerInspectorTab) => {
+      if (inspectorTab === undefined) {
+        setUncontrolledInspectorTab(nextTab);
+      }
+      onSelectInspectorTab?.(nextTab);
+    },
+    [inspectorTab, onSelectInspectorTab],
+  );
   const [search, setSearch] = useState(initialSearch);
   const groupsRef = useRef<HTMLDivElement>(null);
 
@@ -797,6 +867,10 @@ export function ContainersScreen({
                       <ContainerInspector
                         summary={selectedSummary}
                         detail={detail}
+                        activeTab={activeInspectorTab}
+                        onSelectTab={selectInspectorTab}
+                        logs={logs}
+                        onLogFollowChange={onLogFollowChange}
                         pendingAction={pendingAction}
                         actionNotice={
                           actionNotice?.containerId === selectedSummary.id ? actionNotice : null
@@ -922,6 +996,10 @@ export function ContainersScreen({
 function ContainerInspector({
   summary,
   detail,
+  activeTab = 'details',
+  onSelectTab,
+  logs,
+  onLogFollowChange,
   pendingAction,
   actionNotice,
   onContainerAction,
@@ -930,12 +1008,19 @@ function ContainerInspector({
 }: {
   summary: ContainerSummary;
   detail?: ContainerDetailState;
+  activeTab?: ContainerInspectorTab;
+  onSelectTab?: (tab: ContainerInspectorTab) => void;
+  logs?: ContainerLogsViewState;
+  onLogFollowChange?: (containerId: string, paused: boolean) => void;
   pendingAction?: PendingContainerAction | null;
   actionNotice?: ContainerActionNotice | null;
   onContainerAction?: (containerId: string, action: ContainerAction) => void;
   linkedProject?: Project;
   onClose: () => void;
 }) {
+  const tabIdPrefix = useId();
+  const detailsTabRef = useRef<HTMLButtonElement>(null);
+  const logsTabRef = useRef<HTMLButtonElement>(null);
   const info = detail?.data;
   const ports = info?.ports ?? summary.ports;
   const effectiveState = info?.state ?? summary.state;
@@ -946,8 +1031,173 @@ function ContainerInspector({
   const isRunning =
     effectiveState === 'running' || effectiveState === 'paused' || effectiveState === 'restarting';
 
+  const detailsTabId = `${tabIdPrefix}-details-tab`;
+  const logsTabId = `${tabIdPrefix}-logs-tab`;
+  const panelId = `${tabIdPrefix}-panel`;
+
+  const onTabKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      let next: ContainerInspectorTab | null = null;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        next = activeTab === 'details' ? 'logs' : 'details';
+      } else if (event.key === 'Home') {
+        next = 'details';
+      } else if (event.key === 'End') {
+        next = 'logs';
+      }
+      if (!next) return;
+      event.preventDefault();
+      onSelectTab?.(next);
+      (next === 'details' ? detailsTabRef.current : logsTabRef.current)?.focus();
+    },
+    [activeTab, onSelectTab],
+  );
+
+  const snapshot = logs?.snapshot ?? null;
+  const sessionKey = snapshot?.sessionId || summary.id;
+  const [streamFilter, setStreamFilter] = useState<LogStreamFilter>('all');
+  const [followBySession, setFollowBySession] = useState<Record<string, boolean>>({});
+  const [pausedEndSeqBySession, setPausedEndSeqBySession] = useState<
+    Record<string, number | undefined>
+  >({});
+  const [renderLimitBySession, setRenderLimitBySession] = useState<Record<string, number>>({});
+  const [clearedThroughBySession, setClearedThroughBySession] = useState<Record<string, number>>({});
+  const [seenSeqBySession, setSeenSeqBySession] = useState<Record<string, number>>({});
+
+  const follow = followBySession[sessionKey] ?? true;
+  const renderLimit = renderLimitBySession[sessionKey] ?? DEFAULT_RENDERED_LOG_LINES;
+  const clearedThrough = clearedThroughBySession[sessionKey] ?? 0;
+  const latestAvailableSequence =
+    snapshot?.status === 'available' && snapshot.entries.length > 0
+      ? snapshot.entries[snapshot.entries.length - 1].sequence
+      : 0;
+  const latestServerSequence =
+    snapshot?.status === 'available' ? snapshot.lastSequence : latestAvailableSequence;
+  const latestSeenTarget = Math.max(latestAvailableSequence, latestServerSequence);
+  const streamActive = Boolean(snapshot?.status === 'available' ? snapshot.active : isRunning);
+
+  const setFollow = useCallback(
+    (next: boolean) => {
+      setFollowBySession((previous) => ({ ...previous, [sessionKey]: next }));
+      if (!next) {
+        setPausedEndSeqBySession((previous) => ({
+          ...previous,
+          [sessionKey]: previous[sessionKey] ?? latestAvailableSequence,
+        }));
+        setSeenSeqBySession((previous) => ({
+          ...previous,
+          [sessionKey]: previous[sessionKey] ?? latestSeenTarget,
+        }));
+      } else {
+        setPausedEndSeqBySession((previous) =>
+          previous[sessionKey] === undefined ? previous : { ...previous, [sessionKey]: undefined },
+        );
+        setSeenSeqBySession((previous) => ({
+          ...previous,
+          [sessionKey]: latestSeenTarget,
+        }));
+      }
+      onLogFollowChange?.(summary.id, !next);
+    },
+    [latestAvailableSequence, latestSeenTarget, onLogFollowChange, sessionKey, summary.id],
+  );
+
+  const logComputation = useMemo(() => {
+    if (!snapshot) {
+      if (logs?.error) {
+        return {
+          viewerState: { kind: 'error', message: logs.error, onRetry: logs.onRetry } as LogViewerState,
+          clearedCount: 0,
+          canClear: false,
+          unreadBelow: 0,
+        };
+      }
+      return {
+        viewerState: { kind: 'loading' } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+    if (snapshot.status === 'unavailable') {
+      return {
+        viewerState: {
+          kind: 'unavailable',
+          message: formatContainerLogUnavailableMessage(
+            snapshot.unavailableReason,
+            snapshot.streamError,
+          ),
+        } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+
+    const allEntries = snapshot.entries;
+    if (allEntries.length === 0) {
+      return {
+        viewerState: { kind: 'empty', activeRun: snapshot.active } as LogViewerState,
+        clearedCount: 0,
+        canClear: false,
+        unreadBelow: 0,
+      };
+    }
+
+    const uncleared =
+      clearedThrough > 0
+        ? allEntries.filter((entry) => entry.sequence > clearedThrough)
+        : allEntries;
+    const clearedCount = allEntries.length - uncleared.length;
+    const filtered =
+      streamFilter === 'all'
+        ? uncleared
+        : uncleared.filter((entry) => entry.stream === streamFilter);
+    const { shown, hiddenEarlierCount, unreadBelow } = sliceRenderedLogWindow(filtered, {
+      renderLimit,
+      follow,
+      pausedEndSeq: pausedEndSeqBySession[sessionKey],
+      seenSeq: seenSeqBySession[sessionKey],
+      latestAvailableSequence,
+      latestServerSequence,
+      maxCachedSequence: Math.max(latestAvailableSequence, clearedThrough),
+    });
+
+    return {
+      viewerState: {
+        kind: 'ready',
+        entries: shown,
+        copyEntries: filtered,
+        totalFilteredCount: filtered.length,
+        totalRetainedCount: allEntries.length,
+        hiddenEarlierCount,
+        activeRun: snapshot.active,
+      } as LogViewerState,
+      clearedCount,
+      canClear: uncleared.length > 0,
+      unreadBelow,
+    };
+  }, [
+    clearedThrough,
+    follow,
+    latestAvailableSequence,
+    latestServerSequence,
+    logs?.error,
+    logs?.onRetry,
+    pausedEndSeqBySession,
+    renderLimit,
+    seenSeqBySession,
+    sessionKey,
+    snapshot,
+    streamFilter,
+  ]);
+
   return (
-    <InspectorPane label={`Container ${summary.name}`} onClose={onClose}>
+    <InspectorPane
+      label={`Container ${summary.name}`}
+      layout={activeTab === 'logs' ? 'fill' : 'scroll'}
+      onClose={onClose}
+    >
       <div className="service-inspector-header">
         <h2>{summary.name}</h2>
         <div className="service-inspector-badges">
@@ -975,54 +1225,174 @@ function ContainerInspector({
             <span>Open {linkedProject.name} in Workspace</span>
           </Link>
         )}
-      </div>
 
-      {canOperate && (
-        <div className="service-inspector-actions">
-          {!isRunning && (
-            <button
-              type="button"
-              className="button primary-button"
-              disabled={!onContainerAction || anyActionBusy}
-              onClick={() => onContainerAction?.(summary.id, 'start')}
-            >
-              <Play size={14} aria-hidden="true" />
-              <span>{isBusy && pendingAction?.action === 'start' ? 'Starting…' : 'Start'}</span>
-            </button>
-          )}
-          {isRunning && (
+        {canOperate && (
+          <div className="service-inspector-actions">
+            {!isRunning && (
+              <button
+                type="button"
+                className="button primary-button"
+                disabled={!onContainerAction || anyActionBusy}
+                onClick={() => onContainerAction?.(summary.id, 'start')}
+              >
+                <Play size={14} aria-hidden="true" />
+                <span>{isBusy && pendingAction?.action === 'start' ? 'Starting…' : 'Start'}</span>
+              </button>
+            )}
+            {isRunning && (
+              <button
+                type="button"
+                className="button secondary-button"
+                disabled={!onContainerAction || anyActionBusy}
+                onClick={() => onContainerAction?.(summary.id, 'stop')}
+              >
+                <Square size={14} aria-hidden="true" />
+                <span>{isBusy && pendingAction?.action === 'stop' ? 'Stopping…' : 'Stop'}</span>
+              </button>
+            )}
             <button
               type="button"
               className="button secondary-button"
               disabled={!onContainerAction || anyActionBusy}
-              onClick={() => onContainerAction?.(summary.id, 'stop')}
+              onClick={() => onContainerAction?.(summary.id, 'restart')}
             >
-              <Square size={14} aria-hidden="true" />
-              <span>{isBusy && pendingAction?.action === 'stop' ? 'Stopping…' : 'Stop'}</span>
+              <RotateCw size={14} aria-hidden="true" />
+              <span>
+                {isBusy && pendingAction?.action === 'restart' ? 'Restarting…' : 'Restart'}
+              </span>
             </button>
-          )}
+          </div>
+        )}
+
+        <div
+          className="service-inspector-tabs"
+          role="tablist"
+          aria-label="Container inspector view"
+          onKeyDown={onTabKeyDown}
+        >
           <button
+            ref={detailsTabRef}
+            id={detailsTabId}
             type="button"
-            className="button secondary-button"
-            disabled={!onContainerAction || anyActionBusy}
-            onClick={() => onContainerAction?.(summary.id, 'restart')}
+            role="tab"
+            className="service-inspector-tab"
+            aria-selected={activeTab === 'details'}
+            aria-controls={panelId}
+            tabIndex={activeTab === 'details' ? 0 : -1}
+            onClick={() => onSelectTab?.('details')}
           >
-            <RotateCw size={14} aria-hidden="true" />
-            <span>
-              {isBusy && pendingAction?.action === 'restart' ? 'Restarting…' : 'Restart'}
-            </span>
+            Details
+          </button>
+          <button
+            ref={logsTabRef}
+            id={logsTabId}
+            type="button"
+            role="tab"
+            className="service-inspector-tab"
+            aria-selected={activeTab === 'logs'}
+            aria-controls={panelId}
+            tabIndex={activeTab === 'logs' ? 0 : -1}
+            onClick={() => onSelectTab?.('logs')}
+          >
+            Logs
           </button>
         </div>
-      )}
 
-      {actionNotice &&
-        (actionNotice.tone === 'error' ? (
-          <ErrorState message={actionNotice.message} />
-        ) : (
-          <p className="service-form-feedback selectable" role="status">
-            {actionNotice.message}
-          </p>
-        ))}
+        {actionNotice &&
+          (actionNotice.tone === 'error' ? (
+            <ErrorState message={actionNotice.message} />
+          ) : (
+            <p className="service-form-feedback selectable" role="status">
+              {actionNotice.message}
+            </p>
+          ))}
+      </div>
+
+      {activeTab === 'logs' ? (
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={logsTabId}
+          className="container-inspector-logs-panel"
+        >
+          <LogViewer
+            label={`Logs for ${summary.name}`}
+            state={logComputation.viewerState}
+            streamFilter={streamFilter}
+            onStreamFilterChange={setStreamFilter}
+            follow={follow}
+            onFollowChange={setFollow}
+            canFollow={streamActive}
+            unreadBelowCount={logComputation.unreadBelow}
+            onJumpToLatest={() => setFollow(true)}
+            hasMoreBefore={Boolean(snapshot?.status === 'available' && snapshot.hasMoreBefore)}
+            loadingEarlier={Boolean(logs?.loadingEarlier)}
+            canLoadMoreServer={Boolean(
+              snapshot?.status === 'available' &&
+                snapshot.entries.length < MAX_CLIENT_LOG_ENTRIES &&
+                clearedThrough === 0,
+            )}
+            earlierCachedStep={DEFAULT_RENDERED_LOG_LINES}
+            onShowEarlierCached={() => {
+              setFollow(false);
+              setRenderLimitBySession((previous) => ({
+                ...previous,
+                [sessionKey]: Math.min(
+                  MAX_CLIENT_LOG_ENTRIES,
+                  (previous[sessionKey] ?? DEFAULT_RENDERED_LOG_LINES) +
+                    DEFAULT_RENDERED_LOG_LINES,
+                ),
+              }));
+            }}
+            onLoadEarlierServer={() => {
+              setFollow(false);
+              setRenderLimitBySession((previous) => ({
+                ...previous,
+                [sessionKey]: Math.min(
+                  MAX_CLIENT_LOG_ENTRIES,
+                  (previous[sessionKey] ?? DEFAULT_RENDERED_LOG_LINES) + EARLIER_LOG_FETCH_LIMIT,
+                ),
+              }));
+              void logs?.onLoadEarlier?.();
+            }}
+            clearedCount={logComputation.clearedCount}
+            canClear={logComputation.canClear}
+            onClearView={() => {
+              if (!snapshot || snapshot.status !== 'available') return;
+              setPausedEndSeqBySession((previous) =>
+                previous[sessionKey] === undefined
+                  ? previous
+                  : { ...previous, [sessionKey]: undefined },
+              );
+              setSeenSeqBySession((previous) => ({
+                ...previous,
+                [sessionKey]: snapshot.lastSequence,
+              }));
+              setClearedThroughBySession((previous) => ({
+                ...previous,
+                [sessionKey]: snapshot.lastSequence,
+              }));
+            }}
+            onRestoreCleared={() => {
+              setClearedThroughBySession((previous) => ({ ...previous, [sessionKey]: 0 }));
+            }}
+            droppedLines={snapshot?.status === 'available' ? snapshot.droppedLines : 0}
+            droppedBytes={snapshot?.status === 'available' ? snapshot.droppedBytes : 0}
+            maxBytes={snapshot?.status === 'available' ? snapshot.maxBytes : 1_048_576}
+            truncatedLines={snapshot?.status === 'available' ? snapshot.truncatedLines : 0}
+            redactedCount={snapshot?.status === 'available' ? snapshot.redactedCount : 0}
+            gapBeforeCursor={Boolean(snapshot?.status === 'available' && snapshot.gapBeforeCursor)}
+            staleError={snapshot ? logs?.error : undefined}
+            loadingText="Loading container logs…"
+            emptyActiveText="No log output yet. Waiting for container stdout or stderr…"
+            emptyInactiveText="This container has no retained stdout or stderr output."
+            earlierBufferText="Earlier retained lines exist in the 1 MiB container buffer"
+            footerNote="In-memory only (1 MiB/container) · Redaction is best-effort; avoid logging secrets."
+            unitLabel="per container"
+          />
+        </div>
+      ) : (
+        <div id={panelId} role="tabpanel" aria-labelledby={detailsTabId}>
 
       <dl className="socket-details">
         <dt>Image</dt>
@@ -1167,6 +1537,8 @@ function ContainerInspector({
             )}
           </section>
         </>
+      )}
+        </div>
       )}
     </InspectorPane>
   );

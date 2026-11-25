@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { LogEntry, LogStream } from '../components/ui/log-viewer';
 import { normalizeIpcError, type IpcError } from './settings';
 
 export type AdapterStatus =
@@ -158,6 +159,53 @@ export type ContainerActionResult =
   | { outcome: 'completed'; detail: ContainerDetail }
   | { outcome: 'alreadyInState'; detail: ContainerDetail }
   | { outcome: 'cancelled' };
+
+export type ContainerLogUnavailableReason =
+  | 'notFound'
+  | 'socketUnavailable'
+  | 'permissionDenied'
+  | 'malformedStream'
+  | 'daemonError';
+
+export type ContainerLogBufferStatus = 'available' | 'unavailable';
+
+export type ContainerLogs = {
+  containerId: string;
+  sessionId: string;
+  active: boolean;
+  status: ContainerLogBufferStatus;
+  unavailableReason: ContainerLogUnavailableReason | null;
+  streamError: string | null;
+  entries: LogEntry[];
+  firstRetainedSequence: number | null;
+  lastSequence: number;
+  hasMoreBefore: boolean;
+  gapBeforeCursor: boolean;
+  retainedBytes: number;
+  maxBytes: number;
+  droppedLines: number;
+  droppedBytes: number;
+  truncatedLines: number;
+  redactedCount: number;
+};
+
+export type { LogEntry as ContainerLogEntry, LogStream as ContainerLogStream };
+
+export type GetContainerLogsInput = {
+  containerId: string;
+  sessionId?: string;
+  afterSequence?: number;
+  beforeSequence?: number;
+  limit?: number;
+};
+
+export async function getContainerLogs(input: GetContainerLogsInput): Promise<ContainerLogs> {
+  try {
+    return await invoke<ContainerLogs>('get_container_logs', input);
+  } catch (error) {
+    throw normalizeIpcError(error, 'DevOS could not load container logs.');
+  }
+}
 
 export async function listContainers(): Promise<ContainerInventorySnapshot> {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {

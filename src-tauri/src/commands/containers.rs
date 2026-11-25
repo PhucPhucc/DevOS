@@ -8,8 +8,8 @@ use super::{
 };
 use crate::containers::{
     ContainerAction, ContainerActionError, ContainerActionResult, ContainerDetail,
-    ContainerDetailError, ContainerInventorySnapshot, Containers, PrepareActionOutcome,
-    PreparedContainerAction,
+    ContainerDetailError, ContainerInventorySnapshot, ContainerLogError, ContainerLogsDto,
+    Containers, PrepareActionOutcome, PreparedContainerAction,
 };
 
 #[derive(Deserialize)]
@@ -27,6 +27,20 @@ struct ContainerDetailsRequest {
 struct ContainerActionRequest {
     container_id: String,
     action: ContainerAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ContainerLogsRequest {
+    container_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    after_sequence: Option<u64>,
+    #[serde(default)]
+    before_sequence: Option<u64>,
+    #[serde(default)]
+    limit: Option<u16>,
 }
 
 #[tauri::command]
@@ -199,6 +213,54 @@ pub(super) async fn container_action<R: Runtime>(
         .map_err(map_action_error)
 }
 
+#[tauri::command]
+pub(super) async fn get_container_logs<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<ContainerLogsDto, IpcError> {
+    let input = validate_request::<ContainerLogsRequest, _>(
+        &webview,
+        request,
+        "This window cannot access container logs.",
+        "The container logs request is invalid.",
+    )?;
+
+    let containers = webview.try_state::<Containers>().ok_or_else(|| {
+        IpcError::new(
+            ErrorCode::DockerUnavailable,
+            "Container monitoring is unavailable.",
+            false,
+        )
+    })?;
+
+    let state = storage_state(&webview)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?;
+    let settings = repository
+        .get()
+        .await
+        .map_err(|error| operation_error(&error))?;
+
+    if !settings.docker_enabled {
+        containers.clear_cache().await;
+        return Err(IpcError::new(
+            ErrorCode::DockerDisabled,
+            "Docker integration is disabled in Settings.",
+            false,
+        ));
+    }
+
+    containers
+        .get_container_logs(
+            &input.container_id,
+            input.session_id.as_deref(),
+            input.after_sequence,
+            input.before_sequence,
+            input.limit,
+        )
+        .await
+        .map_err(map_log_error)
+}
+
 struct ActionConfirmationCopy {
     message_type: MessageType,
     title: &'static str,
@@ -357,6 +419,32 @@ fn map_action_error(error: ContainerActionError) -> IpcError {
             IpcError::owned(ErrorCode::ContainerActionFailed, message, false)
         }
         ContainerActionError::Unavailable(message) => {
+            IpcError::owned(ErrorCode::DockerUnavailable, message, true)
+        }
+    }
+}
+
+fn map_log_error(error: ContainerLogError) -> IpcError {
+    match error {
+        ContainerLogError::InvalidId => IpcError::new(
+            ErrorCode::InvalidInput,
+            "The container ID is invalid.",
+            false,
+        ),
+        ContainerLogError::InvalidCursor(message) => {
+            IpcError::owned(ErrorCode::InvalidInput, message.to_owned(), false)
+        }
+        ContainerLogError::PermissionDenied => IpcError::new(
+            ErrorCode::PermissionDenied,
+            "DevOS does not have permission to access the Docker socket.",
+            false,
+        ),
+        ContainerLogError::NotFound => IpcError::new(
+            ErrorCode::ContainerNotFound,
+            "The requested container was not found.",
+            false,
+        ),
+        ContainerLogError::Unavailable(message) => {
             IpcError::owned(ErrorCode::DockerUnavailable, message, true)
         }
     }

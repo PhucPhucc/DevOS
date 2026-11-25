@@ -34,6 +34,7 @@
     "allow-get-service-run-logs",
     "allow-list-containers",
     "allow-get-container-details",
-    "allow-container-action"
+    "allow-container-action",
+    "allow-get-container-logs"
   ]
 }

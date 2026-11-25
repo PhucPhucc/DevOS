@@ -31,6 +31,7 @@ fn main() {
         "list_containers",
         "get_container_details",
         "container_action",
+        "get_container_logs",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

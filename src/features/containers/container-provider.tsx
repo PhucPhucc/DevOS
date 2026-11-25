@@ -1,7 +1,18 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import { observeWindowAttention, type WindowAttention } from '../../app/window-attention';
-import { getContainerDetails, type ContainerDetail } from '../../ipc/containers';
+import {
+  getContainerDetails,
+  type ContainerDetail,
+  type ContainerLogs,
+} from '../../ipc/containers';
+import {
+  containerLogsKey,
+  ContainerLogsMonitor,
+  containerLogsStatusKey,
+  emptyContainerLogsStatus,
+  type ContainerLogsStatus,
+} from './container-logs';
 import {
   containerInventoryKey,
   ContainerMonitor,
@@ -9,7 +20,12 @@ import {
   type ContainerFeed,
 } from './container-monitor';
 
-const ContainerContext = createContext<ContainerMonitor | null>(null);
+type ContainerMonitors = {
+  inventory: ContainerMonitor;
+  logs: ContainerLogsMonitor;
+};
+
+const ContainerContext = createContext<ContainerMonitors | null>(null);
 
 export function ContainerProvider({
   requested,
@@ -21,29 +37,35 @@ export function ContainerProvider({
   children: ReactNode;
 }) {
   const client = useQueryClient();
-  const [monitor] = useState(() => new ContainerMonitor(client));
+  const [monitors] = useState<ContainerMonitors>(() => ({
+    inventory: new ContainerMonitor(client),
+    logs: new ContainerLogsMonitor(client),
+  }));
 
   useEffect(() => {
     if (!requested) {
-      monitor.reset();
+      monitors.inventory.reset();
+      monitors.logs.reset();
       return;
     }
     const stop = observeWindowAttention((mode) => {
-      monitor.setAttention(mode);
+      monitors.inventory.setAttention(mode);
+      monitors.logs.setAttention(mode);
       onAttention(mode);
     });
     return () => {
       stop();
-      monitor.setAttention('hidden');
+      monitors.inventory.setAttention('hidden');
+      monitors.logs.setAttention('hidden');
     };
-  }, [monitor, onAttention, requested]);
+  }, [monitors, onAttention, requested]);
 
-  return <ContainerContext.Provider value={monitor}>{children}</ContainerContext.Provider>;
+  return <ContainerContext.Provider value={monitors}>{children}</ContainerContext.Provider>;
 }
 
 export function useContainerMonitor() {
-  const monitor = useContext(ContainerContext);
-  if (!monitor) throw new Error('Missing ContainerProvider.');
+  const monitors = useContext(ContainerContext);
+  if (!monitors) throw new Error('Missing ContainerProvider.');
   const { data: inventory } = useQuery<ContainerFeed>({
     queryKey: containerInventoryKey,
     queryFn: skipToken,
@@ -52,7 +74,44 @@ export function useContainerMonitor() {
   });
   return {
     inventory: inventory ?? emptyContainerFeed,
-    refresh: monitor.refresh,
+    refresh: monitors.inventory.refresh,
+    refreshLogs: monitors.logs.refresh,
+  };
+}
+
+export function useContainerLogs(
+  containerId: string | null,
+  enabled: boolean,
+  paused = false,
+) {
+  const monitors = useContext(ContainerContext);
+  if (!monitors) throw new Error('Missing ContainerProvider.');
+  const { logs: logsMonitor } = monitors;
+
+  useEffect(() => {
+    logsMonitor.setTarget({ containerId, enabled, paused });
+  }, [containerId, enabled, logsMonitor, paused]);
+
+  const { data: snapshot } = useQuery<ContainerLogs | null>({
+    queryKey: containerLogsKey(containerId ?? ''),
+    queryFn: skipToken,
+    initialData: null,
+    gcTime: Infinity,
+  });
+  const { data: status } = useQuery<ContainerLogsStatus>({
+    queryKey: containerLogsStatusKey,
+    queryFn: skipToken,
+    initialData: emptyContainerLogsStatus,
+    gcTime: Infinity,
+  });
+
+  return {
+    snapshot: containerId ? (snapshot ?? null) : null,
+    fetching: status?.fetching ?? false,
+    loadingEarlier: status?.loadingEarlier ?? false,
+    error: status?.failure?.message,
+    onRetry: () => void logsMonitor.refresh(),
+    onLoadEarlier: () => logsMonitor.loadEarlier(),
   };
 }
 

@@ -46,6 +46,7 @@ import {
   emptyServiceRunsStatus,
   formatCommandPreview,
   formatForceStopFeedback,
+  formatLogUnavailableMessage,
   formatOutcomeReason,
   formatRunStateBadge,
   formatServiceHealthBadge,
@@ -622,7 +623,10 @@ function ServiceInspector({
     }
     if (!supervisorAvailable && !snapshot) {
       return {
-        viewerState: { kind: 'unavailable', reason: 'supervisorUnavailable' } as LogViewerState,
+        viewerState: {
+          kind: 'unavailable',
+          message: formatLogUnavailableMessage('supervisorUnavailable'),
+        } as LogViewerState,
         clearedCount: 0,
         canClear: false,
         unreadBelow: 0,
@@ -648,7 +652,9 @@ function ServiceInspector({
       return {
         viewerState: {
           kind: 'unavailable',
-          reason: inferUnavailableReason(selectedLogRun, supervisorAvailable, snapshot.unavailableReason),
+          message: formatLogUnavailableMessage(
+            inferUnavailableReason(selectedLogRun, supervisorAvailable, snapshot.unavailableReason),
+          ),
         } as LogViewerState,
         clearedCount: 0,
         canClear: false,

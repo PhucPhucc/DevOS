@@ -24,8 +24,8 @@ use super::{
         build_env_preview, sanitize_command_string, sanitize_command_tokens, validate_container_id,
     },
     unix_http::{
-        ProbeError, SocketScope, VerifiedSocket, get_json_bytes, post_empty,
-        resolve_docker_socket_with,
+        HttpBodyReader, ProbeError, SocketScope, VerifiedSocket, get_json_bytes, open_get_stream,
+        post_empty, resolve_docker_socket_with,
     },
 };
 use crate::repositories::settings::SettingsRepository;
@@ -75,6 +75,15 @@ impl DockerSource for TempSocketSource {
         deadline: Instant,
     ) -> BoxFuture<'a, Result<(u16, Vec<u8>), ProbeError>> {
         Box::pin(post_empty(socket, request_path, max_body_bytes, deadline))
+    }
+
+    fn open_log_stream<'a>(
+        &'a self,
+        socket: &'a VerifiedSocket,
+        request_path: &'a str,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<(u16, HttpBodyReader), ProbeError>> {
+        Box::pin(open_get_stream(socket, request_path, deadline))
     }
 }
 
@@ -801,6 +810,323 @@ fn lifecycle_actions_handle_204_304_identity_change_sanitized_errors_and_nonbloc
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+
+        server.abort();
+    });
+}
+
+fn docker_mux_frame(stream_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.push(stream_type);
+    frame.extend_from_slice(&[0, 0, 0]);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn http_chunk(data: &[u8]) -> Vec<u8> {
+    let mut chunk = format!("{:x}\r\n", data.len()).into_bytes();
+    chunk.extend_from_slice(data);
+    chunk.extend_from_slice(b"\r\n");
+    chunk
+}
+
+#[test]
+fn multiplexed_demuxer_rejects_malformed_frames_and_streams_split_chunks_with_redaction_and_wrap() {
+    use super::logs::MultiplexDemuxer;
+    use crate::services::logs::{
+        LogBufferStatus, LogQueryCursor, LogStream, RunLogBuffer, StreamFramer,
+    };
+    use std::sync::Mutex as StdMutex;
+
+    // 1. Malformed frame header / >4 MiB safety guard
+    let buf = StdMutex::new(RunLogBuffer::new("c1".into(), "s1".into()));
+    let mut f_out = StreamFramer::new(LogStream::Stdout);
+    let mut f_err = StreamFramer::new(LogStream::Stderr);
+    let mut demux = MultiplexDemuxer::default();
+    assert!(
+        demux
+            .feed(&[9, 0, 0, 0, 0, 0, 0, 1], &mut f_out, &mut f_err, &buf)
+            .is_err()
+    );
+    let mut demux2 = MultiplexDemuxer::default();
+    assert!(
+        demux2
+            .feed(&[1, 0, 0, 0, 0x01, 0, 0, 0], &mut f_out, &mut f_err, &buf)
+            .is_err()
+    );
+
+    // 2. End-to-end HTTP chunked multiplexed logs over Unix socket with split 8-byte header
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        let version_body = r#"{"Version":"28.1.0","ApiVersion":"1.47","MinAPIVersion":"1.41","Platform":{"Name":"Docker Engine"}}"#;
+        let inspect_body = json!({
+            "Id": id,
+            "Name": "/api",
+            "Created": "2026-11-26T00:00:00Z",
+            "Image": "sha256:1111",
+            "State": {"Status": "running", "ExitCode": 0},
+            "Config": {"Image": "node:22", "Tty": false, "Cmd": ["node"]}
+        })
+        .to_string();
+
+        let big_line = "x".repeat(3000) + "\n";
+        let mut mux_payload = Vec::new();
+        mux_payload.extend_from_slice(&docker_mux_frame(
+            1,
+            b"API_TOKEN=super_secret_token_999\n-----BEGIN PRIVATE KEY-----\nabcdef==\n-----END PRIVATE KEY-----\n",
+        ));
+        mux_payload.extend_from_slice(&docker_mux_frame(2, b"stderr warn: disk near limit\n"));
+        for _ in 0..420 {
+            mux_payload.extend_from_slice(&docker_mux_frame(1, big_line.as_bytes()));
+        }
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let inspect = inspect_body.clone();
+                let payload = mux_payload.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let n = stream.read(&mut req).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    if line.starts_with("GET /version ") {
+                        let _ = stream.write_all(&http_ok_json(version_body, false)).await;
+                    } else if line.contains("/json HTTP/1.1") {
+                        let _ = stream.write_all(&http_ok_json(&inspect, false)).await;
+                    } else if line.contains("/logs?") {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        // Intentionally split first chunk right inside the 8-byte mux header!
+                        let _ = stream.write_all(&http_chunk(&payload[..3])).await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = stream.write_all(&http_chunk(&payload[3..50])).await;
+                        let _ = stream.write_all(&http_chunk(&payload[50..])).await;
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let containers = Containers::with_source(Arc::new(TempSocketSource {
+            socket_path: sock,
+            scope: SocketScope::Rootless,
+            uid: rustix::process::geteuid().as_raw(),
+        }));
+
+        let mut first = containers
+            .get_container_logs(id, None, None, None, Some(100))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if !first.active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            first = containers
+                .get_container_logs(id, None, None, None, Some(100))
+                .await
+                .unwrap();
+        }
+        assert!(!first.active);
+        assert_eq!(first.status, LogBufferStatus::Available);
+        assert!(first.dropped_lines > 0, "expected >1 MiB ring buffer wrap");
+        assert!(first.redacted_count >= 2, "expected token and PEM redaction");
+        assert_eq!(first.entries.len(), 100);
+        assert!(first.has_more_before);
+        // Load earlier lines still retained in the 1 MiB buffer before first.entries[0]
+        let earlier = containers
+            .get_container_logs(
+                id,
+                Some(&first.session_id),
+                None,
+                Some(first.entries[0].sequence),
+                Some(100),
+            )
+            .await
+            .unwrap();
+        assert!(!earlier.entries.is_empty());
+
+        // Check unit mux buffer preserved stdout/stderr cleanly before wrap
+        let unit_cursor = LogQueryCursor::validate(None, None, Some(20)).unwrap();
+        let mut demux_check = MultiplexDemuxer::default();
+        let check_buf = StdMutex::new(RunLogBuffer::new("c1".into(), "s1".into()));
+        let sample = [
+            docker_mux_frame(1, b"hello TOKEN=secret_xyz\n"),
+            docker_mux_frame(2, b"err line\n"),
+        ]
+        .concat();
+        demux_check
+            .feed(&sample[..5], &mut f_out, &mut f_err, &check_buf)
+            .unwrap();
+        demux_check
+            .feed(&sample[5..], &mut f_out, &mut f_err, &check_buf)
+            .unwrap();
+        let queried = check_buf.lock().unwrap().query(unit_cursor);
+        assert_eq!(queried.entries.len(), 2);
+        assert_eq!(queried.entries[0].stream, LogStream::Stdout);
+        assert!(queried.entries[0].redacted);
+        assert!(!queried.entries[0].text.contains("secret_xyz"));
+        assert_eq!(queried.entries[1].stream, LogStream::Stderr);
+        assert_eq!(queried.entries[1].text, "err line");
+
+        server.abort();
+    });
+}
+
+#[test]
+fn tty_logs_observer_lease_expiry_reopen_lru_eviction_and_cache_purge() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let state_running = Arc::new(AtomicUsize::new(1));
+        let log_connections = Arc::new(AtomicUsize::new(0));
+        let version_body = r#"{"Version":"28.1.0","ApiVersion":"1.47","MinAPIVersion":"1.41","Platform":{"Name":"Docker Engine"}}"#;
+
+        let state_srv = state_running.clone();
+        let conns_srv = log_connections.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state_srv.clone();
+                let cs = conns_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let n = stream.read(&mut req).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]).to_string();
+                    if line.starts_with("GET /version ") {
+                        let _ = stream.write_all(&http_ok_json(version_body, false)).await;
+                        return;
+                    }
+                    // Extract 64-hex container ID after "/v1.47/containers/"
+                    let after = line
+                        .split("/containers/")
+                        .nth(1)
+                        .unwrap_or("");
+                    let cid = after.split(&['/', '?'][..]).next().unwrap_or("").to_owned();
+                    let running = st.load(Ordering::SeqCst) == 1;
+                    if line.contains("/restart") {
+                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                        return;
+                    }
+                    if line.contains("/json HTTP/1.1") {
+                        let body = json!({
+                            "Id": cid,
+                            "Name": format!("/c-{}", &cid[..4]),
+                            "Created": "2026-11-26T00:00:00Z",
+                            "Image": "sha256:1111",
+                            "State": {"Status": if running { "running" } else { "exited" }, "ExitCode": 0},
+                            "Config": {"Image": "alpine", "Tty": cid.starts_with("aaaa"), "Cmd": ["sh"]}
+                        })
+                        .to_string();
+                        let _ = stream.write_all(&http_ok_json(&body, false)).await;
+                        return;
+                    }
+                    if line.contains("/logs?") {
+                        cs.fetch_add(1, Ordering::SeqCst);
+                        if cid.starts_with("aaaa") {
+                            // Live TTY stream: raw bytes without 8-byte mux header, held open until client drops on lease expiry
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ntty raw line 1\n",
+                                )
+                                .await;
+                            let mut sink = [0u8; 64];
+                            let _ = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut sink)).await;
+                        } else {
+                            let body = docker_mux_frame(1, b"short lived container log\n");
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let containers = Containers::with_source_and_lease(
+            Arc::new(TempSocketSource {
+                socket_path: sock,
+                scope: SocketScope::System,
+                uid: rustix::process::geteuid().as_raw(),
+            }),
+            Duration::from_millis(45),
+        );
+
+        let id_tty = "aaaa000000000000000000000000000000000000000000000000000000000000";
+        let tty_logs = containers
+            .get_container_logs(id_tty, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(tty_logs.entries.len(), 1);
+        assert_eq!(tty_logs.entries[0].text, "tty raw line 1");
+        assert!(tty_logs.active);
+
+        // Wait beyond 45ms ObserverLease so background live stream auto-closes
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let reopened = containers
+            .get_container_logs(id_tty, Some(&tty_logs.session_id), Some(1), None, None)
+            .await
+            .unwrap();
+        assert_ne!(reopened.session_id, tty_logs.session_id);
+        assert_eq!(reopened.entries.len(), 1);
+
+        // Exited / follow=0 5-container LRU eviction
+        state_running.store(0, Ordering::SeqCst);
+        let ids: Vec<String> = (1..=6).map(|i| format!("{i:064x}")).collect();
+        for cid in &ids[..5] {
+            let res = containers.get_container_logs(cid, None, None, None, None).await.unwrap();
+            assert_eq!(res.entries[0].text, "short lived container log");
+        }
+        assert_eq!(containers.log_manager().session_count().await, 5);
+        // Touch ids[0] so ids[1] becomes least recently used, then insert ids[5]
+        let _ = containers.get_container_logs(&ids[0], None, None, None, None).await.unwrap();
+        let _ = containers.get_container_logs(&ids[5], None, None, None, None).await.unwrap();
+        assert_eq!(containers.log_manager().session_count().await, 5);
+        assert!(containers.log_manager().has_session(&ids[0]).await);
+        assert!(!containers.log_manager().has_session(&ids[1]).await);
+
+        // Restarting ids[5] invalidates only ids[5]'s session while keeping ids[0]
+        state_running.store(1, Ordering::SeqCst);
+        let prep = match containers.prepare_action(&ids[5], ContainerAction::Restart, &[]).await.unwrap() {
+            PrepareActionOutcome::NeedsConfirmation(p) => p,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        let _ = containers.commit_action(&prep, &[]).await.unwrap();
+        assert!(!containers.log_manager().has_session(&ids[5]).await);
+        assert!(containers.log_manager().has_session(&ids[0]).await);
+
+        // clear_cache() (dockerEnabled=false) purges all retained sessions
+        containers.clear_cache().await;
+        assert_eq!(containers.log_manager().session_count().await, 0);
 
         server.abort();
     });

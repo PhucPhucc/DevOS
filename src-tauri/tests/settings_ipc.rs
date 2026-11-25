@@ -214,6 +214,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
             "container_action",
             json!({"containerId": "abcdef012345", "action": "start"}),
         ),
+        ("get_container_logs", json!({"containerId": "abcdef012345"})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -1325,5 +1326,54 @@ fn containers_ipc_defaults_disabled_and_validates_requests() {
         )
         .unwrap_err()["code"],
         "DOCKER_DISABLED"
+    );
+
+    // get_container_logs validation: extra fields, invalid ID, conflicting cursors, disabled gate
+    assert_eq!(
+        invoke(
+            &main,
+            "get_container_logs",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "extra": true})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "get_container_logs",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345"})
+        )
+        .unwrap_err()["code"],
+        "DOCKER_DISABLED"
+    );
+    invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"dockerEnabled": true}),
+    )
+    .unwrap();
+    assert_eq!(
+        invoke(
+            &main,
+            "get_container_logs",
+            APP_ORIGIN,
+            json!({"containerId": "../version"})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "get_container_logs",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "afterSequence": 1, "beforeSequence": 2})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
     );
 }

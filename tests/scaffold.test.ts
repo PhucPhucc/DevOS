@@ -64,6 +64,7 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-list-containers',
     'allow-get-container-details',
     'allow-container-action',
+    'allow-get-container-logs',
   ]);
 });
 

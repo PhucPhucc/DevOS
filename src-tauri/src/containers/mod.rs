@@ -1,3 +1,4 @@
+pub(crate) mod logs;
 mod sanitize;
 #[cfg(test)]
 mod tests;
@@ -14,18 +15,24 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::{repositories::projects::Project, services::logs::redact_log_line};
+use crate::{
+    repositories::projects::Project,
+    services::logs::{LogQueryCursor, redact_log_line},
+};
+
+pub(crate) use self::logs::ContainerLogsDto;
 
 use self::{
+    logs::ContainerLogManager,
     sanitize::{
         build_env_preview, clamp_safe_u64, extract_compose_metadata, format_unix_rfc3339,
         sanitize_command_string, sanitize_command_tokens, sanitize_display_text,
         sanitize_docker_timestamp, sanitize_optional_display, validate_container_id,
     },
     unix_http::{
-        MAX_ACTION_ERROR_BYTES, MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES, ProbeError,
-        SocketScope, VerifiedSocket, action_deadline, default_deadline, get_json_bytes, post_empty,
-        resolve_docker_socket,
+        HttpBodyReader, MAX_ACTION_ERROR_BYTES, MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES,
+        ProbeError, SocketScope, VerifiedSocket, action_deadline, default_deadline, get_json_bytes,
+        open_get_stream, post_empty, resolve_docker_socket,
     },
 };
 
@@ -57,6 +64,12 @@ pub(crate) trait DockerSource: Send + Sync {
         max_body_bytes: usize,
         deadline: Instant,
     ) -> BoxFuture<'a, Result<(u16, Vec<u8>), ProbeError>>;
+    fn open_log_stream<'a>(
+        &'a self,
+        socket: &'a VerifiedSocket,
+        request_path: &'a str,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<(u16, HttpBodyReader), ProbeError>>;
 }
 
 struct UnixDockerSource;
@@ -89,6 +102,15 @@ impl DockerSource for UnixDockerSource {
         deadline: Instant,
     ) -> BoxFuture<'a, Result<(u16, Vec<u8>), ProbeError>> {
         Box::pin(post_empty(socket, request_path, max_body_bytes, deadline))
+    }
+
+    fn open_log_stream<'a>(
+        &'a self,
+        socket: &'a VerifiedSocket,
+        request_path: &'a str,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<(u16, HttpBodyReader), ProbeError>> {
+        Box::pin(open_get_stream(socket, request_path, deadline))
     }
 }
 
@@ -381,6 +403,15 @@ pub enum ContainerDetailError {
     Unavailable(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContainerLogError {
+    InvalidId,
+    InvalidCursor(&'static str),
+    PermissionDenied,
+    NotFound,
+    Unavailable(String),
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ContainerAction {
@@ -471,6 +502,7 @@ pub(crate) struct Containers {
     in_flight_actions: StdMutex<HashSet<String>>,
     source: Arc<dyn DockerSource>,
     cache: Mutex<Option<CachedInventory>>,
+    logs: ContainerLogManager,
 }
 
 impl Default for Containers {
@@ -481,12 +513,20 @@ impl Default for Containers {
 
 impl Containers {
     pub(crate) fn with_source(source: Arc<dyn DockerSource>) -> Self {
+        Self::with_source_and_lease(source, logs::CONTAINER_LOG_OBSERVER_LEASE)
+    }
+
+    pub(crate) fn with_source_and_lease(
+        source: Arc<dyn DockerSource>,
+        lease_duration: Duration,
+    ) -> Self {
         Self {
             gate: Arc::new(Semaphore::new(1)),
             action_gate: Arc::new(Semaphore::new(2)),
             in_flight_actions: StdMutex::new(HashSet::new()),
             source,
             cache: Mutex::new(None),
+            logs: ContainerLogManager::new(lease_duration),
         }
     }
 
@@ -507,6 +547,7 @@ impl Containers {
 
     pub async fn clear_cache(&self) {
         *self.cache.lock().await = None;
+        self.logs.clear_all().await;
     }
 
     pub async fn inventory(&self, projects: &[Project]) -> ContainerInventorySnapshot {
@@ -775,10 +816,16 @@ impl Containers {
             .await
             .map_err(map_action_probe_error)?;
 
-        self.clear_cache().await;
+        *self.cache.lock().await = None;
 
         match status {
             200 | 204 => {
+                if matches!(
+                    prepared.action,
+                    ContainerAction::Start | ContainerAction::Restart
+                ) {
+                    self.logs.invalidate_container(&prepared.full_id).await;
+                }
                 let post_bytes = self
                     .source
                     .get_json(
@@ -824,6 +871,123 @@ impl Containers {
                 prepared.action,
             ))),
         }
+    }
+
+    pub async fn get_container_logs(
+        &self,
+        raw_id: &str,
+        session_id: Option<&str>,
+        after_sequence: Option<u64>,
+        before_sequence: Option<u64>,
+        limit: Option<u16>,
+    ) -> Result<ContainerLogsDto, ContainerLogError> {
+        let Some(container_id) = validate_container_id(raw_id) else {
+            return Err(ContainerLogError::InvalidId);
+        };
+
+        if let Some(sid) = session_id
+            && (sid.is_empty() || sid.len() > 64 || !sid.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(ContainerLogError::InvalidCursor(
+                "The container log session ID is invalid.",
+            ));
+        }
+
+        let cursor = LogQueryCursor::validate(after_sequence, before_sequence, limit)
+            .map_err(ContainerLogError::InvalidCursor)?;
+
+        if let Some(session) = self.logs.existing_session_if_valid(&container_id).await {
+            return Ok(self.logs.query_session(&session, session_id, cursor).await);
+        }
+
+        let socket = self.source.resolve_socket().map_err(map_log_probe_error)?;
+        let deadline = default_deadline();
+        let version_bytes = self
+            .source
+            .get_json(&socket, "/version", MAX_VERSION_OR_DETAIL_BYTES, deadline)
+            .await
+            .map_err(map_log_probe_error)?;
+        let negotiated =
+            parse_and_negotiate_version(&version_bytes).map_err(ContainerLogError::Unavailable)?;
+
+        let inspect_path = format!("/{}/containers/{container_id}/json", negotiated.api_prefix);
+        let detail_bytes = self
+            .source
+            .get_json(
+                &socket,
+                &inspect_path,
+                MAX_VERSION_OR_DETAIL_BYTES,
+                deadline,
+            )
+            .await
+            .map_err(map_log_probe_error)?;
+
+        let raw_inspect: DockerContainerInspect =
+            serde_json::from_slice(&detail_bytes).map_err(|_| {
+                ContainerLogError::Unavailable(
+                    "Docker returned malformed container inspect data.".to_owned(),
+                )
+            })?;
+        let full_id = validate_container_id(&raw_inspect.id).ok_or_else(|| {
+            ContainerLogError::Unavailable(
+                "Docker returned malformed container inspect data.".to_owned(),
+            )
+        })?;
+
+        if full_id != container_id
+            && let Some(session) = self.logs.existing_session_if_valid(&full_id).await
+        {
+            return Ok(self.logs.query_session(&session, session_id, cursor).await);
+        }
+
+        let state = raw_inspect
+            .state
+            .as_ref()
+            .and_then(|s| s.status.as_deref())
+            .map(ContainerState::parse)
+            .unwrap_or(ContainerState::Unknown);
+        let follow = matches!(
+            state,
+            ContainerState::Running | ContainerState::Paused | ContainerState::Restarting
+        );
+        let tty = raw_inspect
+            .config
+            .as_ref()
+            .and_then(|c| c.tty)
+            .unwrap_or(false);
+
+        let logs_path = format!(
+            "/{}/containers/{full_id}/logs?stdout=1&stderr=1&timestamps=0&tail={}&follow={}",
+            negotiated.api_prefix,
+            logs::INITIAL_LOG_TAIL_LINES,
+            if follow { "1" } else { "0" }
+        );
+        let (status, mut reader) = self
+            .source
+            .open_log_stream(&socket, &logs_path, default_deadline())
+            .await
+            .map_err(map_log_probe_error)?;
+
+        if status != 200 {
+            let body = reader
+                .read_all_bounded(MAX_ACTION_ERROR_BYTES)
+                .await
+                .unwrap_or_default();
+            let detail = extract_sanitized_docker_error_text(&body)
+                .map(|msg| format!("Docker could not stream container logs: {msg}"))
+                .unwrap_or_else(|| {
+                    format!("Docker Engine rejected the container log request (HTTP {status}).")
+                });
+            return Err(ContainerLogError::Unavailable(detail));
+        }
+
+        let session = self.logs.install_and_spawn(full_id, reader, tty).await;
+        Ok(self.logs.query_session(&session, session_id, cursor).await)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_manager(&self) -> &ContainerLogManager {
+        &self.logs
     }
 
     async fn collect_inventory(&self, projects: &[Project]) -> ContainerInventorySnapshot {
@@ -1197,21 +1361,45 @@ struct DockerErrorPayload {
     message: Option<String>,
 }
 
-fn extract_docker_error_message(body: &[u8], status: u16, action: ContainerAction) -> String {
-    if let Ok(payload) = serde_json::from_slice::<DockerErrorPayload>(body)
-        && let Some(raw) = payload.message
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let (redacted, _) = redact_log_line(trimmed, &mut false);
-            let sanitized = sanitize_display_text(&redacted, 180);
-            if !sanitized.contains("/home/")
-                && !sanitized.contains("/run/")
-                && !sanitized.contains("/var/")
-            {
-                return format!("Docker could not {} container: {sanitized}", action.verb());
-            }
+fn extract_sanitized_docker_error_text(body: &[u8]) -> Option<String> {
+    let payload = serde_json::from_slice::<DockerErrorPayload>(body).ok()?;
+    let trimmed = payload.message?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (redacted, _) = redact_log_line(&trimmed, &mut false);
+    let sanitized = sanitize_display_text(&redacted, 180);
+    if sanitized.contains("/home/") || sanitized.contains("/run/") || sanitized.contains("/var/") {
+        return None;
+    }
+    Some(sanitized)
+}
+
+fn map_log_probe_error(error: ProbeError) -> ContainerLogError {
+    match error {
+        ProbeError::PermissionDenied => ContainerLogError::PermissionDenied,
+        ProbeError::Timeout => ContainerLogError::Unavailable(
+            "Docker Engine timed out while opening the container log stream.".to_owned(),
+        ),
+        ProbeError::NotFound => ContainerLogError::NotFound,
+        ProbeError::SocketMissing => {
+            ContainerLogError::Unavailable("Docker Engine socket was not found.".to_owned())
         }
+        ProbeError::DaemonUnavailable => {
+            ContainerLogError::Unavailable("Docker Engine daemon is not responding.".to_owned())
+        }
+        ProbeError::UnsupportedSocket(msg) | ProbeError::ProtocolError(msg) => {
+            ContainerLogError::Unavailable(msg)
+        }
+        ProbeError::HttpStatus(code) => {
+            ContainerLogError::Unavailable(format!("Docker Engine returned HTTP {code}."))
+        }
+    }
+}
+
+fn extract_docker_error_message(body: &[u8], status: u16, action: ContainerAction) -> String {
+    if let Some(sanitized) = extract_sanitized_docker_error_text(body) {
+        return format!("Docker could not {} container: {sanitized}", action.verb());
     }
     format!(
         "Docker Engine rejected the container {} request (HTTP {status}).",
@@ -1758,6 +1946,8 @@ struct DockerInspectMount {
 struct DockerInspectConfig {
     #[serde(default)]
     image: Option<String>,
+    #[serde(default)]
+    tty: Option<bool>,
     #[serde(default)]
     working_dir: Option<String>,
     #[serde(default)]

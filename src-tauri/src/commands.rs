@@ -176,7 +176,8 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             services::get_service_run_logs,
             containers::list_containers,
             containers::get_container_details,
-            containers::container_action
+            containers::container_action,
+            containers::get_container_logs
         ])
 }
 

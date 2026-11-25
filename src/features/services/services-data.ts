@@ -648,19 +648,7 @@ export const emptyServiceRunLogsStatus: ServiceRunLogsStatus = {
   failure: null,
 };
 
-export function safeLogText(value: string): string {
-  return Array.from(value, (character) => {
-    const code = character.codePointAt(0)!;
-    if (code === 9) return character;
-    const control = code < 32 || (code >= 127 && code <= 159);
-    const bidi =
-      code === 0x061c ||
-      (code >= 0x200e && code <= 0x200f) ||
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x206f);
-    return control || bidi ? `\\u{${code.toString(16)}}` : character;
-  }).join('');
-}
+export { safeLogText } from '../../components/ui/log-viewer';
 
 export function formatLogUnavailableMessage(reason: LogUnavailableReason | null): string {
   switch (reason) {
