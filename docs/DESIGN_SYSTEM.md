@@ -55,15 +55,16 @@ Expose routes for implemented modules. Keep Containers, Linux, and Profiles out 
 
 ## Components
 
-The shared component catalog includes `ProjectRow`, `StatusIndicator`, `MetricCard`, `DataTable`, `LogViewer`, `EmptyState`, `ErrorState`, `ConfirmDialog`, `CapabilityBanner`, and `SearchInput`.
+Shared UI primitives in `src/components/ui/` include `CapabilityBanner`, `DataTable`, `EmptyState`, `ErrorState`, `FilterBar`, `LogViewer`, `RefreshButton`, `SearchInput`, `SplitPane` (`InspectorPane`), `StatusIndicator`, and `StorageStatus`, paired with workbench shell slots in `src/app/` (`CommandPalette`, `StatusBar`, and `ToolbarSlot`).
 
 - `SplitPane` divides the canvas into independently scrolling panes.
 - `InspectorPane` shows the selected row's details and actions.
-- `ActionMenu` provides a compact, keyboard-accessible list of contextual actions.
+- `CommandPalette` (`Ctrl+K`) groups keyboard-accessible navigation, quick actions, and cached projects.
 - `ToolbarSlot` gives the active view a stable position for toolbar actions.
 - `FilterBar` gives Workspace and Services a shared search layout with room for accessible status and trailing controls.
 - `RefreshButton` acknowledges manual refresh with a 360ms icon pulse that stays active while the request is pending. Use a static border cue under reduced motion and keep automatic polling visually idle.
 - `StatusBar` gives workbench status and sampled timestamps a fixed bottom slot.
+- Destructive confirmations (project unregister, service deletion, `SIGKILL` force stop, close-with-active-runs) and service approvals use native GTK modal dialogs rather than an in-webview confirmation component.
 
 Keep numeric units explicit and charts labelled. Render unknown readings as `Unknown` and reserve `0` for a measured zero. Render logs as plain text in bounded or virtualized views. Destructive confirmation names the exact target and effect.
 

@@ -25,17 +25,26 @@ Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` 
 - `service_definitions`: `id` (UUID PK), `project_id`, `name`, `executable`, `args_json` (validated JSON array), `relative_cwd`, `health_url` (nullable), `manifest_source` (`'package.json'` or null), `manifest_script_name`, `approved_script_sha256`, `approved_script_preview`, `approval_digest`, `approved_at`, `created_at`, `updated_at`, with `UNIQUE(project_id, name)` and a check constraint coupling manifest columns.
 - `service_runs`: `id` (run UUID PK), `service_id`, `state` (`CHECK` in `'starting'`, `'running'`, `'stopping'`, `'exited'`, `'failed'`, `'unknown'`), `started_at`, `ended_at`, `exit_code`, `signal`, `outcome_reason`, indexed on `(service_id, started_at DESC)`. Persisted PIDs are omitted intentionally; live process-group control uses in-memory `pidfd` + `/proc/<pid>/stat` `starttime`. The profile-scoped exclusive lock (`storage/supervisor.lock`) ensures only the owning instance reconciles unfinished runs to `unknown` (`outcome_reason = 'app_restarted'`) on startup (refusing lifecycle availability if reconciliation fails), commits `'unknown'` transactionally before releasing ownership on **Leave running & quit**, and serializes checked project removal (`remove_checked`) with service creation and run starts.
 
-## Planned entities
+## Implemented and planned entities
+
+### Implemented tables (`0001`–`0006`)
+| Table | Fields | Constraints & indexes |
+|---|---|---|
+| settings | key, value_json, updated_at | `key` PK; typed validation in Rust |
+| projects | id, canonical_path, device, inode, birth_time, created_at, editor_app_id, root_identity | `STRICT`; `UNIQUE(canonical_path)`; POSIX/Btrfs root identity |
+| editor_profiles | id, label, executable, args_json, is_default, created_at | Legacy `0003` table; dormant after switch to GIO desktop IDs |
+| service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url, manifest_source, manifest_script_name, approved_script_sha256, approved_script_preview, approval_digest, approved_at, created_at, updated_at | `STRICT`; FK `projects(id) ON DELETE CASCADE`; `UNIQUE(project_id, name)`; manifest coupling `CHECK` |
+| service_runs | id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason | `STRICT`; FK `service_definitions(id) ON DELETE CASCADE`; `idx_service_runs_service_started (service_id, started_at DESC)`; never persists PIDs |
+
+### Deferred later-phase entities
 | Table | Fields (logical) | Constraints |
 |---|---|---|
-| workspace_roots | id, canonical_path, scan_depth, created_at | unique path; bounded depth |
-| service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url nullable | FK project; unique project/name |
-| service_runs | id, service_id, started_at, ended_at nullable, exit_code nullable, outcome | FK service; never trust persisted PID |
-| settings | key, value_json, updated_at | key PK; typed validation |
-| profiles | id, name, created_at | later phase |
-| profile_steps | id, profile_id, position, action_kind, config_json | unique profile/position; validated action |
-| config_backups | id, original_path, backup_path, checksum, created_at | later phase; verified restore |
-All IDs stable; timestamps UTC ISO 8601; JSON arrays validated by Rust. Define deletion semantics explicitly; remove registry never deletes project files. Historical runs may be removed with definition after confirmation. Index service_runs(service_id, started_at), profile_steps(profile_id, position). Do not add future tables until needed.
+| workspace_roots | id, canonical_path, scan_depth, created_at | unique path; bounded auto-discovery depth (deferred) |
+| profiles | id, name, created_at | Phase 6 automation |
+| profile_steps | id, profile_id, position, action_kind, config_json | unique profile/position; validated action; index `(profile_id, position)` |
+| config_backups | id, original_path, backup_path, checksum, created_at | Phase 5 dotfiles; verified restore |
+
+All IDs stable; timestamps UTC ISO 8601; JSON arrays validated by Rust. Define deletion semantics explicitly; removing a project registry row never deletes project files on disk. Historical runs cascade-delete with their service definition or project after explicit confirmation. Do not add future tables until needed.
 ## Migration and backup
 Applied migrations are immutable. Put schema and data changes in a new versioned migration file.
 

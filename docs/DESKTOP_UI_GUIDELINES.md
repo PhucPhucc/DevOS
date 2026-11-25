@@ -75,7 +75,7 @@ Add these views when their phase and capabilities support them. Use the same lay
 - Keep React 19, Tailwind CSS v4, `lucide-react`, TanStack Router, and TanStack Query. Keep shared primitives in `src/components/ui/` compatible with `renderToStaticMarkup` without a DOM harness. Add no Motion, Framer Motion, Radix, or shadcn packages for the redesign.
 - Keep production `style-src 'self'`, `connect-src ipc:`, and `frame-src 'none'`. Use bundled styles and assets. Inline styles, CDNs, and Google Fonts are prohibited.
 - Retain `create: false`, `visible: false`, and native window decorations. Match the webview canvas token to the native background `#09090B`.
-- Preserve the local `main` webview capability and its 15 existing IPC commands for the redesign. Keep validation in Rust and add no `core:window:*` grants.
+- Preserve the local `main` webview capability and its 27 declared IPC commands. Keep validation in Rust and keep `core:event:*` and `core:window:*` disabled.
 - Keep the Workspace `displayPath()` sanitization for control and bidi characters and native confirmation when unregistering a project. Name the exact target and effect for destructive actions.
 - Render logs as bounded plain text. Preserve the trust and permission boundaries defined in [Security](SECURITY.md), [Architecture](ARCHITECTURE.md), and [Permissions](PERMISSIONS.md).
 - Use `contain: layout paint` on telemetry and chart blocks and memoize SVG charts. Keep chart updates free of animation.

@@ -18,7 +18,7 @@ fn main() -> ExitCode {
 
     if let Some(request) = shim::parse_shim_request(std::env::args_os()) {
         // SAFETY: First action of the per-run service shim before GTK or runtime threads.
-        // Only descriptors 0..=2 (stdio) and 3..=7 (shim control pipes/cwd/env) may survive self-exec.
+        // Only descriptors 0..=2 (stdio) and 3..=11 (shim control, cwd, env, and log capture/drain pipes; SHIM_FIRST_CLOSED_FD = 12) may survive self-exec.
         let descriptors_closed = shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD);
         return shim::run_shim(request, descriptors_closed);
     }

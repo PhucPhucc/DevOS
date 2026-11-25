@@ -2,7 +2,7 @@
 ## Target
 Fedora first; test GNOME Wayland and Niri separately. Detect `/etc/os-release`, session environment and available commands; environment variables are hints, not proof. Noctalia integration is optional and version-dependent. Do not hard-code distro version or assume X11.
 ## Read adapters
-sysinfo and /proc for CPU, memory, process inventory; /sys and available sensors for temperatures (optional); /proc/net or ss for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (avoid network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
+Direct `/proc` and `/sys` adapters (via `rustix` and `libc`) for CPU, memory, swap, load average, mount-aware local storage capacity, whole-disk I/O, active network throughput, and `hwmon` thermal sensors (process inventory remains deferred); `/proc/net` and `/proc/<pid>/fd` for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (avoid network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
 
 The Services inventory covers DevOS’s network namespace. Docker-published ports can appear as `docker-proxy` or use forwarding with no host listener visible in the socket tables. Ports in separate container or Flatpak network namespaces are outside this inventory. See [listener verification](modules/03-services.md#checkpoint-2-verification).
 ## Desktop

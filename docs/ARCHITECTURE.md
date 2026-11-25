@@ -1,31 +1,43 @@
 # Architecture
 ## Boundaries
-The React renderer uses typed Tauri invokes to call Rust handlers. Phase 0 handlers read capability state and use the SQLx settings repository. Rust owns validation, authorization, and persistence. The renderer owns presentation and the IPC client. The native app serves its bundled assets through Tauri's application protocol.
+The React renderer uses typed Tauri invokes to call Rust handlers. Rust handlers serve Settings, Workspace, Editor, System, Listeners, and Owned Services commands over capability state, `/proc` and `/sys` adapters, `ServiceSupervisor`, and SQLx repositories. Rust owns validation, authorization, process supervision, and persistence. The renderer owns presentation and the IPC client. The native app serves its bundled assets through Tauri's application protocol.
 
 ```
-src/                 # React app, Foundation and Settings, components, IPC client
+src/
+  app/                 # workbench shell, router, contextual toolbar, status bar, command palette
+  components/ui/       # shared renderToStaticMarkup-compatible UI primitives
+  features/            # overview, workspace, services, system, and settings views
+  ipc/                 # typed Tauri invoke clients and error normalization
+  styles/              # bundled Tailwind CSS v4 tokens and workbench styles
 src-tauri/
   src/
-    main.rs          # starts the app and initializes native storage state
-    commands.rs      # command handlers, DTOs and input validation
-    webview.rs       # navigation policy and main webview setup
-    repositories/    # SQLite settings and storage path checks
-  capabilities/      # explicit grants for the local main webview
-  migrations/         # embedded SQLx migration files
-  tests/              # IPC and permission tests
+    lib.rs             # crate root
+    main.rs            # app entrypoint, Git worker dispatch, and per-run service shim dispatch
+    commands.rs        # IPC error codes, webview label check, and Settings/System/Listener/Editor handlers
+    commands/          # Workspace and Owned Services command handlers
+    editor.rs          # GIO DesktopAppInfo discovery and folder launch handoff (+ editor/)
+    git_status/        # Landlock-confined Gitoxide status worker
+    listeners.rs       # /proc/net socket tables and /proc/<pid>/fd attribution (+ listeners/)
+    metrics.rs         # /proc and /sys CPU, memory, swap, load, storage, disk, network, thermals (+ metrics/)
+    repositories/      # SQLite settings, project registry, root identity, and service definitions/runs
+    services/          # ServiceSupervisor, per-run subreaper shim, bounded logs, loopback health probes
+    webview.rs         # navigation policy, hidden-start reveal, and close-confirmation flow
+  capabilities/        # explicit 27-command allowlist for the local main webview
+  migrations/          # embedded SQLx migration files (0001..0006)
+  tests/               # IPC capability, Landlock Git worker, and real service-shim integration tests
+tests/                 # Bun scaffold policy, IPC normalization, and workbench UI tests
 docs/
 ```
 ## Decisions
-Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Workspace Git status uses Gitoxide in a Landlock-confined worker. Prefer sysinfo/procfs for metrics, Bollard for Docker, and zbus for D-Bus. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
+Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use Tokio-compatible async operations; move blocking filesystem and commands off UI/async worker paths. Use bounded concurrency, deadlines and cancellation. Workspace Git status uses Gitoxide in a Landlock-confined worker. Read host metrics and socket tables directly from `/proc` and `/sys` via `rustix` and `libc`; use GTK/GIO for desktop handoff, native confirmation dialogs, and loopback HTTPS TLS; reserve Bollard for Phase 4 Docker integration and `zbus` for Phase 5 D-Bus integration. Introduce portable-pty/xterm only after owned service lifecycle is reliable. Avoid plugin or adapter abstraction beyond concrete needs; trait boundaries for OS-dependent tests.
 ## IPC contract
 
-The build manifest declares the Settings, Workspace, System, and Services commands. Tauri grants them to the local `main` webview, and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields. See [Workspace](modules/02-workspace.md#native-contract) for the registry and Git status contracts.
+The build manifest declares 27 application commands across Settings (3), Workspace (5), Editor (4), System (1), Listeners (3), and Owned Services (11). Tauri grants them to the local `main` webview (`core:event:*` and `core:window:*` stay disabled), and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields.
 
-- `get_capabilities({})` returns a one-element tuple containing the readiness of settings storage. Distribution and desktop session hints are outside this contract.
-- `get_settings({})` returns the effective motion preference. A fresh store returns `system` and a null `updatedAt`.
-- `update_settings({ motionPreference })` accepts `system` or `reduced`. It returns the committed `SettingsDto` after the transaction completes.
-- `get_system_snapshot({})` returns independently typed CPU and RAM readings with a UTC sample timestamp. See [System Monitor](modules/04-system.md#native-contract).
-- `list_listeners({})` and `get_listener_counts({})` share bounded socket-table reads. `get_listener_processes({})` resolves process and registered-project attribution separately while Services is visible and focused. See [Localhost & Services](modules/03-services.md#native-contract).
+- `get_capabilities({})`, `get_settings({})`, and `update_settings({ motionPreference })` manage settings-storage readiness and the persisted `system` or `reduced` motion preference. Distribution and desktop session hints are outside this contract.
+- `register_project`, `list_projects`, `reverify_project`, `remove_project`, and `get_git_status` manage registered project roots and Landlock-confined Git status; `list_editor_apps`, `open_editor_once`, `open_editor_and_remember`, and `open_saved_editor` handle GIO folder launch. See [Workspace](modules/02-workspace.md#native-contract).
+- `get_system_snapshot({})` returns independently typed CPU, RAM, swap, load average, local storage capacity, whole-disk I/O, non-loopback network throughput, and hardware thermal readings with a UTC sample timestamp. See [System Monitor](modules/04-system.md#native-contract).
+- `list_listeners({})`, `get_listener_counts({})`, and `get_listener_processes({})` cover socket-table inventory and process attribution; `list_service_definitions`, `suggest_project_scripts`, `create_service_definition`, `update_service_definition`, `approve_service_definition`, `delete_service_definition`, `start_service`, `stop_service`, `force_stop_service`, `list_service_runs`, and `get_service_run_logs` manage owned service definitions, lifecycle, health, and bounded logs. See [Localhost & Services](modules/03-services.md#native-contract).
 
 ```ts
 type MotionPreference = 'system' | 'reduced';
@@ -41,8 +53,35 @@ type CapabilityDto = { id: 'settingsStorage' } & (
   | { status: 'unavailable'; reason: 'initializing' | 'storageUnavailable' }
 );
 
+type ErrorCode =
+  | 'INVALID_INPUT'
+  | 'PERMISSION_DENIED'
+  | 'TIMEOUT'
+  | 'UNAVAILABLE'
+  | 'INTERNAL'
+  | 'PROJECT_NOT_FOUND'
+  | 'PROJECT_ROOT_MISSING'
+  | 'PROJECT_ROOT_CHANGED'
+  | 'UNSUPPORTED_PATH'
+  | 'EDITOR_APP_UNAVAILABLE'
+  | 'EDITOR_LAUNCH_FAILED'
+  | 'SERVICE_NOT_FOUND'
+  | 'SERVICE_NAME_CONFLICT'
+  | 'EXECUTABLE_NOT_FOUND'
+  | 'CWD_UNAVAILABLE'
+  | 'INVALID_HEALTH_URL'
+  | 'MANIFEST_UNAVAILABLE'
+  | 'SERVICE_NOT_APPROVED'
+  | 'SERVICE_ALREADY_RUNNING'
+  | 'SERVICE_NOT_RUNNING'
+  | 'SERVICE_RUN_NOT_FOUND'
+  | 'SERVICE_RUNNING'
+  | 'SERVICE_SPAWN_FAILED'
+  | 'SERVICE_STOP_FAILED'
+  | 'FORCE_STOP_NOT_READY';
+
 type IpcError = {
-  code: 'INVALID_INPUT' | 'PERMISSION_DENIED' | 'TIMEOUT' | 'UNAVAILABLE' | 'INTERNAL';
+  code: ErrorCode;
   message: string;
   retryable: boolean;
 };
@@ -54,4 +93,4 @@ Owned-service logs use the typed `get_service_run_logs` request/response cursor 
 ## State
 TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. The Rust `ServiceSupervisor` owns live service runs and bounded in-memory log buffers.
 ## Testing
-Phase 0 tests use isolated SQLite files and Tauri's mock runtime to exercise the generated capability and IPC contract. Desktop smoke tests use temporary XDG directories. See the [Foundation release gate](modules/00-foundation.md) for the verified runtime and compositor results.
+Rust integration suites exercise the generated capability and 27-command IPC contract over isolated SQLite files and Tauri's mock runtime (`settings_ipc.rs`), Landlock-confined Git status workers (`git_status.rs`), and real `--devos-service-shim` subprocess supervision (`service_shim.rs`), alongside crate unit tests and Bun scaffold, IPC, and UI suites (`tests/`). Desktop smoke tests use temporary XDG directories. See the [Foundation release gate](modules/00-foundation.md) for the verified runtime and compositor results.
