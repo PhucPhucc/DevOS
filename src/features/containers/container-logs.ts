@@ -79,14 +79,22 @@ function computeHasMoreBefore(
   return entries[0].sequence > firstRetainedSequence;
 }
 
+function hasSkippedTailEntries(snapshot: ContainerLogs | undefined): boolean {
+  if (!snapshot || snapshot.status !== 'available' || snapshot.entries.length === 0) {
+    return false;
+  }
+  return snapshot.lastSequence > snapshot.entries[snapshot.entries.length - 1].sequence;
+}
+
 export function mergeContainerLogs(
   previous: ContainerLogs | undefined,
   incoming: ContainerLogs,
   mode: 'tail' | 'before' = 'tail',
-  options?: { paused?: boolean },
+  options?: { paused?: boolean; reset?: boolean },
 ): ContainerLogs {
   const minRetained = incoming.firstRetainedSequence;
   if (
+    options?.reset ||
     !previous ||
     previous.status !== 'available' ||
     incoming.status !== 'available' ||
@@ -195,7 +203,7 @@ export function upsertContainerLogs(
   client: QueryClient,
   incoming: ContainerLogs,
   mode: 'tail' | 'before' = 'tail',
-  options?: { paused?: boolean },
+  options?: { paused?: boolean; reset?: boolean },
 ): ContainerLogs {
   const key = containerLogsKey(incoming.containerId);
   const previous = client.getQueryData<ContainerLogs>(key);
@@ -222,6 +230,7 @@ export function purgeAllContainerLogs(client: QueryClient) {
 
 export class ContainerLogsMonitor {
   private readonly poll: AttentionPoll;
+  private readonly drainedContainers = new Set<string>();
   private attention: WindowAttention = 'focused';
   private containerId: string | null = null;
   private enabled = false;
@@ -265,10 +274,16 @@ export class ContainerLogsMonitor {
     paused?: boolean;
   }) => {
     const changedContainer = this.containerId !== containerId;
+    const prevPaused = this.paused;
+    const resumedFromPause =
+      prevPaused && !paused && !changedContainer && Boolean(containerId && enabled);
     this.containerId = containerId;
     this.enabled = enabled;
     this.paused = paused;
     if (changedContainer) {
+      if (containerId) {
+        this.drainedContainers.delete(containerId);
+      }
       this.loadingEarlier = false;
       this.forceNextSample = Boolean(containerId && enabled);
       this.updateStatus((state) => ({
@@ -277,15 +292,41 @@ export class ContainerLogsMonitor {
         failure: null,
       }));
       this.poll.setActive(false);
+    } else if (resumedFromPause && containerId) {
+      const cached = this.client.getQueryData<ContainerLogs>(containerLogsKey(containerId));
+      if (hasSkippedTailEntries(cached)) {
+        this.forceNextSample = true;
+        this.drainedContainers.delete(containerId);
+      }
     }
     this.syncPolling();
+    if (resumedFromPause && this.forceNextSample && this.attention !== 'hidden') {
+      void this.poll.refresh();
+    }
   };
 
   setPaused = (paused: boolean) => {
+    const prevPaused = this.paused;
+    const resumedFromPause =
+      prevPaused && !paused && Boolean(this.containerId && this.enabled);
     this.paused = paused;
+    if (resumedFromPause && this.containerId) {
+      const cached = this.client.getQueryData<ContainerLogs>(containerLogsKey(this.containerId));
+      if (hasSkippedTailEntries(cached)) {
+        this.forceNextSample = true;
+        this.drainedContainers.delete(this.containerId);
+        this.syncPolling();
+        if (this.attention !== 'hidden') {
+          void this.poll.refresh();
+        }
+      }
+    }
   };
 
   refresh = () => {
+    if (this.containerId) {
+      this.drainedContainers.delete(this.containerId);
+    }
     this.forceNextSample = true;
     this.syncPolling();
     return this.poll.refresh();
@@ -297,6 +338,7 @@ export class ContainerLogsMonitor {
     this.paused = false;
     this.loadingEarlier = false;
     this.forceNextSample = false;
+    this.drainedContainers.clear();
     this.poll.setActive(false);
     purgeAllContainerLogs(this.client);
   };
@@ -311,6 +353,10 @@ export class ContainerLogsMonitor {
     const minRetained = cached.firstRetainedSequence ?? firstLoadedSequence;
     if (firstLoadedSequence <= minRetained) return;
 
+    const remainingCapacity = MAX_CLIENT_LOG_ENTRIES - cached.entries.length;
+    const clampedLimit = Math.min(EARLIER_LOG_FETCH_LIMIT, remainingCapacity);
+    if (clampedLimit <= 0) return;
+
     this.loadingEarlier = true;
     this.updateStatus((state) => ({ ...state, loadingEarlier: true, failure: null }));
     try {
@@ -318,7 +364,7 @@ export class ContainerLogsMonitor {
         containerId,
         sessionId: cached.sessionId,
         beforeSequence: firstLoadedSequence,
-        limit: EARLIER_LOG_FETCH_LIMIT,
+        limit: clampedLimit,
       });
       if (this.containerId !== containerId) return;
       upsertContainerLogs(this.client, page, 'before', { paused: false });
@@ -339,7 +385,12 @@ export class ContainerLogsMonitor {
     if (this.attention !== 'hidden') {
       this.poll.setInterval(this.attention === 'focused' ? 1_000 : 5_000);
     }
-    const shouldPoll = Boolean(this.enabled && this.containerId && this.attention !== 'hidden');
+    const shouldPoll = Boolean(
+      this.enabled &&
+        this.containerId &&
+        this.attention !== 'hidden' &&
+        !this.drainedContainers.has(this.containerId),
+    );
     this.poll.setActive(shouldPoll);
   }
 
@@ -350,13 +401,17 @@ export class ContainerLogsMonitor {
 
     const cached = this.client.getQueryData<ContainerLogs>(containerLogsKey(containerId));
     if (cached && cached.status === 'available' && !cached.active && !this.forceNextSample) {
+      this.drainedContainers.add(containerId);
+      this.poll.setActive(false);
       this.updateStatus((state) => ({ ...state, fetching: false }));
       return false;
     }
     this.forceNextSample = false;
 
+    const pausedOnStart = this.paused;
+    const resyncTail = !pausedOnStart && hasSkippedTailEntries(cached);
     const afterSequence =
-      cached && cached.status === 'available' && cached.lastSequence > 0
+      !resyncTail && cached && cached.status === 'available' && cached.lastSequence > 0
         ? cached.lastSequence
         : undefined;
 
@@ -368,7 +423,18 @@ export class ContainerLogsMonitor {
         limit: DEFAULT_RENDERED_LOG_LINES,
       });
       if (!isCurrent() || this.containerId !== containerId || !this.enabled) return false;
-      const merged = upsertContainerLogs(this.client, page, 'tail', { paused: this.paused });
+      const currentCached = this.client.getQueryData<ContainerLogs>(containerLogsKey(containerId));
+      const preserveSkippedGap = afterSequence !== undefined && hasSkippedTailEntries(currentCached);
+      const merged = upsertContainerLogs(this.client, page, 'tail', {
+        paused: this.paused || preserveSkippedGap,
+        reset: resyncTail && !this.paused,
+      });
+      if (merged.status === 'available' && !merged.active) {
+        this.drainedContainers.add(containerId);
+        this.poll.setActive(false);
+      } else {
+        this.drainedContainers.delete(containerId);
+      }
       this.updateStatus((state) => ({
         ...state,
         fetching: false,

@@ -580,3 +580,227 @@ test('ContainerLogsMonitor polls active containers, stops when exited, resets on
   expect(client.getQueryData(containerLogsKey('555555555555'))).toBeUndefined();
   client.clear();
 });
+
+test('ContainerLogsMonitor parks timers on exited containers, resyncs tail after paused overflow, and clamps loadEarlier to 2000 entries', async () => {
+  const client = new QueryClient();
+  let elapsed = 0;
+  const queue = new Map<() => void, number>();
+  const clock: PollClock = {
+    elapsed: () => elapsed,
+    schedule(run, delay) {
+      queue.set(run, elapsed + delay);
+      return () => {
+        queue.delete(run);
+      };
+    },
+  };
+
+  const calls: Array<{
+    containerId: string;
+    afterSequence?: number;
+    beforeSequence?: number;
+    limit?: number;
+  }> = [];
+
+  const makeEntries = (fromSeq: number, toSeq: number) =>
+    Array.from({ length: Math.max(0, toSeq - fromSeq + 1) }, (_, idx) => {
+      const seq = fromSeq + idx;
+      return {
+        sequence: seq,
+        timestamp: '2026-11-26T00:00:00Z',
+        stream: 'stdout' as const,
+        text: `row-${seq}`,
+        truncated: false,
+        redacted: false,
+      };
+    });
+
+  let mode: 'exited' | 'pausedOverflow' | 'clampedBefore' = 'exited';
+  const monitor = new ContainerLogsMonitor(
+    client,
+    async (input) => {
+      calls.push({
+        containerId: input.containerId,
+        afterSequence: input.afterSequence,
+        beforeSequence: input.beforeSequence,
+        limit: input.limit,
+      });
+      if (mode === 'exited') {
+        return {
+          containerId: input.containerId,
+          sessionId: 'clog-exit',
+          active: false,
+          status: 'available',
+          unavailableReason: null,
+          streamError: null,
+          entries: makeEntries(1, 2),
+          firstRetainedSequence: 1,
+          lastSequence: 2,
+          hasMoreBefore: false,
+          gapBeforeCursor: false,
+          retainedBytes: 64,
+          maxBytes: 1_048_576,
+          droppedLines: 0,
+          droppedBytes: 0,
+          truncatedLines: 0,
+          redactedCount: 0,
+        };
+      }
+      if (mode === 'pausedOverflow') {
+        if (calls.filter((c) => c.containerId === input.containerId).length === 1) {
+          return {
+            containerId: input.containerId,
+            sessionId: 'clog-live',
+            active: true,
+            status: 'available',
+            unavailableReason: null,
+            streamError: null,
+            entries: makeEntries(1, 2_000),
+            firstRetainedSequence: 1,
+            lastSequence: 2_000,
+            hasMoreBefore: false,
+            gapBeforeCursor: false,
+            retainedBytes: 20_000,
+            maxBytes: 1_048_576,
+            droppedLines: 0,
+            droppedBytes: 0,
+            truncatedLines: 0,
+            redactedCount: 0,
+          };
+        }
+        if (input.afterSequence === 2_000) {
+          return {
+            containerId: input.containerId,
+            sessionId: 'clog-live',
+            active: true,
+            status: 'available',
+            unavailableReason: null,
+            streamError: null,
+            entries: makeEntries(2_001, 2_300),
+            firstRetainedSequence: 1,
+            lastSequence: 2_500,
+            hasMoreBefore: false,
+            gapBeforeCursor: false,
+            retainedBytes: 25_000,
+            maxBytes: 1_048_576,
+            droppedLines: 0,
+            droppedBytes: 0,
+            truncatedLines: 0,
+            redactedCount: 0,
+          };
+        }
+        return {
+          containerId: input.containerId,
+          sessionId: 'clog-live',
+          active: true,
+          status: 'available',
+          unavailableReason: null,
+          streamError: null,
+          entries: makeEntries(2_201, 2_500),
+          firstRetainedSequence: 1,
+          lastSequence: 2_500,
+          hasMoreBefore: true,
+          gapBeforeCursor: false,
+          retainedBytes: 25_000,
+          maxBytes: 1_048_576,
+          droppedLines: 0,
+          droppedBytes: 0,
+          truncatedLines: 0,
+          redactedCount: 0,
+        };
+      }
+
+      if (input.beforeSequence !== undefined) {
+        return {
+          containerId: input.containerId,
+          sessionId: 'clog-cap',
+          active: false,
+          status: 'available',
+          unavailableReason: null,
+          streamError: null,
+          entries: makeEntries(401, 500),
+          firstRetainedSequence: 1,
+          lastSequence: 2_400,
+          hasMoreBefore: true,
+          gapBeforeCursor: false,
+          retainedBytes: 24_000,
+          maxBytes: 1_048_576,
+          droppedLines: 0,
+          droppedBytes: 0,
+          truncatedLines: 0,
+          redactedCount: 0,
+        };
+      }
+      return {
+        containerId: input.containerId,
+        sessionId: 'clog-cap',
+        active: false,
+        status: 'available',
+        unavailableReason: null,
+        streamError: null,
+        entries: makeEntries(501, 2_400),
+        firstRetainedSequence: 1,
+        lastSequence: 2_400,
+        hasMoreBefore: true,
+        gapBeforeCursor: false,
+        retainedBytes: 19_000,
+        maxBytes: 1_048_576,
+        droppedLines: 0,
+        droppedBytes: 0,
+        truncatedLines: 0,
+        redactedCount: 0,
+      };
+    },
+    clock,
+  );
+
+  async function advance(to: number) {
+    elapsed = to;
+    for (const [run, due] of [...queue]) {
+      if (due > elapsed) continue;
+      queue.delete(run);
+      run();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  // 1. Exited container completely parks AttentionPoll (0 pending timers)
+  monitor.setAttention('focused');
+  monitor.setTarget({ containerId: 'eeee00000000', enabled: true });
+  await advance(0);
+  expect(queue.size).toBe(0);
+  expect(calls.length).toBe(1);
+
+  // 2. Paused overflow freezes at 2000 entries; resuming triggers tail resync without afterSequence
+  mode = 'pausedOverflow';
+  monitor.setTarget({ containerId: sampleDetail.id, enabled: true, paused: true });
+  await advance(0);
+  await advance(1_000);
+  const pausedSnap = client.getQueryData<ContainerLogs>(containerLogsKey(sampleDetail.id))!;
+  expect(pausedSnap.entries.length).toBe(2_000);
+  expect(pausedSnap.entries[1_999].sequence).toBe(2_000);
+  expect(pausedSnap.lastSequence).toBe(2_500);
+
+  monitor.setTarget({ containerId: sampleDetail.id, enabled: true, paused: false });
+  await advance(1_000);
+  const resyncCall = calls[calls.length - 1];
+  expect(resyncCall.afterSequence).toBeUndefined();
+  const resumedSnap = client.getQueryData<ContainerLogs>(containerLogsKey(sampleDetail.id))!;
+  expect(resumedSnap.entries[resumedSnap.entries.length - 1].sequence).toBe(2_500);
+
+  // 3. loadEarlier clamps limit to remaining 2000-entry capacity (1900 cached -> limit 100)
+  mode = 'clampedBefore';
+  monitor.setTarget({ containerId: 'cccc00000000', enabled: true });
+  await advance(2_000);
+  await monitor.loadEarlier();
+  const earlierCall = calls[calls.length - 1];
+  expect(earlierCall.beforeSequence).toBe(501);
+  expect(earlierCall.limit).toBe(100);
+  const capped = client.getQueryData<ContainerLogs>(containerLogsKey('cccc00000000'))!;
+  expect(capped.entries.length).toBe(2_000);
+  expect(capped.entries[0].sequence).toBe(401);
+
+  monitor.reset();
+  client.clear();
+});
