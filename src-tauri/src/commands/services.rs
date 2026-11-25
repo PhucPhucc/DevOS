@@ -171,8 +171,9 @@ pub(super) async fn update_service_definition<R: Runtime>(
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
         .ok_or_else(supervisor_unavailable)?;
-    supervisor
-        .ensure_profile_owner()
+    let _lifecycle_guard = supervisor
+        .acquire_service_mutation_guard(input.service_id)
+        .await
         .map_err(supervisor_error)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
     let update_input = ServiceUpdateInput {
@@ -184,20 +185,6 @@ pub(super) async fn update_service_definition<R: Runtime>(
         health_url: input.health_url,
         manifest_source: input.manifest_source,
         manifest_script_name: input.manifest_script_name,
-    };
-    let _lifecycle_guard = if repository
-        .is_execution_edit(&update_input)
-        .await
-        .map_err(service_error)?
-    {
-        Some(
-            supervisor
-                .acquire_service_mutation_guard(input.service_id)
-                .await
-                .map_err(supervisor_error)?,
-        )
-    } else {
-        None
     };
 
     repository
@@ -229,8 +216,9 @@ pub(super) async fn approve_service_definition<R: Runtime>(
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
         .ok_or_else(supervisor_unavailable)?;
-    supervisor
-        .ensure_profile_owner()
+    let _lifecycle_guard = supervisor
+        .acquire_service_mutation_guard(input.service_id)
+        .await
         .map_err(supervisor_error)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
 
@@ -367,7 +355,7 @@ pub(super) async fn force_stop_service<R: Runtime>(
         display_text(&target.project_name),
         display_text(&target.run_id),
     );
-    let confirmed = on_main_window(&webview, move |parent| {
+    let confirmed = match on_main_window(&webview, move |parent| {
         let dialog = MessageDialog::builder()
             .transient_for(parent)
             .modal(true)
@@ -384,9 +372,17 @@ pub(super) async fn force_stop_service<R: Runtime>(
         dialog.close();
         Ok(confirmed)
     })
-    .await?;
+    .await
+    {
+        Ok(confirmed) => confirmed,
+        Err(err) => {
+            supervisor.cancel_force_stop(&target);
+            return Err(err);
+        }
+    };
 
     if !confirmed {
+        supervisor.cancel_force_stop(&target);
         return Ok(ForceStopResult::Cancelled);
     }
     supervisor
@@ -515,30 +511,47 @@ pub(crate) fn format_approval_dialog_content(
         snapshot.script_full_display.as_deref(),
     ) {
         (Some(source), Some(script_name), Some(full_script)) => {
+            let escaped_name = display_text(script_name);
             let hash_changed = snapshot.previous_script_sha256.is_some()
                 && snapshot.previous_script_sha256 != snapshot.script_sha256;
             let previous_preview = if hash_changed {
                 snapshot.previous_script_preview.as_deref().map(|preview| {
-                        format!(
-                            "Previously approved script preview (stored 1,024-character preview):\n  {preview}"
-                        )
-                    })
+                    format!(
+                        "Previously approved script preview (stored 1,024-character preview):\n  {preview}"
+                    )
+                })
             } else {
                 None
             };
-            (
-                    Some(format!(
-                        "Manifest script ({} · scripts.{}) — complete current script:",
-                        source.as_str(),
-                        display_text(script_name)
-                    )),
-                    previous_preview,
-                    Some(full_script.to_owned()),
-                    Some(
-                        "Note: The approval hash covers the package.json script string only, not imported files or dependencies."
-                            .to_owned(),
-                    ),
+            let heading = if snapshot.script_has_pre_hook || snapshot.script_has_post_hook {
+                let mut chain = Vec::with_capacity(3);
+                if snapshot.script_has_pre_hook {
+                    chain.push(format!("scripts.pre{escaped_name}"));
+                }
+                chain.push(format!("scripts.{escaped_name}"));
+                if snapshot.script_has_post_hook {
+                    chain.push(format!("scripts.post{escaped_name}"));
+                }
+                format!(
+                    "Manifest scripts ({} · {}) — complete current scripts:",
+                    source.as_str(),
+                    chain.join(" → ")
                 )
+            } else {
+                format!(
+                    "Manifest script ({} · scripts.{escaped_name}) — complete current script:",
+                    source.as_str(),
+                )
+            };
+            (
+                Some(heading),
+                previous_preview,
+                Some(full_script.to_owned()),
+                Some(format!(
+                    "Note: The approval hash covers scripts.{escaped_name} and any pre{escaped_name}/post{escaped_name} lifecycle hooks in {}, not imported files or dependencies.",
+                    source.as_str()
+                )),
+            )
         }
         _ => (None, None, None, None),
     };
@@ -849,6 +862,8 @@ mod tests {
             health_url: None,
             manifest_source: Some(ManifestSource::PackageJson),
             manifest_script_name: Some("dev".into()),
+            script_has_pre_hook: false,
+            script_has_post_hook: false,
             script_sha256: Some(hash_script_text(&v2)),
             script_preview: Some(preview_v2),
             script_full_display: Some(v2.clone()),
@@ -895,6 +910,8 @@ mod tests {
             health_url: None,
             manifest_source: Some(ManifestSource::PackageJson),
             manifest_script_name: Some("dev".into()),
+            script_has_pre_hook: false,
+            script_has_post_hook: false,
             script_sha256: Some(hash_script_text("vite --port 5173")),
             script_preview: Some("vite --port 5173".into()),
             script_full_display: None,
@@ -916,5 +933,177 @@ mod tests {
                 )
             )
         ));
+    }
+
+    #[test]
+    fn repro_f02_approval_dialog_and_digest_bind_pre_main_and_post_hooks() {
+        use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt};
+        use tauri::async_runtime::block_on;
+        use tempfile::tempdir;
+        use uuid::Uuid;
+
+        use crate::repositories::{
+            services::{
+                ApprovalStatus, ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv,
+                validation::ManifestSource,
+            },
+            settings::SettingsRepository,
+        };
+
+        block_on(async {
+            let fixture = tempdir().unwrap();
+            let bin_dir = fixture.path().join("bin");
+            fs::create_dir(&bin_dir).unwrap();
+            let bun_bin = bin_dir.join("bun");
+            fs::write(&bun_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&bun_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let exec_env = ExecutionEnv {
+                path_os: Some(bin_dir.as_os_str().to_owned()),
+                vars: vec![
+                    (OsString::from("PATH"), bin_dir.as_os_str().to_owned()),
+                    (OsString::from("HOME"), OsString::from("/home/dev")),
+                ],
+            };
+
+            let project_dir = fixture.path().join("app-hooks");
+            fs::create_dir(&project_dir).unwrap();
+            let pkg_path = project_dir.join("package.json");
+            fs::write(
+                &pkg_path,
+                r#"{"scripts":{"predev":"echo pre-hook --setup a\\b","dev":"vite --port 5173","postdev":"echo post-hook --cleanup"}}"#,
+            )
+            .unwrap();
+
+            let store = SettingsRepository::open(&fixture.path().join("app-data"))
+                .await
+                .unwrap();
+            let (_, proj) = store
+                .projects()
+                .register(project_dir.clone())
+                .await
+                .unwrap();
+            let project_id: Uuid =
+                serde_json::from_value(serde_json::to_value(proj).unwrap()["id"].clone()).unwrap();
+            let services = store.services();
+
+            let mut captured_heading = String::new();
+            let mut captured_note = String::new();
+            let mut captured_dialog_script = String::new();
+            let mut captured_preview = String::new();
+            let mut initial_sha = String::new();
+            let mut initial_digest = String::new();
+
+            let saved = services
+                .create_with_env_and_approval(
+                    ServiceDefinitionInput {
+                        project_id,
+                        name: "DevWithHooks".into(),
+                        executable: "bun".into(),
+                        args: vec!["run".into(), "dev".into()],
+                        relative_cwd: String::new(),
+                        health_url: None,
+                        manifest_source: Some(ManifestSource::PackageJson),
+                        manifest_script_name: Some("dev".into()),
+                        converted_from_script: None,
+                    },
+                    exec_env.clone(),
+                    async |snapshot| {
+                        let content = format_approval_dialog_content(snapshot).unwrap();
+                        captured_heading = content.script_heading.unwrap_or_default();
+                        captured_note = content.script_note.unwrap_or_default();
+                        captured_dialog_script = content.current_script_full.unwrap_or_default();
+                        captured_preview = snapshot.script_preview.clone().unwrap_or_default();
+                        initial_sha = snapshot.script_sha256.clone().unwrap_or_default();
+                        initial_digest = snapshot.approval_digest.clone();
+                        Ok(true)
+                    },
+                )
+                .await
+                .unwrap();
+            let ServiceMutationResult::Saved { definition, .. } = saved else {
+                panic!("expected Saved");
+            };
+            let service_id = Uuid::parse_str(&definition.id).unwrap();
+
+            assert_eq!(
+                captured_heading,
+                "Manifest scripts (package.json · scripts.predev → scripts.dev → scripts.postdev) — complete current scripts:"
+            );
+            assert!(captured_note.contains("predev/postdev lifecycle hooks"));
+            assert!(
+                captured_dialog_script.contains("echo pre-hook --setup a\\\\b")
+                    && !captured_dialog_script.contains("a\\\\\\\\b")
+                    && captured_dialog_script.contains("vite --port 5173")
+                    && captured_dialog_script.contains("echo post-hook --cleanup"),
+                "GTK approval dialog must show full predev, dev, and postdev script text without double-escaping; got: {captured_dialog_script:?}"
+            );
+            assert!(
+                captured_preview.contains("scripts.predev: echo pre-hook --setup a\\\\b")
+                    && !captured_preview.contains("a\\\\\\\\b"),
+                "preview must escape backslashes once (no double-escaping); got: {captured_preview:?}"
+            );
+
+            // Modifying predev invalidates approval.
+            fs::write(
+                &pkg_path,
+                r#"{"scripts":{"predev":"echo pre-hook --tampered","dev":"vite --port 5173","postdev":"echo post-hook --cleanup"}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                services.list_with_env(exec_env.clone()).await.unwrap()[0].approval_status,
+                ApprovalStatus::ScriptChanged
+            );
+
+            // Modifying postdev invalidates approval.
+            fs::write(
+                &pkg_path,
+                r#"{"scripts":{"predev":"echo pre-hook --setup a\\b","dev":"vite --port 5173","postdev":"echo post-hook --tampered"}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                services.list_with_env(exec_env.clone()).await.unwrap()[0].approval_status,
+                ApprovalStatus::ScriptChanged
+            );
+
+            // Removing postdev invalidates approval.
+            fs::write(
+                &pkg_path,
+                r#"{"scripts":{"predev":"echo pre-hook --setup a\\b","dev":"vite --port 5173"}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                services.list_with_env(exec_env.clone()).await.unwrap()[0].approval_status,
+                ApprovalStatus::ScriptChanged
+            );
+
+            // Setting predev to empty string "" vs removing predev entirely must produce distinct hashes and invalidate approval.
+            fs::write(
+                &pkg_path,
+                r#"{"scripts":{"predev":"","dev":"vite --port 5173","postdev":"echo post-hook --cleanup"}}"#,
+            )
+            .unwrap();
+            let mut empty_pre_sha = String::new();
+            services
+                .approve_with_env_and_approval(service_id, exec_env.clone(), async |snapshot| {
+                    empty_pre_sha = snapshot.script_sha256.clone().unwrap_or_default();
+                    assert_ne!(empty_pre_sha, initial_sha);
+                    assert_ne!(snapshot.approval_digest, initial_digest);
+                    Ok(true)
+                })
+                .await
+                .unwrap();
+
+            fs::write(
+                &pkg_path,
+                r#"{"scripts":{"dev":"vite --port 5173","postdev":"echo post-hook --cleanup"}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                services.list_with_env(exec_env.clone()).await.unwrap()[0].approval_status,
+                ApprovalStatus::ScriptChanged,
+                "removing empty-string predev (Some(\"\") -> None) must invalidate approval"
+            );
+        });
     }
 }

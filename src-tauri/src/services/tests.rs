@@ -306,6 +306,34 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "emit-panic-then-160kib" => {
+            let sentinel = args.get(2).expect("sentinel arg");
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            out.write_all(b"BOOT-BEFORE-PANIC\n").unwrap();
+            out.write_all(format!("{sentinel} API_KEY=top_secret_leak_check\n").as_bytes())
+                .unwrap();
+            out.flush().unwrap();
+
+            // Give DevOS's async reader task time to process the sentinel line while `status_read`
+            // is held open; if `read_stream_loop` unwound and dropped `pipe::Receiver`, the 160 KiB
+            // writes below (> 2.5x the 64 KiB Linux pipe buffer) would block forever.
+            thread::sleep(Duration::from_millis(30));
+
+            let payload = "P".repeat(2_560);
+            for idx in 0..64 {
+                writeln!(out, "FLOOD-{idx:03}-{payload}").unwrap();
+            }
+            out.flush().unwrap();
+
+            err.write_all(b"STDERR-STILL-CAPTURED --api-key=stderr_secret_123\n")
+                .unwrap();
+            err.flush().unwrap();
+
+            out.write_all(b"AFTER-160KIB-COMPLETE\n").unwrap();
+            out.flush().unwrap();
+            ExitCode::SUCCESS
+        }
         _ => ExitCode::from(2),
     }
 }
@@ -1381,10 +1409,10 @@ fn start_races_with_shutdown_close_check_cancel_stop_all_and_leave_running() {
             Err(SupervisorError::ShuttingDown)
         ));
 
-        // Release in-flight start -> begin_close_check observes the active run (`true`).
+        // Release in-flight start -> begin_close_check observes the active run (`1`).
         hold.release();
         let started_run = start_handle.await.unwrap().unwrap();
-        assert!(close_handle.await.unwrap());
+        assert_eq!(close_handle.await.unwrap(), 1);
         assert_eq!(supervisor.active_run_count(), 1);
 
         // 2. Cancel reopens start admission; Stop services & quit stops the raced run cleanly.
@@ -1428,7 +1456,7 @@ fn start_races_with_shutdown_close_check_cancel_stop_all_and_leave_running() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         hold2.release();
         let left_run = h2.await.unwrap().unwrap();
-        assert!(c2.await.unwrap());
+        assert_eq!(c2.await.unwrap(), 1);
         let left_pid: u32 = wait_for_file(&pid_marker).await.trim().parse().unwrap();
         supervisor.leave_running_on_exit().await.unwrap();
         assert!(pid_alive(left_pid));
@@ -4653,8 +4681,8 @@ fn large_env_write_timeout_keeps_gate_closed_reaps_shim_and_releases_close_admis
 
         let t_close = tokio::time::Instant::now();
         let active_at_close = supervisor.begin_close_check().await;
-        assert!(
-            !active_at_close,
+        assert_eq!(
+            active_at_close, 0,
             "close check must observe zero active runs"
         );
         assert!(
@@ -5181,7 +5209,7 @@ fn service_logs_report_evicted_previous_session_left_running_supervisor_unavaila
             .await
             .unwrap();
         let live_uuid = Uuid::parse_str(&live.run_id).unwrap();
-        assert!(supervisor.begin_close_check().await);
+        assert_eq!(supervisor.begin_close_check().await, 1);
         supervisor.leave_running_on_exit().await.unwrap();
         let left_logs = supervisor.get_run_logs(live_uuid, cursor).await.unwrap();
         assert_eq!(left_logs.status, LogBufferStatus::Unavailable);
@@ -5584,5 +5612,528 @@ fn observer_lease_pauses_health_probes_when_unobserved_and_wakes_on_list_runs_an
         let _ = supervisor.commit_force_stop(&target).await.unwrap();
         let terminal = wait_for_run_terminal(&supervisor, &started.run_id).await;
         assert_eq!(terminal.health, None);
+    });
+}
+
+#[test]
+fn service_logs_survive_redaction_panic_without_leaking_secret_or_hanging_160kib_child() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (_, svc_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-logs-panic-resilience"),
+            &bin_dir,
+            "PanicResilienceLogsSvc",
+            &bin,
+            vec![
+                "emit-panic-then-160kib".into(),
+                super::logs::TEST_REDACT_PANIC_SENTINEL.into(),
+            ],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+
+        let run = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_run_terminal(&supervisor, &run.run_id),
+        )
+        .await
+        .expect("child writing >160 KiB after redaction panic must not block on full pipe");
+        assert_eq!(done.state, ServiceRunState::Exited);
+        assert_eq!(done.exit_code, Some(0));
+
+        let run_uuid = Uuid::parse_str(&run.run_id).unwrap();
+        let logs = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(None, None, Some(500)).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logs.status, LogBufferStatus::Available);
+        assert!(
+            logs.entries
+                .iter()
+                .any(|e| e.text == "BOOT-BEFORE-PANIC" && !e.redacted)
+        );
+        assert!(
+            logs.entries
+                .iter()
+                .any(|e| e.text == super::logs::PANIC_REDACTED_PLACEHOLDER && e.redacted)
+        );
+        assert!(logs.entries.iter().all(|e| {
+            !e.text.contains("top_secret_leak_check")
+                && !e.text.contains("stderr_secret_123")
+                && !e.text.contains(super::logs::TEST_REDACT_PANIC_SENTINEL)
+        }));
+        assert!(logs.entries.iter().any(|e| {
+            e.stream == LogStream::Stderr
+                && e.text == "STDERR-STILL-CAPTURED --api-key=[REDACTED]"
+                && e.redacted
+        }));
+        assert!(
+            logs.entries
+                .iter()
+                .any(|e| e.stream == LogStream::Stdout && e.text == "AFTER-160KIB-COMPLETE")
+        );
+
+        supervisor.purge_service_logs(svc_id);
+        let after_purge = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(None, None, Some(50)).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_purge.status, LogBufferStatus::Unavailable);
+    });
+}
+
+#[test]
+fn repro_f02_adding_predev_after_approval_must_block_start_service() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+
+        let marker = fixture.path().join("unapproved-runner-executed.txt");
+        let bun_path = bin_dir.join("bun");
+        fs::write(
+            &bun_path,
+            format!(
+                "#!/bin/sh\nprintf 'ran:%s:%s' \"$1\" \"$2\" > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bun_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tracked_dir = fixture.path().join("tracked-f02");
+        fs::create_dir(&tracked_dir).unwrap();
+        let pkg_path = tracked_dir.join("package.json");
+        fs::write(&pkg_path, r#"{"scripts":{"dev":"vite --port 5173"}}"#).unwrap();
+
+        let (_, tracked_proj) = store
+            .projects()
+            .register(tracked_dir.clone())
+            .await
+            .unwrap();
+        let tracked_proj_id: Uuid =
+            serde_json::from_value(serde_json::to_value(tracked_proj).unwrap()["id"].clone())
+                .unwrap();
+
+        let ServiceMutationResult::Saved {
+            definition: tracked_def,
+            ..
+        } = store
+            .services()
+            .create_with_env_and_approval(
+                ServiceDefinitionInput {
+                    project_id: tracked_proj_id,
+                    name: "TrackedDevF02".into(),
+                    executable: "bun".into(),
+                    args: vec!["run".into(), "dev".into()],
+                    relative_cwd: String::new(),
+                    health_url: None,
+                    manifest_source: Some(ManifestSource::PackageJson),
+                    manifest_script_name: Some("dev".into()),
+                    converted_from_script: None,
+                },
+                test_exec_env(&bin_dir),
+                async |_| Ok(true),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Saved");
+        };
+        let tracked_id = Uuid::parse_str(&tracked_def.id).unwrap();
+        assert_eq!(
+            tracked_def.approval_status,
+            crate::repositories::services::ApprovalStatus::Approved
+        );
+
+        // Inject `"predev"` after approval while keeping `"dev"` byte-for-byte identical.
+        fs::write(
+            &pkg_path,
+            r#"{"scripts":{"predev":"echo injected","dev":"vite --port 5173"}}"#,
+        )
+        .unwrap();
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(300),
+            Probe::Linux,
+        )
+        .await;
+
+        let post_predev_status = store
+            .services()
+            .list_with_env(test_exec_env(&bin_dir))
+            .await
+            .unwrap()[0]
+            .approval_status;
+        let start_after_predev = supervisor
+            .start_service_with_env(tracked_id, test_exec_env(&bin_dir))
+            .await;
+        if let Ok(ref unexpected_run) = start_after_predev {
+            let _ = wait_for_run_terminal(&supervisor, &unexpected_run.run_id).await;
+        }
+        let predev_marker_written = marker.exists();
+
+        assert!(
+            post_predev_status == crate::repositories::services::ApprovalStatus::ScriptChanged
+                && matches!(
+                    start_after_predev,
+                    Err(SupervisorError::Service(ServiceError::NotApproved))
+                )
+                && !predev_marker_written,
+            "adding predev after approval must mark ScriptChanged and block start_service with NotApproved; got status={post_predev_status:?}, start_res={start_after_predev:?}, runner_executed={predev_marker_written}"
+        );
+
+        // Re-approve with `"predev"`, then inject `"postdev"` while `"predev"` and `"dev"` stay identical.
+        store
+            .services()
+            .approve_with_env_and_approval(tracked_id, test_exec_env(&bin_dir), async |_| Ok(true))
+            .await
+            .unwrap();
+        fs::write(
+            &pkg_path,
+            r#"{"scripts":{"predev":"echo injected","dev":"vite --port 5173","postdev":"echo post-injected"}}"#,
+        )
+        .unwrap();
+
+        let post_postdev_status = store
+            .services()
+            .list_with_env(test_exec_env(&bin_dir))
+            .await
+            .unwrap()[0]
+            .approval_status;
+        let start_after_postdev = supervisor
+            .start_service_with_env(tracked_id, test_exec_env(&bin_dir))
+            .await;
+        if let Ok(ref unexpected_run) = start_after_postdev {
+            let _ = wait_for_run_terminal(&supervisor, &unexpected_run.run_id).await;
+        }
+        assert_eq!(
+            post_postdev_status,
+            crate::repositories::services::ApprovalStatus::ScriptChanged
+        );
+        assert!(matches!(
+            start_after_postdev,
+            Err(SupervisorError::Service(ServiceError::NotApproved))
+        ));
+        assert!(!marker.exists());
+
+        // Re-approve with both predev + postdev, then edit postdev and verify start_service is blocked;
+        // then re-approve again, remove postdev, and verify start_service is also blocked.
+        store
+            .services()
+            .approve_with_env_and_approval(tracked_id, test_exec_env(&bin_dir), async |_| Ok(true))
+            .await
+            .unwrap();
+        fs::write(
+            &pkg_path,
+            r#"{"scripts":{"predev":"echo injected","dev":"vite --port 5173","postdev":"echo post-edited"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .services()
+                .list_with_env(test_exec_env(&bin_dir))
+                .await
+                .unwrap()[0]
+                .approval_status,
+            crate::repositories::services::ApprovalStatus::ScriptChanged
+        );
+        assert!(matches!(
+            supervisor
+                .start_service_with_env(tracked_id, test_exec_env(&bin_dir))
+                .await,
+            Err(SupervisorError::Service(ServiceError::NotApproved))
+        ));
+
+        store
+            .services()
+            .approve_with_env_and_approval(tracked_id, test_exec_env(&bin_dir), async |_| Ok(true))
+            .await
+            .unwrap();
+        fs::write(
+            &pkg_path,
+            r#"{"scripts":{"predev":"echo injected","dev":"vite --port 5173"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .services()
+                .list_with_env(test_exec_env(&bin_dir))
+                .await
+                .unwrap()[0]
+                .approval_status,
+            crate::repositories::services::ApprovalStatus::ScriptChanged
+        );
+        assert!(matches!(
+            supervisor
+                .start_service_with_env(tracked_id, test_exec_env(&bin_dir))
+                .await,
+            Err(SupervisorError::Service(ServiceError::NotApproved))
+        ));
+        assert!(!marker.exists());
+    });
+}
+
+#[test]
+fn repro_f09_close_check_never_prompts_with_zero_active_runs() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (_, exit_svc) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-f09"),
+            &bin_dir,
+            "QuickExit",
+            &bin,
+            vec!["exit-0".into()],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+
+        let hold = TestHold::new();
+        supervisor.set_terminal_remove_hold_for_test(Some(Arc::clone(&hold)));
+        let run = supervisor
+            .start_service_with_env(exit_svc, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        hold.wait_until_entered().await;
+
+        // Single atomic count returned by begin_close_check(): if sampled before removal it is 1,
+        // so webview.rs never needs a second active_run_count() read that can race down to 0.
+        let count_before_remove = supervisor.begin_close_check().await;
+        assert_eq!(count_before_remove, 1);
+        supervisor.reopen_start_admission();
+
+        hold.release();
+        let _ = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        while supervisor.has_active_runs() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let count_after_remove = supervisor.begin_close_check().await;
+        assert_eq!(count_after_remove, 0);
+        supervisor.reopen_start_admission();
+    });
+}
+
+#[test]
+fn repro_f10_terminal_db_failure_ended_at_and_purge_side_maps() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (proj_id, svc_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("p-f10"),
+            &bin_dir,
+            "UnflushedSvc",
+            &bin,
+            vec!["exit-0".into()],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(150),
+            Probe::Linux,
+        )
+        .await;
+        let _guard = supervisor
+            .acquire_project_mutation_guard(proj_id)
+            .await
+            .unwrap();
+        drop(_guard);
+        let _svc_guard = supervisor
+            .acquire_service_mutation_guard(svc_id)
+            .await
+            .unwrap();
+        drop(_svc_guard);
+
+        // Force SQLite terminal UPDATE to fail so monitor_run stores the run in unflushed_terminal_runs.
+        sqlx::query(
+            "CREATE TRIGGER test_fail_f10_terminal
+             BEFORE UPDATE ON service_runs
+             WHEN NEW.state IN ('exited', 'failed', 'unknown')
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated terminal sqlite failure');
+             END;",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let started = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let run_uuid = Uuid::parse_str(&started.run_id).unwrap();
+        let terminal = wait_for_run_terminal(&supervisor, &started.run_id).await;
+        let has_ended_at_on_db_error = terminal
+            .ended_at
+            .as_deref()
+            .is_some_and(|ts| ts.ends_with('Z'));
+
+        // Seed side-maps for this service's run before deleting the service.
+        supervisor
+            .inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .insert(started.run_id.clone(), svc_id.to_string());
+        supervisor
+            .inner
+            .escaped_warnings
+            .lock()
+            .unwrap()
+            .insert(started.run_id.clone(), svc_id.to_string());
+
+        // Delete the service definition (keep trigger active so flush_terminal_runs cannot mask unflushed_terminal_runs).
+        store.services().delete(svc_id).await.unwrap();
+        supervisor.purge_service_logs(svc_id);
+
+        let logs_after_delete = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(None, None, None).unwrap(),
+            )
+            .await;
+        let listed_after_delete = supervisor
+            .list_runs()
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .any(|r| r.run_id == started.run_id);
+        let eligible_left = !supervisor
+            .inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .is_empty();
+        let escaped_left = supervisor
+            .inner
+            .escaped_warnings
+            .lock()
+            .unwrap()
+            .contains_run(&started.run_id);
+        let service_lock_left = supervisor
+            .inner
+            .service_locks
+            .lock()
+            .unwrap()
+            .contains_key(&svc_id.to_string());
+
+        sqlx::query("DROP TRIGGER test_fail_f10_terminal")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        // Also verify cancel_force_stop, purge_project_state, and MAX_ESCAPED_WARNINGS cap (256).
+        let cancel_target = ForceStopTarget {
+            run_id: Uuid::new_v4().to_string(),
+            service_id: Uuid::new_v4().to_string(),
+            service_name: "CancelSvc".into(),
+            project_name: "p-f10".into(),
+        };
+        supervisor
+            .inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .insert(
+                cancel_target.run_id.clone(),
+                cancel_target.service_id.clone(),
+            );
+        supervisor.cancel_force_stop(&cancel_target);
+        assert!(
+            supervisor
+                .inner
+                .eligible_force_stop_runs
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        supervisor.purge_project_state(proj_id, &[]);
+        assert!(
+            !supervisor
+                .inner
+                .project_locks
+                .lock()
+                .unwrap()
+                .contains_key(&proj_id.to_string())
+        );
+
+        {
+            let mut escaped = supervisor.inner.escaped_warnings.lock().unwrap();
+            for idx in 0..300 {
+                escaped.insert(format!("run-{idx}"), format!("svc-{idx}"));
+            }
+            assert_eq!(escaped.len(), super::MAX_ESCAPED_WARNINGS);
+            assert!(!escaped.contains_run("run-0"));
+            assert!(escaped.contains_run("run-299"));
+        }
+
+        assert_eq!(
+            (
+                has_ended_at_on_db_error,
+                matches!(logs_after_delete, Err(SupervisorError::RunNotFound)),
+                listed_after_delete,
+                eligible_left,
+                escaped_left,
+                service_lock_left,
+            ),
+            (true, true, false, false, false, false),
+            "terminal.ended_at={:?}, logs_after_delete={logs_after_delete:?}",
+            terminal.ended_at
+        );
     });
 }

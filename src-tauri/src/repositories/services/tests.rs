@@ -24,7 +24,7 @@ use super::{
     env::{EnvPreviewDto, ExecutionEnv, preview_from_iter},
     manifest::{
         MAX_PACKAGE_JSON_BYTES, MAX_SCRIPT_SUGGESTIONS, ManifestReadStatus, RunnerSource,
-        hash_script_text,
+        hash_script_bundle, hash_script_text,
     },
     run_approval_gate,
     validation::{
@@ -1339,6 +1339,8 @@ fn tracked_snapshot_missing_complete_script_text_fails_before_approval_and_leave
             health_url: None,
             manifest_source: Some(ManifestSource::PackageJson),
             manifest_script_name: Some("dev".into()),
+            script_has_pre_hook: false,
+            script_has_post_hook: false,
             script_sha256: Some(hash_script_text("vite --port 5173")),
             script_preview: Some("vite --port 5173".into()),
             script_full_display: None,
@@ -1611,4 +1613,154 @@ fn suggest_project_scripts_prefers_installed_runner_only_when_no_lockfile_exists
         assert_eq!(with_lock.runner_source, RunnerSource::Lockfile);
         assert_eq!(with_lock.suggestions[0].suggested_executable, "bun");
     });
+}
+
+#[test]
+fn repro_f02_predev_past_128_scripts_is_bound_in_suggestions_approval_and_drift() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        create_executable(&bin_dir, "bun");
+        let exec_env = test_exec_env(&bin_dir);
+
+        let store = SettingsRepository::open(&fixture.path().join("app-data"))
+            .await
+            .unwrap();
+        let services = store.services();
+
+        let base_dir = fixture.path().join("base-no-pre");
+        let base_id = register_project(&store, &base_dir).await;
+        fs::write(
+            base_dir.join("package.json"),
+            r#"{"scripts":{"dev":"vite --port 5173"}}"#,
+        )
+        .unwrap();
+        let base_suggestions = services
+            .suggest_project_scripts_with_env(base_id, exec_env.clone())
+            .await
+            .unwrap();
+        let base_dev_sha = base_suggestions.suggestions[0].script_sha256.clone();
+
+        // Build a package.json with >128 scripts where `"dev"` sorts near index 0 ('d'),
+        // 130 filler scripts `"m000".."m129"` fill past MAX_SCRIPT_SUGGESTIONS (128),
+        // and `"predev"` + `"postdev"` ('p') sit beyond index 128.
+        let many_dir = fixture.path().join("many-with-late-predev");
+        let many_id = register_project(&store, &many_dir).await;
+        let pkg_path = many_dir.join("package.json");
+        let mut entries = vec![r#""dev":"vite --port 5173""#.to_owned()];
+        for idx in 0..(MAX_SCRIPT_SUGGESTIONS + 2) {
+            entries.push(format!(r#""m{idx:03}":"echo {idx}""#));
+        }
+        entries.push(r#""predev":"echo hidden-after-128""#.to_owned());
+        entries.push(r#""postdev":"echo post-after-128""#.to_owned());
+        fs::write(
+            &pkg_path,
+            format!(r#"{{"scripts":{{{}}}}}"#, entries.join(",")),
+        )
+        .unwrap();
+
+        let suggested = services
+            .suggest_project_scripts_with_env(many_id, exec_env.clone())
+            .await
+            .unwrap();
+        assert_eq!(suggested.status, ManifestReadStatus::Available);
+        assert!(suggested.truncated);
+        assert_eq!(suggested.suggestions.len(), MAX_SCRIPT_SUGGESTIONS);
+        let dev_suggestion = suggested
+            .suggestions
+            .iter()
+            .find(|s| s.script_name == "dev")
+            .expect("dev must be in first 128 suggestions");
+        assert_ne!(
+            dev_suggestion.script_sha256, base_dev_sha,
+            "predev/postdev past index 128 must still be bound into dev's script_sha256"
+        );
+
+        let ServiceMutationResult::Saved { definition, .. } = services
+            .create_with_env_and_approval(
+                ServiceDefinitionInput {
+                    project_id: many_id,
+                    name: "ManyScriptsDev".into(),
+                    executable: "bun".into(),
+                    args: vec!["run".into(), "dev".into()],
+                    relative_cwd: String::new(),
+                    health_url: None,
+                    manifest_source: Some(ManifestSource::PackageJson),
+                    manifest_script_name: Some("dev".into()),
+                    converted_from_script: None,
+                },
+                exec_env.clone(),
+                async |snapshot| {
+                    let full = snapshot.script_full_display.as_deref().unwrap_or("");
+                    assert!(
+                        full.contains("echo hidden-after-128")
+                            && full.contains("echo post-after-128"),
+                        "snapshot past 128 scripts must still expose predev/postdev"
+                    );
+                    Ok(true)
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Saved");
+        };
+        assert_eq!(definition.approval_status, ApprovalStatus::Approved);
+
+        // Mutating `"predev"` past index 128 must flip status to ScriptChanged.
+        entries.retain(|item| !item.starts_with(r#""predev":"#));
+        entries.push(r#""predev":"echo tampered-after-128""#.to_owned());
+        fs::write(
+            &pkg_path,
+            format!(r#"{{"scripts":{{{}}}}}"#, entries.join(",")),
+        )
+        .unwrap();
+        let listed = services.list_with_env(exec_env).await.unwrap();
+        assert_eq!(listed[0].approval_status, ApprovalStatus::ScriptChanged);
+    });
+}
+
+#[test]
+fn hash_script_bundle_is_collision_resistant_across_hook_boundaries_and_empty_hooks() {
+    use std::collections::HashSet;
+
+    let cases: &[(Option<&str>, &str, Option<&str>)] = &[
+        (None, "vite", None),
+        (Some(""), "vite", None),
+        (None, "vite", Some("")),
+        (Some(""), "vite", Some("")),
+        (Some("ab"), "cd", Some("ef")),
+        (Some("a"), "bcd", Some("ef")),
+        (Some("abc"), "d", Some("ef")),
+        (Some("ab"), "cde", Some("f")),
+        (None, "abcdef", None),
+        (Some("abcdef"), "", None),
+        (None, "", Some("abcdef")),
+        (Some("echo p"), "vite", None),
+        (
+            None,
+            "[scripts.predev]\necho p\n\n[scripts.dev]\nvite",
+            None,
+        ),
+        (None, "scripts.predev: echo p · scripts.dev: vite", None),
+        (Some("a\0b"), "c", None),
+        (Some("a"), "\0bc", None),
+        (Some("x"), "y\nz", Some("w")),
+        (Some("x\ny"), "z", Some("w")),
+    ];
+
+    let mut digests = HashSet::with_capacity(cases.len());
+    for &(pre, main, post) in cases {
+        let digest = hash_script_bundle(pre, main, post);
+        assert!(
+            digests.insert(digest),
+            "collision detected for ({pre:?}, {main:?}, {post:?})"
+        );
+    }
+    assert_eq!(digests.len(), cases.len());
+    assert_eq!(
+        hash_script_text("vite"),
+        hash_script_bundle(None, "vite", None)
+    );
 }

@@ -327,7 +327,7 @@ fn subprocess_leave_running_owner_helper() {
         assert_eq!(pgrp_status.code(), Some(42));
 
         // Execute Leave running & quit flow and exit the app process cleanly.
-        assert!(supervisor.begin_close_check().await);
+        assert_eq!(supervisor.begin_close_check().await, 1);
         supervisor.leave_running_on_exit().await.unwrap();
     });
 

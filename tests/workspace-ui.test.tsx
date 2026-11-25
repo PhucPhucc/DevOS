@@ -287,3 +287,75 @@ test('eligible legacy Btrfs changed project shows Reverify folder and handles pe
     client.clear();
   }
 });
+
+test('removing a project invalidates service runs and removes cached project script suggestions', async () => {
+  const client = new QueryClient();
+  const otherProjectId = '496fff6d-cf23-4f6c-9ec6-0e2008750099';
+  client.setQueryData(workspaceProjects.queryKey, { projects: [project] });
+  client.setQueryData(['services', 'definitions'], {
+    services: [
+      { id: 'svc-removed', projectId: project.id },
+      { id: 'svc-kept', projectId: otherProjectId },
+    ],
+  });
+  client.setQueryData(['services', 'runs'], {
+    runs: [
+      { runId: 'run-removed', serviceId: 'svc-removed' },
+      { runId: 'run-kept', serviceId: 'svc-kept' },
+    ],
+    supervisorAvailable: true,
+    supervisorIssue: null,
+  });
+  client.setQueryData(['services', 'scripts', project.id], {
+    projectId: project.id,
+    status: 'available',
+    runner: 'bun',
+    runnerSource: 'default',
+    suggestions: [],
+  });
+  client.setQueryData(['services', 'scripts', otherProjectId], {
+    projectId: otherProjectId,
+    status: 'available',
+    runner: 'bun',
+    runnerSource: 'default',
+    suggestions: [],
+  });
+
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const invalidated: string[][] = [];
+  const originalInvalidate = client.invalidateQueries.bind(client);
+  client.invalidateQueries = ((filters?: { queryKey?: unknown }) => {
+    if (Array.isArray(filters?.queryKey)) {
+      invalidated.push(filters.queryKey.map(String));
+    }
+    return originalInvalidate(filters as Parameters<QueryClient['invalidateQueries']>[0]);
+  }) as QueryClient['invalidateQueries'];
+
+  try {
+    const observer = new MutationObserver(client, workspaceMutationOptions(client, () => {}));
+    mockIPC(() => Promise.resolve({ outcome: 'removed' } satisfies RemoveResult));
+    await expect(observer.mutate({ kind: 'remove', projectId: project.id })).resolves.toEqual({
+      outcome: 'removed',
+    });
+
+    expect({
+      removedProjectScripts: client.getQueryData(['services', 'scripts', project.id]),
+      otherProjectScriptsDefined: client.getQueryData(['services', 'scripts', otherProjectId]) !== undefined,
+      remainingRunIds: (client.getQueryData<{ runs: { runId: string }[] }>(['services', 'runs'])?.runs ?? []).map(
+        (run) => run.runId,
+      ),
+      invalidatedRuns: invalidated.some((key) => key.length === 2 && key[0] === 'services' && key[1] === 'runs'),
+    }).toEqual({
+      removedProjectScripts: undefined,
+      otherProjectScriptsDefined: true,
+      remainingRunIds: ['run-kept'],
+      invalidatedRuns: true,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    client.clear();
+  }
+});

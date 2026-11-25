@@ -5,9 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) use root::Probe;
 #[cfg(test)]
 pub(crate) use root::{DirStat, FilesystemProbe, RootProbe, linux_stat_dir};
+pub(crate) use root::{Probe, linux_btrfs_fsid};
 use root::{RootIdentity, VerifiedRoot, parse_btrfs_v1, selected_path};
 use serde::Serialize;
 use sqlx::SqlitePool;

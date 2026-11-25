@@ -14,7 +14,7 @@ pub use self::{
 };
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -33,6 +33,7 @@ use rustix::{
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     process::Command,
     sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch},
@@ -67,6 +68,89 @@ const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RECENT_RUNS_LIMIT: i64 = 50;
 const TERMINAL_WRITE_RETRIES: usize = 3;
 const TERMINAL_WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
+const MAX_ESCAPED_WARNINGS: usize = 256;
+const MAX_ELIGIBLE_FORCE_STOP_RUNS: usize = 256;
+const MAX_IDLE_LOCKS_BEFORE_PRUNE: usize = 256;
+
+fn utc_now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+struct BoundedRunServiceMap {
+    capacity: usize,
+    by_run: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedRunServiceMap {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            by_run: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, run_id: String, service_id: String) {
+        if let Some(existing) = self.by_run.get_mut(&run_id) {
+            *existing = service_id;
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.by_run.remove(&evicted);
+            }
+        }
+        self.order.push_back(run_id.clone());
+        self.by_run.insert(run_id, service_id);
+    }
+
+    fn contains_run(&self, run_id: &str) -> bool {
+        self.by_run.contains_key(run_id)
+    }
+
+    fn contains_pair(&self, run_id: &str, service_id: &str) -> bool {
+        self.by_run
+            .get(run_id)
+            .is_some_and(|stored_service_id| stored_service_id == service_id)
+    }
+
+    fn remove_pair(&mut self, run_id: &str, service_id: &str) -> bool {
+        if !self.contains_pair(run_id, service_id) {
+            return false;
+        }
+        self.by_run.remove(run_id);
+        self.order.retain(|queued| queued != run_id);
+        true
+    }
+
+    fn purge_services(&mut self, service_ids: &HashSet<String>) {
+        self.by_run
+            .retain(|_, stored_service_id| !service_ids.contains(stored_service_id));
+        self.order.retain(|queued| self.by_run.contains_key(queued));
+    }
+
+    fn clear(&mut self) {
+        self.by_run.clear();
+        self.order.clear();
+    }
+
+    fn snapshot_runs(&self) -> HashSet<String> {
+        self.by_run.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_run.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.by_run.is_empty()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -261,8 +345,8 @@ struct SupervisorInner {
     health_prober: StdMutex<Arc<dyn health::HealthProber>>,
     health_schedule: StdMutex<health::HealthProbeSchedule>,
     unflushed_terminal_runs: StdMutex<HashMap<String, ServiceRunDto>>,
-    escaped_warnings: StdMutex<HashSet<String>>,
-    eligible_force_stop_runs: StdMutex<HashSet<(String, String)>>,
+    escaped_warnings: StdMutex<BoundedRunServiceMap>,
+    eligible_force_stop_runs: StdMutex<BoundedRunServiceMap>,
     active_run_count: AtomicUsize,
     shutdown_state: StdMutex<ShutdownState>,
     shutdown_notify: Arc<Notify>,
@@ -555,8 +639,12 @@ impl ServiceSupervisor {
             health_prober: StdMutex::new(Arc::new(health::LoopbackHttpProber::default())),
             health_schedule: StdMutex::new(health::HealthProbeSchedule::default()),
             unflushed_terminal_runs: StdMutex::new(HashMap::new()),
-            escaped_warnings: StdMutex::new(HashSet::new()),
-            eligible_force_stop_runs: StdMutex::new(HashSet::new()),
+            escaped_warnings: StdMutex::new(BoundedRunServiceMap::with_capacity(
+                MAX_ESCAPED_WARNINGS,
+            )),
+            eligible_force_stop_runs: StdMutex::new(BoundedRunServiceMap::with_capacity(
+                MAX_ELIGIBLE_FORCE_STOP_RUNS,
+            )),
             active_run_count: AtomicUsize::new(0),
             shutdown_state: StdMutex::new(ShutdownState::default()),
             shutdown_notify: Arc::new(Notify::new()),
@@ -750,7 +838,7 @@ impl ServiceSupervisor {
             .set_lease_duration_for_test(duration);
     }
 
-    pub async fn begin_close_check(&self) -> bool {
+    pub async fn begin_close_check(&self) -> usize {
         loop {
             let notified = self.inner.shutdown_notify.notified();
             {
@@ -762,7 +850,7 @@ impl ServiceSupervisor {
             }
             notified.await;
         }
-        self.has_active_runs()
+        self.active_run_count()
     }
 
     pub fn reopen_start_admission(&self) {
@@ -1555,7 +1643,7 @@ impl ServiceSupervisor {
             .eligible_force_stop_runs
             .lock()
             .unwrap()
-            .insert((run_id_str.clone(), record.service_id.clone()));
+            .insert(run_id_str.clone(), record.service_id.clone());
         Ok(ForceStopTarget {
             run_id: run_id_str,
             service_id: record.service_id.clone(),
@@ -1579,7 +1667,7 @@ impl ServiceSupervisor {
             .eligible_force_stop_runs
             .lock()
             .unwrap()
-            .contains(&(target.run_id.clone(), target.service_id.clone()));
+            .contains_pair(&target.run_id, &target.service_id);
 
         let maybe_run_lock = self.inner.runs.lock().await.get(&target.run_id).cloned();
         if let Some(run_lock) = maybe_run_lock {
@@ -1596,7 +1684,7 @@ impl ServiceSupervisor {
                         .eligible_force_stop_runs
                         .lock()
                         .unwrap()
-                        .remove(&(target.run_id.clone(), target.service_id.clone()));
+                        .remove_pair(&target.run_id, &target.service_id);
                     return match record.state {
                         ServiceRunState::Exited | ServiceRunState::Failed
                             if !record.force_stopped =>
@@ -1623,7 +1711,7 @@ impl ServiceSupervisor {
                             .eligible_force_stop_runs
                             .lock()
                             .unwrap()
-                            .remove(&(target.run_id.clone(), target.service_id.clone()));
+                            .remove_pair(&target.run_id, &target.service_id);
                         let _ =
                             sqlx::query("UPDATE service_runs SET outcome_reason = ? WHERE id = ?")
                                 .bind("sigkill_sent_cleanup_pending")
@@ -1640,7 +1728,7 @@ impl ServiceSupervisor {
                             .eligible_force_stop_runs
                             .lock()
                             .unwrap()
-                            .remove(&(target.run_id.clone(), target.service_id.clone()));
+                            .remove_pair(&target.run_id, &target.service_id);
                         (record.done_rx.clone(), false)
                     }
                     Err(_) => {
@@ -1685,7 +1773,7 @@ impl ServiceSupervisor {
                 .eligible_force_stop_runs
                 .lock()
                 .unwrap()
-                .remove(&(target.run_id.clone(), target.service_id.clone()));
+                .remove_pair(&target.run_id, &target.service_id);
             return match unflushed.state {
                 ServiceRunState::Exited | ServiceRunState::Failed
                     if unflushed.outcome_reason.as_deref() != Some("force_stopped") =>
@@ -1718,7 +1806,7 @@ impl ServiceSupervisor {
             .eligible_force_stop_runs
             .lock()
             .unwrap()
-            .remove(&(target.run_id.clone(), target.service_id.clone()));
+            .remove_pair(&target.run_id, &target.service_id);
 
         let state = ServiceRunState::from_db(&row.state);
         if !matches!(state, ServiceRunState::Exited | ServiceRunState::Failed)
@@ -1731,7 +1819,7 @@ impl ServiceSupervisor {
             .escaped_warnings
             .lock()
             .unwrap()
-            .contains(&row.id);
+            .contains_run(&row.id);
         Ok(ForceStopResult::AlreadyExited {
             run: ServiceRunDto {
                 run_id: row.id,
@@ -1791,7 +1879,7 @@ impl ServiceSupervisor {
         };
 
         let unflushed = self.inner.unflushed_terminal_runs.lock().unwrap().clone();
-        let escaped_warnings = self.inner.escaped_warnings.lock().unwrap().clone();
+        let escaped_warnings = self.inner.escaped_warnings.lock().unwrap().snapshot_runs();
 
         let mut by_id: HashMap<String, ServiceRunDto> = HashMap::new();
         for row in recent_rows.into_iter().chain(active_rows) {
@@ -1960,17 +2048,62 @@ impl ServiceSupervisor {
             record.notify_sigterm_progress();
             let _ = record.done_tx.send(true);
         }
+        self.inner.eligible_force_stop_runs.lock().unwrap().clear();
         self.inner.logs.clear_all();
         Ok(())
     }
 
+    fn purge_services_internal(&self, service_ids: &HashSet<String>) {
+        if service_ids.is_empty() {
+            return;
+        }
+        self.inner.logs.purge_services(service_ids);
+        self.inner
+            .unflushed_terminal_runs
+            .lock()
+            .unwrap()
+            .retain(|_, dto| !service_ids.contains(&dto.service_id));
+        self.inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .purge_services(service_ids);
+        self.inner
+            .escaped_warnings
+            .lock()
+            .unwrap()
+            .purge_services(service_ids);
+        let mut service_locks = self.inner.service_locks.lock().unwrap();
+        for id in service_ids {
+            service_locks.remove(id);
+        }
+    }
+
     pub fn purge_service_logs(&self, service_id: Uuid) {
-        self.inner.logs.purge_service(&service_id.to_string());
+        let ids = HashSet::from([service_id.to_string()]);
+        self.purge_services_internal(&ids);
     }
 
     pub fn purge_project_logs(&self, service_ids: &[Uuid]) {
         let ids: HashSet<String> = service_ids.iter().map(Uuid::to_string).collect();
-        self.inner.logs.purge_services(&ids);
+        self.purge_services_internal(&ids);
+    }
+
+    pub fn purge_project_state(&self, project_id: Uuid, service_ids: &[Uuid]) {
+        self.purge_project_logs(service_ids);
+        self.inner
+            .project_locks
+            .lock()
+            .unwrap()
+            .remove(&project_id.to_string());
+    }
+
+    pub fn cancel_force_stop(&self, target: &ForceStopTarget) {
+        self.inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .remove_pair(&target.run_id, &target.service_id);
     }
 
     pub async fn get_run_logs(
@@ -1982,7 +2115,10 @@ impl ServiceSupervisor {
         if self.inner.available
             && let Some(buffer) = self.inner.logs.get_buffer(&run_id_str)
         {
-            return Ok(buffer.lock().unwrap().query(cursor));
+            return Ok(buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .query(cursor));
         }
 
         if let Some(unflushed) = self
@@ -2099,7 +2235,7 @@ impl ServiceSupervisor {
                             .eligible_force_stop_runs
                             .lock()
                             .unwrap()
-                            .remove(&(record.run_id.clone(), record.service_id.clone()));
+                            .remove_pair(&record.run_id, &record.service_id);
                         record.notify_sigterm_progress();
                         RollbackDbUpdate::StoppingWithReason(
                             "sigkill_sent_cleanup_pending".to_owned(),
@@ -2116,7 +2252,7 @@ impl ServiceSupervisor {
                             .eligible_force_stop_runs
                             .lock()
                             .unwrap()
-                            .remove(&(record.run_id.clone(), record.service_id.clone()));
+                            .remove_pair(&record.run_id, &record.service_id);
                         record.notify_sigterm_progress();
                         RollbackDbUpdate::StoppingWithReason(
                             "exited_pending_reconciliation".to_owned(),
@@ -2298,6 +2434,9 @@ impl ServiceSupervisor {
 
     fn project_lock(&self, project_id: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.inner.project_locks.lock().unwrap();
+        if locks.len() >= MAX_IDLE_LOCKS_BEFORE_PRUNE && !locks.contains_key(project_id) {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         Arc::clone(
             locks
                 .entry(project_id.to_owned())
@@ -2307,6 +2446,9 @@ impl ServiceSupervisor {
 
     fn service_lock(&self, service_id: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.inner.service_locks.lock().unwrap();
+        if locks.len() >= MAX_IDLE_LOCKS_BEFORE_PRUNE && !locks.contains_key(service_id) {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         Arc::clone(
             locks
                 .entry(service_id.to_owned())
@@ -2327,7 +2469,7 @@ impl ServiceSupervisor {
             let res = sqlx::query_scalar::<_, Option<String>>(
                 "UPDATE service_runs
                  SET state = ?,
-                     ended_at = COALESCE(ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                     ended_at = COALESCE(ended_at, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                      exit_code = ?,
                      signal = ?,
                      outcome_reason = ?
@@ -2335,6 +2477,7 @@ impl ServiceSupervisor {
                  RETURNING ended_at",
             )
             .bind(dto.state.as_str())
+            .bind(&dto.ended_at)
             .bind(dto.exit_code.map(i64::from))
             .bind(&dto.signal)
             .bind(&dto.outcome_reason)
@@ -2366,14 +2509,16 @@ impl ServiceSupervisor {
         .ok()
         .flatten();
 
+        let persisted = ended_at.is_some();
+        let fallback_ended_at = ended_at.unwrap_or_else(utc_now_rfc3339);
         let done_tx = {
             let mut record = run_record.lock().await;
             record.state = ServiceRunState::Failed;
-            record.ended_at = ended_at;
+            record.ended_at = Some(fallback_ended_at);
             record.outcome_reason = Some("spawn_failed".to_owned());
             record.graceful_stop_deadline = None;
             record.cancel_health_probe();
-            if record.ended_at.is_none() {
+            if !persisted {
                 self.inner
                     .unflushed_terminal_runs
                     .lock()
@@ -2615,7 +2760,7 @@ async fn monitor_run(
         }
 
         record.state = final_state;
-        record.ended_at = persisted_ended_at;
+        record.ended_at = Some(persisted_ended_at.unwrap_or_else(utc_now_rfc3339));
         record.exit_code = exit_code;
         record.signal = signal_name;
         record.outcome_reason = Some(outcome_reason);
@@ -2638,7 +2783,7 @@ async fn monitor_run(
                 .escaped_warnings
                 .lock()
                 .unwrap()
-                .insert(record.run_id.clone());
+                .insert(record.run_id.clone(), record.service_id.clone());
         }
         inner.logs.mark_terminal(&record.run_id);
         record.notify_sigterm_progress();

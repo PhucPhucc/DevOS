@@ -1,4 +1,5 @@
 import { mutationOptions, queryOptions, type QueryClient } from '@tanstack/react-query';
+import type { ServiceDefinition, ServiceRunList } from '../../ipc/services';
 import type { IpcError } from '../../ipc/settings';
 import {
   listProjects, registerProject, removeProject, reverifyProject,
@@ -66,11 +67,33 @@ export function workspaceMutationOptions(client: QueryClient, onRemoved: () => v
         }
         return previous;
       });
-      if (result.outcome === 'removed') {
+      if (result.outcome === 'removed' && action.kind === 'remove') {
+        const cachedServices = client.getQueryData<{ services: ServiceDefinition[] }>(['services', 'definitions'])?.services;
+        if (cachedServices) {
+          const removedServiceIds = new Set(
+            cachedServices
+              .filter((service) => service.projectId === action.projectId)
+              .map((service) => service.id),
+          );
+          if (removedServiceIds.size > 0) {
+            client.setQueryData<ServiceRunList>(['services', 'runs'], (previous) =>
+              previous
+                ? {
+                    ...previous,
+                    runs: previous.runs.filter((run) => !removedServiceIds.has(run.serviceId)),
+                  }
+                : previous,
+            );
+          }
+        } else {
+          client.removeQueries({ queryKey: ['services', 'runs'] });
+        }
+        client.removeQueries({ queryKey: ['services', 'scripts', action.projectId] });
         client.removeQueries({ queryKey: ['services', 'logs'] });
         client.removeQueries({ queryKey: ['services', 'run-logs-lru'] });
         client.removeQueries({ queryKey: ['services', 'run-logs-status'] });
         onRemoved();
+        await client.invalidateQueries({ queryKey: ['services', 'runs'] });
       }
       if (result.outcome === 'removed' || result.outcome === 'reverified') {
         await client.invalidateQueries({ queryKey: ['services', 'definitions'] });

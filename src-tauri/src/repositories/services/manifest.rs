@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs::File,
     io::Read,
@@ -66,6 +67,8 @@ pub struct ProjectScriptsDto {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScriptEntry {
     pub raw_script: String,
+    pub has_pre_hook: bool,
+    pub has_post_hook: bool,
     pub sha256_hex: String,
     pub escaped_full: String,
     pub preview: String,
@@ -209,20 +212,26 @@ pub fn suggest_scripts_with_env(
         },
         PackageJsonRead::Ok(entries) => {
             let truncated = entries.len() > MAX_SCRIPT_SUGGESTIONS;
+            let script_lookup: HashMap<&str, &str> = entries
+                .iter()
+                .map(|(name, command)| (name.as_str(), command.as_str()))
+                .collect();
             let suggestions = entries
-                .into_iter()
+                .iter()
                 .take(MAX_SCRIPT_SUGGESTIONS)
-                .map(|(script_name, raw_script)| {
-                    let script_sha256 = hash_script_text(&raw_script);
-                    let script_display = bounded_display(&raw_script, MAX_SCRIPT_PREVIEW_CHARS);
-                    let script_display_name = display_text(&script_name);
+                .map(|(script_name, raw_main)| {
+                    let pre_key = format!("pre{script_name}");
+                    let post_key = format!("post{script_name}");
+                    let raw_pre = script_lookup.get(pre_key.as_str()).copied();
+                    let raw_post = script_lookup.get(post_key.as_str()).copied();
+                    let entry = build_script_entry(script_name, raw_pre, raw_main, raw_post);
                     ScriptSuggestionDto {
                         suggested_executable: runner.to_owned(),
                         suggested_args: vec!["run".to_owned(), script_name.clone()],
-                        script_name,
-                        script_display_name,
-                        script_display,
-                        script_sha256,
+                        script_name: script_name.clone(),
+                        script_display_name: display_text(script_name),
+                        script_display: entry.preview,
+                        script_sha256: entry.sha256_hex,
                     }
                 })
                 .collect();
@@ -246,30 +255,111 @@ pub fn read_script_entry(
     match read_package_json_scripts(root_fd) {
         PackageJsonRead::Failure(status) => Err(status),
         PackageJsonRead::Ok(entries) => {
-            let Some((_, raw_script)) = entries.into_iter().find(|(name, _)| name == script_name)
-            else {
+            let pre_key = format!("pre{script_name}");
+            let post_key = format!("post{script_name}");
+            let mut raw_pre = None;
+            let mut raw_main = None;
+            let mut raw_post = None;
+            for (name, command) in &entries {
+                if name == script_name {
+                    raw_main = Some(command.as_str());
+                } else if name == &pre_key {
+                    raw_pre = Some(command.as_str());
+                } else if name == &post_key {
+                    raw_post = Some(command.as_str());
+                }
+            }
+            let Some(raw_main) = raw_main else {
                 return Ok(None);
             };
-            let sha256_hex = hash_script_text(&raw_script);
-            let escaped_full = display_text(&raw_script);
-            let preview = bounded_display(&raw_script, MAX_SCRIPT_PREVIEW_CHARS);
-            Ok(Some(ScriptEntry {
-                raw_script,
-                sha256_hex,
-                escaped_full,
-                preview,
-            }))
+            Ok(Some(build_script_entry(
+                script_name,
+                raw_pre,
+                raw_main,
+                raw_post,
+            )))
         }
     }
 }
 
-pub fn hash_script_text(raw_script: &str) -> String {
-    let digest = Sha256::digest(raw_script.as_bytes());
+const SCRIPT_BUNDLE_HASH_DOMAIN: &[u8] = b"devos:package-json-script:v2\0";
+
+pub fn hash_script_bundle(pre: Option<&str>, main: &str, post: Option<&str>) -> String {
+    fn update_optional_stage(hasher: &mut Sha256, stage: Option<&str>) {
+        match stage {
+            None => hasher.update([0x00]),
+            Some(text) => {
+                hasher.update([0x01]);
+                hasher.update((text.len() as u64).to_be_bytes());
+                hasher.update(text.as_bytes());
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(SCRIPT_BUNDLE_HASH_DOMAIN);
+    update_optional_stage(&mut hasher, pre);
+    hasher.update((main.len() as u64).to_be_bytes());
+    hasher.update(main.as_bytes());
+    update_optional_stage(&mut hasher, post);
+    let digest = hasher.finalize();
     format!("{digest:x}")
 }
 
-pub fn bounded_display(raw: &str, max_chars: usize) -> String {
-    let escaped = display_text(raw);
+pub fn hash_script_text(raw_script: &str) -> String {
+    hash_script_bundle(None, raw_script, None)
+}
+
+fn build_script_entry(
+    script_name: &str,
+    raw_pre: Option<&str>,
+    raw_main: &str,
+    raw_post: Option<&str>,
+) -> ScriptEntry {
+    let has_pre_hook = raw_pre.is_some();
+    let has_post_hook = raw_post.is_some();
+    let sha256_hex = hash_script_bundle(raw_pre, raw_main, raw_post);
+
+    let (escaped_full, preview) = if !has_pre_hook && !has_post_hook {
+        let escaped = display_text(raw_main);
+        let preview = truncate_escaped_display(&escaped, MAX_SCRIPT_PREVIEW_CHARS);
+        (escaped, preview)
+    } else {
+        let escaped_name = display_text(script_name);
+        let escaped_pre = raw_pre.map(display_text);
+        let escaped_main = display_text(raw_main);
+        let escaped_post = raw_post.map(display_text);
+
+        let mut full_sections = Vec::with_capacity(3);
+        let mut preview_parts = Vec::with_capacity(3);
+        if let Some(pre) = escaped_pre {
+            full_sections.push(format!("[scripts.pre{escaped_name}]\n{pre}"));
+            preview_parts.push(format!("scripts.pre{escaped_name}: {pre}"));
+        }
+        full_sections.push(format!("[scripts.{escaped_name}]\n{escaped_main}"));
+        preview_parts.push(format!("scripts.{escaped_name}: {escaped_main}"));
+        if let Some(post) = escaped_post {
+            full_sections.push(format!("[scripts.post{escaped_name}]\n{post}"));
+            preview_parts.push(format!("scripts.post{escaped_name}: {post}"));
+        }
+
+        let escaped_full = full_sections.join("\n\n");
+        let joined_preview = preview_parts.join(" · ");
+        let preview = truncate_escaped_display(&joined_preview, MAX_SCRIPT_PREVIEW_CHARS);
+        (escaped_full, preview)
+    };
+
+    ScriptEntry {
+        raw_script: raw_main.to_owned(),
+        has_pre_hook,
+        has_post_hook,
+        sha256_hex,
+        escaped_full,
+        preview,
+    }
+}
+
+fn truncate_escaped_display(escaped: &str, max_chars: usize) -> String {
     let mut chars = escaped.chars();
     let taken: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -277,4 +367,9 @@ pub fn bounded_display(raw: &str, max_chars: usize) -> String {
     } else {
         taken
     }
+}
+
+pub fn bounded_display(raw: &str, max_chars: usize) -> String {
+    let escaped = display_text(raw);
+    truncate_escaped_display(&escaped, max_chars)
 }

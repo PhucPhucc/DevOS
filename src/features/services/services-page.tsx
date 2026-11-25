@@ -940,7 +940,11 @@ function ServiceInspector({
           {service.approvalStatus === 'scriptChanged' && service.scriptDrift && (
             <section className="service-drift-box" aria-label="Script change detected">
               <h3><ShieldAlert size={14} aria-hidden="true" /> Script changed since approval</h3>
-              <p className="muted">The script hash covers the package.json script string only, not imported files or dependencies.</p>
+              <p className="muted">
+                {service.manifestScriptName
+                  ? `The script hash covers package.json scripts.${displayPath(service.manifestScriptName)} and any pre${displayPath(service.manifestScriptName)}/post${displayPath(service.manifestScriptName)} lifecycle hooks, not imported files or dependencies.`
+                  : 'The script hash covers the package.json script and any pre/post lifecycle hooks, not imported files or dependencies.'}
+              </p>
               {service.scriptDrift.previewIdentical && (
                 <p className="muted">
                   The 1,024-character preview matches, so the change occurs later in the script. Open Review &amp; approve to inspect the complete current script.

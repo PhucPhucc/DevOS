@@ -237,6 +237,17 @@ pub(crate) fn linux_stat_dir(fd: &OwnedFd) -> Result<DirStat, ProjectError> {
     })
 }
 
+pub(crate) fn linux_btrfs_fsid(fd: &OwnedFd) -> Option<[u8; 16]> {
+    let mut fs_info = MaybeUninit::<BtrfsIoctlFsInfoArgs>::zeroed();
+    // SAFETY: `fd` is a valid open directory descriptor and `fs_info` is zeroed writable storage sized for `BTRFS_IOC_FS_INFO`.
+    let fs_rc = unsafe { libc::ioctl(fd.as_raw_fd(), BTRFS_IOC_FS_INFO, fs_info.as_mut_ptr()) };
+    if fs_rc != 0 {
+        return None;
+    }
+    // SAFETY: `BTRFS_IOC_FS_INFO` succeeded and initialized `fs_info`.
+    Some(unsafe { fs_info.assume_init().fsid })
+}
+
 pub(crate) fn linux_probe_filesystem(fd: &OwnedFd) -> Result<FilesystemProbe, ProjectError> {
     let mut statfs_buf = MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `fd` is a valid open directory descriptor and `statfs_buf` is zeroed writable storage.
@@ -251,14 +262,9 @@ pub(crate) fn linux_probe_filesystem(fd: &OwnedFd) -> Result<FilesystemProbe, Pr
         return Ok(FilesystemProbe::NonBtrfs);
     }
 
-    let mut fs_info = MaybeUninit::<BtrfsIoctlFsInfoArgs>::zeroed();
-    // SAFETY: `fd` is an open directory fd on Btrfs and `fs_info` is zeroed writable storage sized for `BTRFS_IOC_FS_INFO`.
-    let fs_rc = unsafe { libc::ioctl(fd.as_raw_fd(), BTRFS_IOC_FS_INFO, fs_info.as_mut_ptr()) };
-    if fs_rc != 0 {
+    let Some(fsid) = linux_btrfs_fsid(fd) else {
         return Ok(FilesystemProbe::BtrfsUnavailable);
-    }
-    // SAFETY: `BTRFS_IOC_FS_INFO` succeeded and initialized `fs_info`.
-    let fs_info = unsafe { fs_info.assume_init() };
+    };
 
     let mut subvol_info = MaybeUninit::<BtrfsIoctlGetSubvolInfoArgs>::zeroed();
     // SAFETY: `fd` is an open directory fd on Btrfs and `subvol_info` is zeroed writable storage sized for `BTRFS_IOC_GET_SUBVOL_INFO`.
@@ -276,7 +282,7 @@ pub(crate) fn linux_probe_filesystem(fd: &OwnedFd) -> Result<FilesystemProbe, Pr
     let subvol_info = unsafe { subvol_info.assume_init() };
 
     Ok(FilesystemProbe::Btrfs {
-        fsid: fs_info.fsid,
+        fsid,
         subvol_id: subvol_info.treeid,
     })
 }

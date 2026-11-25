@@ -409,7 +409,7 @@ test('owned services render loading, error, empty, approved, drift, and unavaila
   expect(driftMarkup).toContain('Script changed');
   expect(driftMarkup).toContain('vite --port 5173');
   expect(driftMarkup).toContain('vite --port 4000');
-  expect(driftMarkup).toContain('package.json script string only');
+  expect(driftMarkup).toContain('package.json scripts.dev and any predev/postdev lifecycle hooks');
   expect(driftMarkup).toContain('Review &amp; approve');
 
   const identicalPreviewDrift: ServiceDefinition = {

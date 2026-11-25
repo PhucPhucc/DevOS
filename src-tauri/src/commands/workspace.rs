@@ -128,6 +128,13 @@ pub(super) async fn reverify_project<R: Runtime>(
     let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(super::services::supervisor_unavailable)?;
+    let _project_guard = supervisor
+        .acquire_project_mutation_guard(input.project_id)
+        .await
+        .map_err(supervisor_error)?;
     reverify_with_picker(repository, input.project_id, async |initial_path| {
         on_main_window(&webview, move |parent| {
             let chooser = FileChooserDialog::with_buttons(
@@ -277,7 +284,7 @@ pub(super) async fn remove_project<R: Runtime>(
         .remove_checked(input.project_id, service_count)
         .await
         .map_err(project_error)?;
-    supervisor.purge_project_logs(&service_ids);
+    supervisor.purge_project_state(input.project_id, &service_ids);
     Ok(RemoveResult::Removed)
 }
 

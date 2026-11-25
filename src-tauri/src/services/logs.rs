@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -19,6 +20,9 @@ pub const DEFAULT_LOG_QUERY_LIMIT: u16 = 500;
 pub const MAX_LOG_QUERY_LIMIT: u16 = 1_000;
 pub const PARTIAL_LINE_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 pub const LOG_POST_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+pub const PANIC_REDACTED_PLACEHOLDER: &str = "[log line omitted due to internal processing error]";
+#[cfg(test)]
+pub const TEST_REDACT_PANIC_SENTINEL: &str = "__DEVOS_TEST_INJECT_REDACT_PANIC__";
 
 const READ_CHUNK_BYTES: usize = 8_192;
 
@@ -167,31 +171,20 @@ impl RunLogBuffer {
         truncated: bool,
         in_pem_private_key: &mut bool,
     ) {
-        self.push_processed_line_at(
-            stream,
-            raw_text,
-            truncated,
-            in_pem_private_key,
-            utc_timestamp_now(),
-        );
+        let (text, is_truncated, redacted) =
+            prepare_log_entry(raw_text, truncated, in_pem_private_key);
+        let timestamp = utc_timestamp_now();
+        self.push_prepared_entry(stream, text, is_truncated, redacted, timestamp);
     }
 
-    fn push_processed_line_at(
+    pub fn push_prepared_entry(
         &mut self,
         stream: LogStream,
-        raw_text: &str,
-        mut truncated: bool,
-        in_pem_private_key: &mut bool,
+        text: String,
+        truncated: bool,
+        redacted: bool,
         timestamp: String,
     ) {
-        let sanitized = sanitize_log_line(raw_text);
-        let (mut text, redacted) = redact_log_line(&sanitized, in_pem_private_key);
-        if text.len() > MAX_LINE_BYTES {
-            let split = floor_char_boundary(&text, MAX_LINE_BYTES);
-            text.truncate(split);
-            truncated = true;
-        }
-
         let byte_len = text.len();
         while !self.entries.is_empty()
             && (self.retained_bytes + byte_len > MAX_RUN_LOG_BYTES
@@ -353,13 +346,14 @@ impl StreamFramer {
             return;
         }
         let remainder = self.pending.split_off(split_at);
-        let text = String::from_utf8_lossy(&self.pending);
-        if let Ok(mut guard) = buffer.lock() {
-            guard.push_processed_line(self.stream, &text, false, &mut self.in_pem_private_key);
-        }
+        let prepared = {
+            let raw_text = String::from_utf8_lossy(&self.pending);
+            prepare_log_entry(&raw_text, false, &mut self.in_pem_private_key)
+        };
         self.pending = remainder;
         self.saw_cr = false;
         self.overwrite_on_next_byte = false;
+        self.push_prepared_to_buffer(prepared, buffer);
     }
 
     pub fn flush_eof(&mut self, buffer: &StdMutex<RunLogBuffer>) {
@@ -368,19 +362,21 @@ impl StreamFramer {
         if self.pending.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(&self.pending);
-        if let Ok(mut guard) = buffer.lock() {
-            guard.push_processed_line(self.stream, &text, false, &mut self.in_pem_private_key);
-        }
+        let prepared = {
+            let raw_text = String::from_utf8_lossy(&self.pending);
+            prepare_log_entry(&raw_text, false, &mut self.in_pem_private_key)
+        };
         self.pending.clear();
+        self.push_prepared_to_buffer(prepared, buffer);
     }
 
     fn emit_complete_line(&mut self, buffer: &StdMutex<RunLogBuffer>) {
-        let text = String::from_utf8_lossy(&self.pending);
-        if let Ok(mut guard) = buffer.lock() {
-            guard.push_processed_line(self.stream, &text, false, &mut self.in_pem_private_key);
-        }
+        let prepared = {
+            let raw_text = String::from_utf8_lossy(&self.pending);
+            prepare_log_entry(&raw_text, false, &mut self.in_pem_private_key)
+        };
         self.pending.clear();
+        self.push_prepared_to_buffer(prepared, buffer);
     }
 
     fn emit_split_chunk(&mut self, buffer: &StdMutex<RunLogBuffer>) {
@@ -391,11 +387,80 @@ impl StreamFramer {
             split_at
         };
         let remainder = self.pending.split_off(split_at);
-        let text = String::from_utf8_lossy(&self.pending);
-        if let Ok(mut guard) = buffer.lock() {
-            guard.push_processed_line(self.stream, &text, true, &mut self.in_pem_private_key);
-        }
+        let prepared = {
+            let raw_text = String::from_utf8_lossy(&self.pending);
+            prepare_log_entry(&raw_text, true, &mut self.in_pem_private_key)
+        };
         self.pending = remainder;
+        self.push_prepared_to_buffer(prepared, buffer);
+    }
+
+    fn push_prepared_to_buffer(
+        &self,
+        (text, truncated, redacted): (String, bool, bool),
+        buffer: &StdMutex<RunLogBuffer>,
+    ) {
+        let timestamp = utc_timestamp_now();
+        let mut guard = lock_run_buffer(buffer);
+        guard.push_prepared_entry(self.stream, text, truncated, redacted, timestamp);
+    }
+
+    fn run_contained(
+        &mut self,
+        buffer: &StdMutex<RunLogBuffer>,
+        op: impl FnOnce(&mut Self, &StdMutex<RunLogBuffer>),
+    ) {
+        if catch_unwind(AssertUnwindSafe(|| op(self, buffer))).is_err() {
+            self.pending.clear();
+            self.saw_cr = false;
+            self.overwrite_on_next_byte = false;
+            self.push_prepared_to_buffer(
+                (PANIC_REDACTED_PLACEHOLDER.to_owned(), false, true),
+                buffer,
+            );
+        }
+    }
+}
+
+fn lock_run_buffer(buffer: &StdMutex<RunLogBuffer>) -> std::sync::MutexGuard<'_, RunLogBuffer> {
+    buffer.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn prepare_log_entry(
+    raw_text: &str,
+    truncated: bool,
+    in_pem_private_key: &mut bool,
+) -> (String, bool, bool) {
+    let initial_pem = *in_pem_private_key;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let mut local_pem = initial_pem;
+        let sanitized = sanitize_log_line(raw_text);
+        let (mut text, redacted) = redact_log_line(&sanitized, &mut local_pem);
+        let mut is_truncated = truncated;
+        if text.len() > MAX_LINE_BYTES {
+            let split = floor_char_boundary(&text, MAX_LINE_BYTES);
+            text.truncate(split);
+            is_truncated = true;
+        }
+        (text, is_truncated, redacted, local_pem)
+    }));
+
+    match outcome {
+        Ok((text, is_truncated, redacted, next_pem)) => {
+            *in_pem_private_key = next_pem;
+            (text, is_truncated, redacted)
+        }
+        Err(_) => {
+            if raw_text.contains("-----BEGIN ")
+                && raw_text.contains("PRIVATE KEY-----")
+                && !raw_text.contains("-----END ")
+            {
+                *in_pem_private_key = true;
+            } else {
+                *in_pem_private_key = initial_pem;
+            }
+            (PANIC_REDACTED_PLACEHOLDER.to_owned(), truncated, true)
+        }
     }
 }
 
@@ -447,7 +512,7 @@ pub async fn read_stream_loop(
 
     loop {
         if *cancel_rx.borrow_and_update() {
-            framer.flush_eof(&buffer);
+            framer.run_contained(&buffer, |f, b| f.flush_eof(b));
             break;
         }
 
@@ -496,23 +561,23 @@ pub async fn read_stream_loop(
         match step {
             Step::CancelWake => continue,
             Step::SenderDropped => {
-                framer.flush_eof(&buffer);
+                framer.run_contained(&buffer, |f, b| f.flush_eof(b));
                 break;
             }
             Step::Read(Ok(0)) => {
-                framer.flush_eof(&buffer);
+                framer.run_contained(&buffer, |f, b| f.flush_eof(b));
                 break;
             }
             Step::Read(Ok(n)) => {
-                framer.ingest(&chunk[..n], &buffer);
+                framer.run_contained(&buffer, |f, b| f.ingest(&chunk[..n], b));
             }
             Step::Read(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Step::Read(Err(_)) => {
-                framer.flush_eof(&buffer);
+                framer.run_contained(&buffer, |f, b| f.flush_eof(b));
                 break;
             }
             Step::IdleFlush => {
-                framer.flush_idle(&buffer);
+                framer.run_contained(&buffer, |f, b| f.flush_idle(b));
             }
         }
     }
@@ -533,12 +598,16 @@ struct RetentionInner {
 }
 
 impl LogRetentionStore {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, RetentionInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn register_run(&self, service_id: &str, run_id: &str) -> Arc<StdMutex<RunLogBuffer>> {
         let buffer = Arc::new(StdMutex::new(RunLogBuffer::new(
             service_id.to_owned(),
             run_id.to_owned(),
         )));
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner
             .active_runs
             .insert(run_id.to_owned(), Arc::clone(&buffer));
@@ -546,7 +615,7 @@ impl LogRetentionStore {
     }
 
     pub fn mark_terminal(&self, run_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let Some(buffer) = inner.active_runs.remove(run_id) else {
             return;
         };
@@ -556,7 +625,7 @@ impl LogRetentionStore {
     }
 
     pub fn get_buffer(&self, run_id: &str) -> Option<Arc<StdMutex<RunLogBuffer>>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner();
         inner
             .active_runs
             .get(run_id)
@@ -565,11 +634,11 @@ impl LogRetentionStore {
     }
 
     pub fn was_evicted(&self, run_id: &str) -> bool {
-        self.inner.lock().unwrap().evicted_set.contains(run_id)
+        self.lock_inner().evicted_set.contains(run_id)
     }
 
     pub fn purge_service(&self, service_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.purge_matching(|svc_id| svc_id == service_id);
     }
 
@@ -577,12 +646,12 @@ impl LogRetentionStore {
         if service_ids.is_empty() {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.purge_matching(|svc_id| service_ids.contains(svc_id));
     }
 
     pub fn clear_all(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.active_runs.clear();
         inner.terminal_order.clear();
         inner.terminal_runs.clear();
@@ -595,7 +664,7 @@ impl RetentionInner {
     fn total_terminal_bytes(&self) -> usize {
         self.terminal_runs
             .values()
-            .map(|buf| buf.lock().map(|g| g.retained_bytes()).unwrap_or(0))
+            .map(|buf| lock_run_buffer(buf).retained_bytes())
             .sum()
     }
 
@@ -629,20 +698,14 @@ impl RetentionInner {
     fn purge_matching(&mut self, matches_service: impl Fn(&str) -> bool) {
         let mut removed_runs = HashSet::new();
         self.active_runs.retain(|run_id, buf| {
-            let remove = buf
-                .lock()
-                .map(|g| matches_service(g.service_id()))
-                .unwrap_or(false);
+            let remove = matches_service(lock_run_buffer(buf).service_id());
             if remove {
                 removed_runs.insert(run_id.clone());
             }
             !remove
         });
         self.terminal_runs.retain(|run_id, buf| {
-            let remove = buf
-                .lock()
-                .map(|g| matches_service(g.service_id()))
-                .unwrap_or(false);
+            let remove = matches_service(lock_run_buffer(buf).service_id());
             if remove {
                 removed_runs.insert(run_id.clone());
             }
@@ -724,6 +787,11 @@ pub fn sanitize_log_line(raw: &str) -> String {
 
 /// Stateless best-effort secret redaction. Never reads `.env` files or host secret values.
 pub fn redact_log_line(input: &str, in_pem_private_key: &mut bool) -> (String, bool) {
+    #[cfg(test)]
+    if input.contains(TEST_REDACT_PANIC_SENTINEL) {
+        panic!("injected test panic in redact_log_line");
+    }
+
     if let Some(pem_redacted) = redact_pem_line(input, in_pem_private_key) {
         return (pem_redacted, true);
     }
@@ -802,9 +870,9 @@ fn redact_url_userinfo_in_place(text: &mut String) -> bool {
 
     while let Some(rel) = text[search_from..].find("://") {
         let sep_idx = search_from + rel;
-        let scheme_start = text[..sep_idx]
-            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '+'))
-            .map_or(0, |idx| idx + 1);
+        let scheme_start = rfind_after_char(&text[..sep_idx], |ch| {
+            !(ch.is_ascii_alphanumeric() || ch == '+')
+        });
         let scheme = &text[scheme_start..sep_idx];
         let auth_start = sep_idx + 3;
 
@@ -891,7 +959,9 @@ fn redact_auth_headers_in_place(text: &mut String) -> bool {
         if has_auth_scheme {
             for scheme in ["bearer", "basic", "token"] {
                 if text[val_start..].len() > scheme.len()
-                    && text[val_start..val_start + scheme.len()].eq_ignore_ascii_case(scheme)
+                    && text
+                        .get(val_start..val_start + scheme.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
                 {
                     let after_scheme = val_start + scheme.len();
                     if text[after_scheme..]
@@ -974,7 +1044,12 @@ fn redact_standalone_bearer_in_place(text: &mut String) -> bool {
             changed = true;
             search_from = tok_start + "[REDACTED]".len();
         } else {
-            search_from = tok_start + tok_len.max(1);
+            let advance = if tok_len > 0 {
+                tok_len
+            } else {
+                text[tok_start..].chars().next().map_or(0, char::len_utf8)
+            };
+            search_from = tok_start + advance;
         }
     }
 
@@ -1179,15 +1254,22 @@ fn normalize_secret_key_candidate(raw_key: &str) -> String {
         .collect()
 }
 
+fn rfind_after_char(s: &str, pred: impl Fn(char) -> bool) -> usize {
+    s.char_indices()
+        .rev()
+        .find(|&(_, ch)| pred(ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8())
+}
+
 fn redact_denied_key_equals_in_place(text: &mut String) -> bool {
     let mut changed = false;
     let mut search_from = 0usize;
 
     while let Some(rel) = text[search_from..].find('=') {
         let eq_idx = search_from + rel;
-        let key_start = text[..eq_idx]
-            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')))
-            .map_or(0, |idx| idx + 1);
+        let key_start = rfind_after_char(&text[..eq_idx], |ch| {
+            !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        });
         let raw_key = &text[key_start..eq_idx];
         let boundary_char = if key_start == 0 {
             None
@@ -1247,9 +1329,9 @@ fn redact_denied_colon_kv_in_place(text: &mut String) -> bool {
                 ("", false)
             }
         } else {
-            let key_start = left
-                .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')))
-                .map_or(0, |idx| idx + 1);
+            let key_start = rfind_after_char(left, |ch| {
+                !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            });
             let prev = if key_start == 0 {
                 None
             } else {
@@ -1646,5 +1728,280 @@ mod tests {
         assert!(store_bytes.was_evicted("heavy-0"));
         assert!(store_bytes.get_buffer("heavy-1").is_some());
         assert!(store_bytes.get_buffer("heavy-4").is_some());
+    }
+
+    #[test]
+    fn repro_f01_site1_url_userinfo_multibyte_before_scheme() {
+        let mut pem = false;
+        let line = "Khởi động máy chủ tại “http://localhost:5173” 🚀";
+        let (out, redacted) = redact_log_line(line, &mut pem);
+        assert!(!redacted);
+        assert_eq!(out, line);
+
+        let (secret_out, secret_redacted) = redact_log_line(
+            "Kết nối 🚀“postgres://dev:bí_mật@127.0.0.1:5432/app”",
+            &mut pem,
+        );
+        assert!(secret_redacted);
+        assert_eq!(
+            secret_out,
+            "Kết nối 🚀“postgres://[REDACTED]@127.0.0.1:5432/app”"
+        );
+    }
+
+    #[test]
+    fn repro_f01_site2_auth_header_multibyte_value() {
+        let mut pem = false;
+        let (out, redacted) =
+            redact_log_line("Tiêu đề 🚀 Authorization: 🚀“bí_mật_token”", &mut pem);
+        assert!(redacted);
+        assert!(!out.contains("bí_mật_token"));
+        assert_eq!(out, "Tiêu đề 🚀 Authorization: [REDACTED]");
+    }
+
+    #[test]
+    fn repro_f01_site3_standalone_bearer_multibyte_token() {
+        let mut pem = false;
+        let line = "Xác thực Bearer “🚀_không_phải_jwt” hoàn tất";
+        let (out, redacted) = redact_log_line(line, &mut pem);
+        assert!(!redacted);
+        assert_eq!(out, line);
+    }
+
+    #[test]
+    fn repro_f01_site4_denied_key_equals_multibyte_before_eq() {
+        let mut pem = false;
+        let line = "Khởi tạo “tên=devos” 🚀API_KEY=không_khớp";
+        let (out, redacted) = redact_log_line(line, &mut pem);
+        assert!(!redacted);
+        assert_eq!(out, line);
+
+        let (secret_out, secret_redacted) =
+            redact_log_line("Cấu hình\u{00a0}API_KEY=shh_bí_mật 🚀", &mut pem);
+        assert!(secret_redacted);
+        assert_eq!(secret_out, "Cấu hình\u{00a0}API_KEY=[REDACTED] 🚀");
+    }
+
+    #[test]
+    fn repro_f01_site5_denied_colon_kv_multibyte_before_colon() {
+        let mut pem = false;
+        let line = "Lỗi: kết nối “trạng_thái”: sẵn sàng 🚀";
+        let (out, redacted) = redact_log_line(line, &mut pem);
+        assert!(!redacted);
+        assert_eq!(out, line);
+    }
+
+    #[test]
+    fn poisoned_run_log_buffer_and_retention_store_recover_and_purge_without_panicking() {
+        let store = Arc::new(LogRetentionStore::default());
+        let buf = store.register_run("svc-poison", "run-poison");
+
+        // Poison the RunLogBuffer mutex directly on a worker thread.
+        let buf_for_poison = Arc::clone(&buf);
+        let _ = std::thread::spawn(move || {
+            let mut guard = buf_for_poison.lock().unwrap();
+            let mut pem = false;
+            guard.push_processed_line(LogStream::Stdout, "before-poison", false, &mut pem);
+            panic!("intentional RunLogBuffer mutex poison");
+        })
+        .join();
+        assert!(buf.lock().is_err());
+
+        // Poison the LogRetentionStore mutex as well.
+        let store_for_poison = Arc::clone(&store);
+        let _ = std::thread::spawn(move || {
+            let _guard = store_for_poison.inner.lock().unwrap();
+            panic!("intentional LogRetentionStore mutex poison");
+        })
+        .join();
+        assert!(store.inner.lock().is_err());
+
+        // StreamFramer must still record lines into a poisoned buffer AND contain redaction panics fail-closed.
+        let mut framer = StreamFramer::new(LogStream::Stdout);
+        let panic_line = format!(
+            "-----BEGIN RSA PRIVATE KEY----- {TEST_REDACT_PANIC_SENTINEL} API_KEY=leak_me\n"
+        );
+        framer.ingest(panic_line.as_bytes(), &buf);
+        framer.ingest(b"MIIEpAIBAAKCAQEAsecretpembody==\n", &buf);
+        framer.ingest(b"-----END RSA PRIVATE KEY-----\n", &buf);
+        framer.ingest("Sau khi hồi phục 🚀\n".as_bytes(), &buf);
+
+        let fetched = store
+            .get_buffer("run-poison")
+            .expect("poisoned store must still return active buffer");
+        let snap =
+            lock_run_buffer(&fetched).query(LogQueryCursor::validate(None, None, None).unwrap());
+        assert_eq!(snap.entries.len(), 5);
+        assert_eq!(snap.entries[0].text, "before-poison");
+        assert_eq!(snap.entries[1].text, PANIC_REDACTED_PLACEHOLDER);
+        assert!(snap.entries[1].redacted);
+        assert_eq!(snap.entries[2].text, "[REDACTED PRIVATE KEY]");
+        assert!(snap.entries[2].redacted);
+        assert_eq!(snap.entries[3].text, "-----END [REDACTED PRIVATE KEY]-----");
+        assert_eq!(snap.entries[4].text, "Sau khi hồi phục 🚀");
+        assert!(
+            snap.entries.iter().all(
+                |e| !e.text.contains("leak_me") && !e.text.contains(TEST_REDACT_PANIC_SENTINEL)
+            )
+        );
+
+        // Terminal retention accounting and service/project purges must succeed on poisoned buffers.
+        store.mark_terminal("run-poison");
+        assert!(store.lock_inner().total_terminal_bytes() > 0);
+        store.purge_service("svc-poison");
+        assert!(store.get_buffer("run-poison").is_none());
+    }
+
+    #[test]
+    fn utf8_fuzz_property_sanitize_and_redact_never_panic_across_multibyte_and_delimiters() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+
+            fn next_usize(&mut self, upper_exclusive: usize) -> usize {
+                (self.next_u64() as usize) % upper_exclusive
+            }
+        }
+
+        const TOKENS: &[&str] = &[
+            "",
+            " ",
+            "\t",
+            "\u{00a0}",
+            ":",
+            "=",
+            "://",
+            "http://",
+            "https://",
+            "postgres://",
+            "mongodb+srv://",
+            "@",
+            "[::1]",
+            "/",
+            "?",
+            "&",
+            ";",
+            ",",
+            "\"",
+            "'",
+            "\\",
+            "“",
+            "”",
+            "‘",
+            "’",
+            "•",
+            "→",
+            "：",
+            "Lỗi",
+            "tên",
+            "mật_khẩu",
+            "trạng_thái",
+            "é",
+            "ñ",
+            "接続",
+            "🚀",
+            "🔑",
+            "🦀",
+            "\u{202e}",
+            "\u{2066}",
+            "\u{009b}31m",
+            "\u{009d}8;;x\x07",
+            "\x1b[32m",
+            "\x1b]0;title\x1b\\",
+            "Authorization:",
+            "Proxy-Authorization:",
+            "Cookie:",
+            "Set-Cookie:",
+            "X-Api-Key:",
+            "Bearer",
+            "Bearer ",
+            "Basic ",
+            "Token ",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "ghp_1234567890abcdef1234",
+            "AKIAIOSFODNN7EXAMPLE",
+            "API_KEY",
+            "client_secret",
+            "accessToken",
+            "--api-key",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+        ];
+
+        // 1. Deterministic exhaustive triples around critical delimiters and multi-byte tokens.
+        let critical = [
+            "“",
+            "”",
+            "Lỗi",
+            "tên",
+            "🚀",
+            "\u{00a0}",
+            ":",
+            "=",
+            "://",
+            "http://u:p@h",
+            "Authorization: ",
+            "Bearer ",
+            "API_KEY",
+            "\"",
+            "'",
+        ];
+        let mut pem = false;
+        for a in critical {
+            for b in critical {
+                for c in critical {
+                    let line = format!("{a}{b}{c}");
+                    let clean = sanitize_log_line(&line);
+                    let _ = redact_log_line(&clean, &mut pem);
+                    let _ = redact_log_line(&line, &mut pem);
+                }
+            }
+        }
+
+        // 2. 5,000 seeded randomized multi-byte + delimiter lines and arbitrary byte-split framing.
+        let mut rng = SplitMix64(0xD370_5F01_2026_0330);
+        let buf = StdMutex::new(RunLogBuffer::new("svc-fuzz".into(), "run-fuzz".into()));
+        let mut framer = StreamFramer::new(LogStream::Stdout);
+        let mut raw_pem = false;
+
+        for idx in 0..5_000 {
+            let count = rng.next_usize(24);
+            let mut line = String::new();
+            for _ in 0..count {
+                line.push_str(TOKENS[rng.next_usize(TOKENS.len())]);
+            }
+            let sanitized = sanitize_log_line(&line);
+            let (redacted_clean, _) = redact_log_line(&sanitized, &mut pem);
+            let (redacted_raw, _) = redact_log_line(&line, &mut raw_pem);
+            assert!(redacted_clean.is_char_boundary(redacted_clean.len()));
+            assert!(redacted_raw.is_char_boundary(redacted_raw.len()));
+
+            // Exercise StreamFramer chunk splitting at arbitrary mid-UTF-8 byte boundaries too.
+            if idx % 10 == 0 {
+                let mut bytes = line.into_bytes();
+                if rng.next_usize(4) == 0 {
+                    bytes.push(0xff);
+                }
+                bytes.push(b'\n');
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let step = 1 + rng.next_usize(7);
+                    let end = (offset + step).min(bytes.len());
+                    framer.ingest(&bytes[offset..end], &buf);
+                    if rng.next_usize(8) == 0 {
+                        framer.flush_idle(&buf);
+                    }
+                    offset = end;
+                }
+            }
+        }
+        framer.flush_eof(&buf);
+        assert!(lock_run_buffer(&buf).next_sequence > 1);
     }
 }

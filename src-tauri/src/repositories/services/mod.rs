@@ -114,6 +114,8 @@ pub struct ReviewedServiceSnapshot {
     pub health_url: Option<String>,
     pub manifest_source: Option<ManifestSource>,
     pub manifest_script_name: Option<String>,
+    pub script_has_pre_hook: bool,
+    pub script_has_post_hook: bool,
     pub script_sha256: Option<String>,
     pub script_preview: Option<String>,
     pub script_full_display: Option<String>,
@@ -1131,24 +1133,33 @@ fn build_snapshot_blocking(
     let resolved_executable =
         resolve_executable(&validated.executable, exec_env.path_os.as_deref())?;
 
-    let (manifest_source, manifest_script_name, script_sha256, script_preview, script_full_display) =
-        match &validated.manifest_binding {
-            None => (None, None, None, None, None),
-            Some((source, script_name)) => {
-                let entry = read_script_entry(&root_fd, script_name)
-                    .map_err(ServiceError::ManifestScriptUnavailable)?
-                    .ok_or(ServiceError::ManifestScriptUnavailable(
-                        ManifestReadStatus::Available,
-                    ))?;
-                (
-                    Some(*source),
-                    Some(script_name.clone()),
-                    Some(entry.sha256_hex),
-                    Some(entry.preview),
-                    Some(entry.escaped_full),
-                )
-            }
-        };
+    let (
+        manifest_source,
+        manifest_script_name,
+        script_has_pre_hook,
+        script_has_post_hook,
+        script_sha256,
+        script_preview,
+        script_full_display,
+    ) = match &validated.manifest_binding {
+        None => (None, None, false, false, None, None, None),
+        Some((source, script_name)) => {
+            let entry = read_script_entry(&root_fd, script_name)
+                .map_err(ServiceError::ManifestScriptUnavailable)?
+                .ok_or(ServiceError::ManifestScriptUnavailable(
+                    ManifestReadStatus::Available,
+                ))?;
+            (
+                Some(*source),
+                Some(script_name.clone()),
+                entry.has_pre_hook,
+                entry.has_post_hook,
+                Some(entry.sha256_hex),
+                Some(entry.preview),
+                Some(entry.escaped_full),
+            )
+        }
+    };
 
     let approval_digest = compute_approval_digest(&ApprovalDigestInput {
         project_id: project.id(),
@@ -1180,6 +1191,8 @@ fn build_snapshot_blocking(
         health_url: validated.health_url.clone(),
         manifest_source,
         manifest_script_name,
+        script_has_pre_hook,
+        script_has_post_hook,
         script_sha256,
         script_preview,
         script_full_display,

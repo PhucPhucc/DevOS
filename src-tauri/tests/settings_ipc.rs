@@ -280,6 +280,81 @@ fn snapshot_ipc_returns_typed_metrics_and_rejects_unexpected_fields() {
         "unavailable" => assert_eq!(snapshot["memory"]["issue"]["source"], "memory"),
         other => panic!("unexpected memory state {other}"),
     }
+    match snapshot["swap"]["status"].as_str().unwrap() {
+        "ready" => assert_eq!(
+            snapshot["swap"]["totalBytes"].as_u64().unwrap(),
+            snapshot["swap"]["usedBytes"].as_u64().unwrap()
+                + snapshot["swap"]["availableBytes"].as_u64().unwrap(),
+        ),
+        "notConfigured" => {
+            assert_eq!(snapshot["swap"]["totalBytes"], 0);
+            assert_eq!(snapshot["swap"]["availableBytes"], 0);
+            assert_eq!(snapshot["swap"]["usedBytes"], 0);
+            assert!(snapshot["swap"]["issue"].is_null());
+        }
+        "unavailable" => assert_eq!(snapshot["swap"]["issue"]["source"], "swap"),
+        other => panic!("unexpected swap state {other}"),
+    }
+    match snapshot["loadAverage"]["status"].as_str().unwrap() {
+        "ready" => {
+            assert!(snapshot["loadAverage"]["one"].as_f64().unwrap() >= 0.0);
+            assert!(snapshot["loadAverage"]["five"].as_f64().unwrap() >= 0.0);
+            assert!(snapshot["loadAverage"]["fifteen"].as_f64().unwrap() >= 0.0);
+            assert!(snapshot["loadAverage"]["logicalCores"].as_u64().unwrap() >= 1);
+            assert!(snapshot["loadAverage"]["issue"].is_null());
+        }
+        "unavailable" => assert_eq!(snapshot["loadAverage"]["issue"]["source"], "loadAverage"),
+        other => panic!("unexpected loadAverage state {other}"),
+    }
+    match snapshot["storage"]["status"].as_str().unwrap() {
+        "ready" => {
+            let mounts = snapshot["storage"]["mounts"].as_array().unwrap();
+            assert!(!mounts.is_empty());
+            assert_eq!(mounts[0]["id"], "root");
+            assert_eq!(mounts[0]["mountPoint"], "/");
+            for mount in mounts {
+                let mp = mount["mountPoint"].as_str().unwrap();
+                assert!(matches!(mp, "/" | "/home"), "unexpected mountPoint {mp}");
+            }
+        }
+        "unavailable" => assert_eq!(snapshot["storage"]["issue"]["source"], "storage"),
+        other => panic!("unexpected storage state {other}"),
+    }
+    match snapshot["diskIo"]["status"].as_str().unwrap() {
+        "initializing" => {
+            assert!(snapshot["diskIo"]["readBytesPerSec"].is_null());
+            assert!(snapshot["diskIo"]["writeBytesPerSec"].is_null());
+            assert!(snapshot["diskIo"]["deviceCount"].as_u64().unwrap() >= 1);
+            assert!(snapshot["diskIo"]["issue"].is_null());
+        }
+        "unavailable" => assert_eq!(snapshot["diskIo"]["issue"]["source"], "diskIo"),
+        other => panic!("unexpected first diskIo state {other}"),
+    }
+    match snapshot["network"]["status"].as_str().unwrap() {
+        "initializing" => {
+            assert!(snapshot["network"]["rxBytesPerSec"].is_null());
+            assert!(snapshot["network"]["txBytesPerSec"].is_null());
+            assert!(snapshot["network"]["totalRxBytes"].is_u64());
+            assert!(snapshot["network"]["totalTxBytes"].is_u64());
+            assert!(snapshot["network"]["interfaceCount"].is_u64());
+            assert!(snapshot["network"]["issue"].is_null());
+        }
+        "unavailable" => assert_eq!(snapshot["network"]["issue"]["source"], "network"),
+        other => panic!("unexpected first network state {other}"),
+    }
+    match snapshot["thermals"]["status"].as_str().unwrap() {
+        "ready" => {
+            let sensors = snapshot["thermals"]["sensors"].as_array().unwrap();
+            assert!(!sensors.is_empty());
+            for sensor in sensors {
+                assert!(sensor["celsius"].as_f64().unwrap() > 0.0);
+            }
+            assert!(snapshot["thermals"]["issue"].is_null());
+        }
+        "unavailable" => assert_eq!(snapshot["thermals"]["issue"]["source"], "thermals"),
+        other => panic!("unexpected thermals state {other}"),
+    }
+    assert_eq!(snapshot.as_object().unwrap().len(), 9);
 }
 
 #[test]
@@ -604,15 +679,30 @@ fn reverify_ipc_rejects_ineligible_and_replaced_records_before_gtk() {
     let app = app(&temporary);
     let folder = temporary.path().join("reverify-proj");
     std::fs::create_dir(&folder).unwrap();
-    let repository =
-        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
     let (_, project) = block_on(repository.projects().register(folder.clone())).unwrap();
     let project_id = serde_json::to_value(project).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
+    let pool = repository.pool().clone();
     assert!(app.manage(Ok::<_, SettingsError>(repository)));
     let main = app.get_webview_window("main").unwrap();
+
+    // Before ServiceSupervisor is registered, reverify_project reports retryable UNAVAILABLE.
+    let pending_sup = invoke(
+        &main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    )
+    .unwrap_err();
+    assert_eq!(pending_sup["code"], "UNAVAILABLE");
+    assert_eq!(pending_sup["retryable"], true);
+
+    let supervisor = block_on(ServiceSupervisor::open(&app_data, pool));
+    assert!(app.manage(supervisor));
 
     // Available project is rejected before opening GTK picker.
     let available_reverify = invoke(
@@ -829,9 +919,27 @@ fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
             }),
         ),
         (
+            "update_service_definition",
+            json!({
+                "serviceId": uuid::Uuid::nil(),
+                "name": "Blocked",
+                "executable": "/bin/sh",
+                "args": [],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null
+            }),
+        ),
+        (
+            "approve_service_definition",
+            json!({"serviceId": uuid::Uuid::nil()}),
+        ),
+        (
             "delete_service_definition",
             json!({"serviceId": uuid::Uuid::nil()}),
         ),
+        ("reverify_project", json!({"projectId": uuid::Uuid::nil()})),
         ("remove_project", json!({"projectId": uuid::Uuid::nil()})),
     ] {
         assert_eq!(
@@ -840,4 +948,222 @@ fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
             "second instance allowed {cmd}"
         );
     }
+}
+
+#[test]
+fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use devos::repositories::services::{ServiceDefinitionInput, ServiceMutationResult};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let owner_app = app(&temporary);
+    let project_dir = temporary.path().join("f05-proj");
+    std::fs::create_dir(&project_dir).unwrap();
+    let sleep_bin = temporary.path().join("hold-service.sh");
+    std::fs::write(&sleep_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&sleep_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let (_, project) = block_on(repository.projects().register(project_dir)).unwrap();
+    let project_id = serde_json::to_value(project).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let project_uuid = uuid::Uuid::parse_str(&project_id).unwrap();
+
+    let ServiceMutationResult::Saved { definition, .. } =
+        block_on(repository.services().create_with_approval(
+            ServiceDefinitionInput {
+                project_id: project_uuid,
+                name: "Web".into(),
+                executable: sleep_bin.to_str().unwrap().to_owned(),
+                args: Vec::new(),
+                relative_cwd: String::new(),
+                health_url: None,
+                manifest_source: None,
+                manifest_script_name: None,
+                converted_from_script: None,
+            },
+            async |_| Ok(true),
+        ))
+        .unwrap()
+    else {
+        panic!("expected saved service definition");
+    };
+    let service_id = definition.id;
+    let service_uuid = uuid::Uuid::parse_str(&service_id).unwrap();
+
+    let supervisor = block_on(ServiceSupervisor::open_with_shim_executable(
+        &app_data,
+        repository.pool().clone(),
+        PathBuf::from(env!("CARGO_BIN_EXE_devos")),
+    ));
+    assert!(supervisor.is_available());
+    let supervisor_handle = supervisor.clone();
+    assert!(owner_app.manage(supervisor));
+    assert!(owner_app.manage(Ok::<_, SettingsError>(repository)));
+    let main = owner_app.get_webview_window("main").unwrap();
+
+    // 1. Start the service so an active run exists.
+    let started = invoke(
+        &main,
+        "start_service",
+        APP_ORIGIN,
+        json!({"serviceId": service_id}),
+    )
+    .unwrap();
+    let run_id = started["runId"].as_str().unwrap().to_owned();
+
+    // While running: both name-only update_service_definition and approve_service_definition
+    // must be rejected with SERVICE_RUNNING before inspecting or mutating the definition.
+    let rename_while_running = invoke(
+        &main,
+        "update_service_definition",
+        APP_ORIGIN,
+        json!({
+            "serviceId": service_id,
+            "name": "RenamedWhileRunning",
+            "executable": sleep_bin.to_str().unwrap(),
+            "args": [],
+            "relativeCwd": "",
+            "healthUrl": null,
+            "manifestSource": null,
+            "manifestScriptName": null
+        }),
+    );
+    // Temporarily drop +x on sleep_bin so an unguarded approve_service_definition fails at
+    // ensure_approvable_snapshot (EXECUTABLE_NOT_FOUND) before MockRuntime::run_on_main_thread.
+    std::fs::set_permissions(&sleep_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let approve_while_running = invoke(
+        &main,
+        "approve_service_definition",
+        APP_ORIGIN,
+        json!({"serviceId": service_id}),
+    );
+    std::fs::set_permissions(&sleep_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Always stop the active run before asserting so no child process is left behind on test failure.
+    let stopped = invoke(&main, "stop_service", APP_ORIGIN, json!({"runId": run_id})).unwrap();
+    assert!(matches!(
+        stopped["state"].as_str(),
+        Some("stopping" | "exited")
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while supervisor_handle.has_active_runs() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!supervisor_handle.has_active_runs());
+
+    // 2. Non-owner second instance sharing app_data must reject reverify_project,
+    // update_service_definition, and approve_service_definition with UNAVAILABLE.
+    let second_temp = tempfile::tempdir().unwrap();
+    let second_app = app(&second_temp);
+    let second_repo = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let second_sup = block_on(ServiceSupervisor::open(
+        &app_data,
+        second_repo.pool().clone(),
+    ));
+    assert!(!second_sup.is_available());
+    assert!(second_app.manage(second_sup));
+    assert!(second_app.manage(Ok::<_, SettingsError>(second_repo)));
+    let second_main = second_app.get_webview_window("main").unwrap();
+    let second_reverify = invoke(
+        &second_main,
+        "reverify_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    );
+
+    // 3. Per-service and per-project lock serialization on the owner instance.
+    let svc_guard =
+        block_on(supervisor_handle.acquire_service_mutation_guard(service_uuid)).unwrap();
+    let rename_finished_early = AtomicBool::new(false);
+    let rename_after_unlock = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let res = invoke(
+                &main,
+                "update_service_definition",
+                APP_ORIGIN,
+                json!({
+                    "serviceId": service_id,
+                    "name": "WebRenamed",
+                    "executable": sleep_bin.to_str().unwrap(),
+                    "args": [],
+                    "relativeCwd": "",
+                    "healthUrl": null,
+                    "manifestSource": null,
+                    "manifestScriptName": null
+                }),
+            );
+            rename_finished_early.store(true, Ordering::SeqCst);
+            res
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let finished_while_locked = rename_finished_early.load(Ordering::SeqCst);
+        drop(svc_guard);
+        (finished_while_locked, handle.join().unwrap())
+    });
+
+    let proj_guard =
+        block_on(supervisor_handle.acquire_project_mutation_guard(project_uuid)).unwrap();
+    let reverify_finished_early = AtomicBool::new(false);
+    let reverify_after_unlock = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let res = invoke(
+                &main,
+                "reverify_project",
+                APP_ORIGIN,
+                json!({"projectId": project_id}),
+            );
+            reverify_finished_early.store(true, Ordering::SeqCst);
+            res
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let finished_while_locked = reverify_finished_early.load(Ordering::SeqCst);
+        drop(proj_guard);
+        (finished_while_locked, handle.join().unwrap())
+    });
+
+    let rename_code = rename_while_running
+        .as_ref()
+        .err()
+        .and_then(|e| e["code"].as_str());
+    let approve_code = approve_while_running
+        .as_ref()
+        .err()
+        .and_then(|e| e["code"].as_str());
+    let second_reverify_code = second_reverify
+        .as_ref()
+        .err()
+        .and_then(|e| e["code"].as_str());
+
+    assert_eq!(
+        (
+            rename_code,
+            approve_code,
+            second_reverify_code,
+            rename_after_unlock.0,
+            reverify_after_unlock.0,
+        ),
+        (
+            Some("SERVICE_RUNNING"),
+            Some("SERVICE_RUNNING"),
+            Some("UNAVAILABLE"),
+            false,
+            false,
+        ),
+        "rename_while_running={rename_while_running:?}, approve_while_running={approve_while_running:?}, second_reverify={second_reverify:?}"
+    );
+    assert_eq!(rename_after_unlock.1.unwrap()["outcome"], "saved");
+    assert_eq!(
+        reverify_after_unlock.1.unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
 }
