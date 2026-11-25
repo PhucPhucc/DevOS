@@ -4,17 +4,17 @@ mod tests;
 mod unix_http;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::repositories::projects::Project;
+use crate::{repositories::projects::Project, services::logs::redact_log_line};
 
 use self::{
     sanitize::{
@@ -23,13 +23,15 @@ use self::{
         sanitize_docker_timestamp, sanitize_optional_display, validate_container_id,
     },
     unix_http::{
-        MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES, ProbeError, SocketScope, VerifiedSocket,
-        default_deadline, get_json_bytes, resolve_docker_socket,
+        MAX_ACTION_ERROR_BYTES, MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES, ProbeError,
+        SocketScope, VerifiedSocket, action_deadline, default_deadline, get_json_bytes, post_empty,
+        resolve_docker_socket,
     },
 };
 
 const COALESCE_FOR: Duration = Duration::from_secs(1);
 const GATE_WAIT: Duration = Duration::from_millis(150);
+const ACTION_GATE_WAIT: Duration = Duration::from_millis(500);
 const MAX_CONTAINERS: usize = 512;
 const MAX_IMAGES: usize = 512;
 const MAX_NETWORKS: usize = 256;
@@ -48,6 +50,13 @@ pub(crate) trait DockerSource: Send + Sync {
         max_body_bytes: usize,
         deadline: Instant,
     ) -> BoxFuture<'a, Result<Vec<u8>, ProbeError>>;
+    fn post_action<'a>(
+        &'a self,
+        socket: &'a VerifiedSocket,
+        request_path: &'a str,
+        max_body_bytes: usize,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<(u16, Vec<u8>), ProbeError>>;
 }
 
 struct UnixDockerSource;
@@ -70,6 +79,16 @@ impl DockerSource for UnixDockerSource {
             max_body_bytes,
             deadline,
         ))
+    }
+
+    fn post_action<'a>(
+        &'a self,
+        socket: &'a VerifiedSocket,
+        request_path: &'a str,
+        max_body_bytes: usize,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<(u16, Vec<u8>), ProbeError>> {
+        Box::pin(post_empty(socket, request_path, max_body_bytes, deadline))
     }
 }
 
@@ -362,6 +381,84 @@ pub enum ContainerDetailError {
     Unavailable(String),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ContainerAction {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+
+    pub fn title_label(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Stop => "Stop",
+            Self::Restart => "Restart",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum ContainerActionResult {
+    Completed { detail: Box<ContainerDetail> },
+    AlreadyInState { detail: Box<ContainerDetail> },
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedContainerAction {
+    pub full_id: String,
+    pub short_id: String,
+    pub name: String,
+    pub image: String,
+    pub raw_image_id: Option<String>,
+    pub raw_created: Option<String>,
+    pub state: ContainerState,
+    pub compose: Option<ComposeMetadata>,
+    pub action: ContainerAction,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrepareActionOutcome {
+    AlreadyInState(Box<ContainerDetail>),
+    NeedsConfirmation(Box<PreparedContainerAction>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContainerActionError {
+    InvalidId,
+    PermissionDenied,
+    Timeout,
+    NotFound,
+    ActionInProgress,
+    IdentityChanged,
+    InvalidState(String),
+    Failed(String),
+    Unavailable(String),
+}
+
+struct InFlightActionGuard<'a> {
+    set: &'a StdMutex<HashSet<String>>,
+    full_id: String,
+}
+
+impl Drop for InFlightActionGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.full_id);
+    }
+}
+
 struct CachedInventory {
     at: Instant,
     projects_fingerprint: Vec<(String, String, bool)>,
@@ -370,6 +467,8 @@ struct CachedInventory {
 
 pub(crate) struct Containers {
     gate: Arc<Semaphore>,
+    action_gate: Arc<Semaphore>,
+    in_flight_actions: StdMutex<HashSet<String>>,
     source: Arc<dyn DockerSource>,
     cache: Mutex<Option<CachedInventory>>,
 }
@@ -384,6 +483,8 @@ impl Containers {
     pub(crate) fn with_source(source: Arc<dyn DockerSource>) -> Self {
         Self {
             gate: Arc::new(Semaphore::new(1)),
+            action_gate: Arc::new(Semaphore::new(2)),
+            in_flight_actions: StdMutex::new(HashSet::new()),
             source,
             cache: Mutex::new(None),
         }
@@ -499,6 +600,230 @@ impl Containers {
                 "Docker returned malformed container inspect data.".to_owned(),
             )
         })
+    }
+
+    pub async fn prepare_action(
+        &self,
+        raw_id: &str,
+        action: ContainerAction,
+        projects: &[Project],
+    ) -> Result<PrepareActionOutcome, ContainerActionError> {
+        let Some(container_id) = validate_container_id(raw_id) else {
+            return Err(ContainerActionError::InvalidId);
+        };
+
+        {
+            let guard = self
+                .in_flight_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .iter()
+                .any(|active_id| active_id.starts_with(&container_id))
+            {
+                return Err(ContainerActionError::ActionInProgress);
+            }
+        }
+
+        let socket = self
+            .source
+            .resolve_socket()
+            .map_err(map_action_probe_error)?;
+        let deadline = default_deadline();
+        let version_bytes = self
+            .source
+            .get_json(&socket, "/version", MAX_VERSION_OR_DETAIL_BYTES, deadline)
+            .await
+            .map_err(map_action_probe_error)?;
+        let negotiated = parse_and_negotiate_version(&version_bytes)
+            .map_err(ContainerActionError::Unavailable)?;
+
+        let path = format!("/{}/containers/{container_id}/json", negotiated.api_prefix);
+        let detail_bytes = self
+            .source
+            .get_json(&socket, &path, MAX_VERSION_OR_DETAIL_BYTES, deadline)
+            .await
+            .map_err(map_action_probe_error)?;
+        let (detail, raw_image_id, raw_created) =
+            parse_container_inspect_parts(&detail_bytes, projects).ok_or_else(|| {
+                ContainerActionError::Unavailable(
+                    "Docker returned malformed container inspect data.".to_owned(),
+                )
+            })?;
+
+        if let Some(outcome) = evaluate_action_eligibility(&detail, action)? {
+            return Ok(outcome);
+        }
+
+        Ok(PrepareActionOutcome::NeedsConfirmation(Box::new(
+            PreparedContainerAction {
+                full_id: detail.id,
+                short_id: detail.short_id,
+                name: detail.name,
+                image: detail.image,
+                raw_image_id,
+                raw_created,
+                state: detail.state,
+                compose: detail.compose,
+                action,
+            },
+        )))
+    }
+
+    pub async fn commit_action(
+        &self,
+        prepared: &PreparedContainerAction,
+        projects: &[Project],
+    ) -> Result<ContainerActionResult, ContainerActionError> {
+        {
+            let mut guard = self
+                .in_flight_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(prepared.full_id.clone()) {
+                return Err(ContainerActionError::ActionInProgress);
+            }
+        }
+        let _in_flight = InFlightActionGuard {
+            set: &self.in_flight_actions,
+            full_id: prepared.full_id.clone(),
+        };
+
+        let Ok(_permit) =
+            tokio::time::timeout(ACTION_GATE_WAIT, self.action_gate.clone().acquire_owned()).await
+        else {
+            return Err(ContainerActionError::Timeout);
+        };
+
+        let socket = self
+            .source
+            .resolve_socket()
+            .map_err(map_action_probe_error)?;
+        let inspect_deadline = default_deadline();
+        let version_bytes = self
+            .source
+            .get_json(
+                &socket,
+                "/version",
+                MAX_VERSION_OR_DETAIL_BYTES,
+                inspect_deadline,
+            )
+            .await
+            .map_err(map_action_probe_error)?;
+        let negotiated = parse_and_negotiate_version(&version_bytes)
+            .map_err(ContainerActionError::Unavailable)?;
+
+        let inspect_path = format!(
+            "/{}/containers/{}/json",
+            negotiated.api_prefix, prepared.full_id
+        );
+        let pre_bytes = self
+            .source
+            .get_json(
+                &socket,
+                &inspect_path,
+                MAX_VERSION_OR_DETAIL_BYTES,
+                inspect_deadline,
+            )
+            .await
+            .map_err(map_action_probe_error)?;
+        let (pre_detail, pre_raw_image_id, pre_raw_created) =
+            parse_container_inspect_parts(&pre_bytes, projects).ok_or_else(|| {
+                ContainerActionError::Unavailable(
+                    "Docker returned malformed container inspect data.".to_owned(),
+                )
+            })?;
+
+        if pre_detail.id != prepared.full_id
+            || pre_raw_image_id != prepared.raw_image_id
+            || pre_raw_created != prepared.raw_created
+        {
+            return Err(ContainerActionError::IdentityChanged);
+        }
+
+        if let Some(PrepareActionOutcome::AlreadyInState(detail)) =
+            evaluate_action_eligibility(&pre_detail, prepared.action)?
+        {
+            return Ok(ContainerActionResult::AlreadyInState { detail });
+        }
+
+        let action_path = match prepared.action {
+            ContainerAction::Start => {
+                format!(
+                    "/{}/containers/{}/start",
+                    negotiated.api_prefix, prepared.full_id
+                )
+            }
+            ContainerAction::Stop => format!(
+                "/{}/containers/{}/stop?t=10",
+                negotiated.api_prefix, prepared.full_id
+            ),
+            ContainerAction::Restart => format!(
+                "/{}/containers/{}/restart?t=10",
+                negotiated.api_prefix, prepared.full_id
+            ),
+        };
+
+        let (status, body) = self
+            .source
+            .post_action(
+                &socket,
+                &action_path,
+                MAX_ACTION_ERROR_BYTES,
+                action_deadline(),
+            )
+            .await
+            .map_err(map_action_probe_error)?;
+
+        self.clear_cache().await;
+
+        match status {
+            200 | 204 => {
+                let post_bytes = self
+                    .source
+                    .get_json(
+                        &socket,
+                        &inspect_path,
+                        MAX_VERSION_OR_DETAIL_BYTES,
+                        default_deadline(),
+                    )
+                    .await
+                    .map_err(map_action_probe_error)?;
+                let detail = parse_container_detail(&post_bytes, projects).ok_or_else(|| {
+                    ContainerActionError::Unavailable(
+                        "Docker returned malformed container inspect data.".to_owned(),
+                    )
+                })?;
+                Ok(ContainerActionResult::Completed {
+                    detail: Box::new(detail),
+                })
+            }
+            304 => {
+                let post_bytes = self
+                    .source
+                    .get_json(
+                        &socket,
+                        &inspect_path,
+                        MAX_VERSION_OR_DETAIL_BYTES,
+                        default_deadline(),
+                    )
+                    .await
+                    .map_err(map_action_probe_error)?;
+                let detail = parse_container_detail(&post_bytes, projects).ok_or_else(|| {
+                    ContainerActionError::Unavailable(
+                        "Docker returned malformed container inspect data.".to_owned(),
+                    )
+                })?;
+                Ok(ContainerActionResult::AlreadyInState {
+                    detail: Box::new(detail),
+                })
+            }
+            other => Err(ContainerActionError::Failed(extract_docker_error_message(
+                &body,
+                other,
+                prepared.action,
+            ))),
+        }
     }
 
     async fn collect_inventory(&self, projects: &[Project]) -> ContainerInventorySnapshot {
@@ -815,6 +1140,83 @@ fn map_detail_error(error: ProbeError) -> ContainerDetailError {
             ContainerDetailError::Unavailable(format!("Docker Engine returned HTTP {code}."))
         }
     }
+}
+
+fn map_action_probe_error(error: ProbeError) -> ContainerActionError {
+    match error {
+        ProbeError::PermissionDenied => ContainerActionError::PermissionDenied,
+        ProbeError::Timeout => ContainerActionError::Timeout,
+        ProbeError::NotFound => ContainerActionError::NotFound,
+        ProbeError::SocketMissing => {
+            ContainerActionError::Unavailable("Docker Engine socket was not found.".to_owned())
+        }
+        ProbeError::DaemonUnavailable => {
+            ContainerActionError::Unavailable("Docker Engine daemon is not responding.".to_owned())
+        }
+        ProbeError::UnsupportedSocket(msg) | ProbeError::ProtocolError(msg) => {
+            ContainerActionError::Unavailable(msg)
+        }
+        ProbeError::HttpStatus(code) => {
+            ContainerActionError::Unavailable(format!("Docker Engine returned HTTP {code}."))
+        }
+    }
+}
+
+fn evaluate_action_eligibility(
+    detail: &ContainerDetail,
+    action: ContainerAction,
+) -> Result<Option<PrepareActionOutcome>, ContainerActionError> {
+    if matches!(
+        detail.state,
+        ContainerState::Removing | ContainerState::Dead
+    ) {
+        return Err(ContainerActionError::InvalidState(
+            "This container cannot run lifecycle actions in its current state.".to_owned(),
+        ));
+    }
+    if action == ContainerAction::Start && detail.state == ContainerState::Running {
+        return Ok(Some(PrepareActionOutcome::AlreadyInState(Box::new(
+            detail.clone(),
+        ))));
+    }
+    if action == ContainerAction::Stop
+        && matches!(
+            detail.state,
+            ContainerState::Exited | ContainerState::Created
+        )
+    {
+        return Ok(Some(PrepareActionOutcome::AlreadyInState(Box::new(
+            detail.clone(),
+        ))));
+    }
+    Ok(None)
+}
+
+#[derive(Deserialize)]
+struct DockerErrorPayload {
+    message: Option<String>,
+}
+
+fn extract_docker_error_message(body: &[u8], status: u16, action: ContainerAction) -> String {
+    if let Ok(payload) = serde_json::from_slice::<DockerErrorPayload>(body)
+        && let Some(raw) = payload.message
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let (redacted, _) = redact_log_line(trimmed, &mut false);
+            let sanitized = sanitize_display_text(&redacted, 180);
+            if !sanitized.contains("/home/")
+                && !sanitized.contains("/run/")
+                && !sanitized.contains("/var/")
+            {
+                return format!("Docker could not {} container: {sanitized}", action.verb());
+            }
+        }
+    }
+    format!(
+        "Docker Engine rejected the container {} request (HTTP {status}).",
+        action.verb()
+    )
 }
 
 #[derive(Deserialize)]
@@ -1398,7 +1800,16 @@ struct DockerInspectEndpoint {
 }
 
 fn parse_container_detail(bytes: &[u8], projects: &[Project]) -> Option<ContainerDetail> {
+    parse_container_inspect_parts(bytes, projects).map(|(detail, _, _)| detail)
+}
+
+fn parse_container_inspect_parts(
+    bytes: &[u8],
+    projects: &[Project],
+) -> Option<(ContainerDetail, Option<String>, Option<String>)> {
     let raw: DockerContainerInspect = serde_json::from_slice(bytes).ok()?;
+    let raw_image_id = raw.image.clone();
+    let raw_created = raw.created.clone();
     let id = validate_container_id(&raw.id)?;
     let short_id = short_hex_id(&id);
     let name = raw
@@ -1549,30 +1960,37 @@ fn parse_container_detail(bytes: &[u8], projects: &[Project]) -> Option<Containe
         })
         .collect();
 
-    Some(ContainerDetail {
-        sampled_at: now_rfc3339(),
-        id,
-        short_id,
-        name,
-        image,
-        image_id,
-        state,
-        status_text,
-        health,
-        exit_code: state_obj.and_then(|s| s.exit_code),
-        error_message: state_obj.and_then(|s| sanitize_optional_display(s.error.as_deref(), 256)),
-        created_at: sanitize_docker_timestamp(raw.created.as_deref()),
-        started_at: sanitize_docker_timestamp(state_obj.and_then(|s| s.started_at.as_deref())),
-        finished_at: sanitize_docker_timestamp(state_obj.and_then(|s| s.finished_at.as_deref())),
-        command,
-        working_dir,
-        restart_policy,
-        restart_max_retries,
-        network_mode,
-        ports: ports_set.into_iter().collect(),
-        networks,
-        mounts,
-        env_preview,
-        compose,
-    })
+    Some((
+        ContainerDetail {
+            sampled_at: now_rfc3339(),
+            id,
+            short_id,
+            name,
+            image,
+            image_id,
+            state,
+            status_text,
+            health,
+            exit_code: state_obj.and_then(|s| s.exit_code),
+            error_message: state_obj
+                .and_then(|s| sanitize_optional_display(s.error.as_deref(), 256)),
+            created_at: sanitize_docker_timestamp(raw.created.as_deref()),
+            started_at: sanitize_docker_timestamp(state_obj.and_then(|s| s.started_at.as_deref())),
+            finished_at: sanitize_docker_timestamp(
+                state_obj.and_then(|s| s.finished_at.as_deref()),
+            ),
+            command,
+            working_dir,
+            restart_policy,
+            restart_max_retries,
+            network_mode,
+            ports: ports_set.into_iter().collect(),
+            networks,
+            mounts,
+            env_preview,
+            compose,
+        },
+        raw_image_id,
+        raw_created,
+    ))
 }

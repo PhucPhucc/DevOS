@@ -16,14 +16,16 @@ use tokio::{
 };
 
 use super::{
-    AdapterStatus, BoxFuture, ContainerDetailError, ContainerHealthStatus, ContainerIssueCode,
-    ContainerIssueSource, ContainerMountKind, ContainerState, Containers, DockerSource,
-    PortBindScope, PortProtocol,
+    AdapterStatus, BoxFuture, ContainerAction, ContainerActionError, ContainerActionResult,
+    ContainerDetailError, ContainerHealthStatus, ContainerIssueCode, ContainerIssueSource,
+    ContainerMountKind, ContainerState, Containers, DockerSource, PortBindScope, PortProtocol,
+    PrepareActionOutcome,
     sanitize::{
         build_env_preview, sanitize_command_string, sanitize_command_tokens, validate_container_id,
     },
     unix_http::{
-        ProbeError, SocketScope, VerifiedSocket, get_json_bytes, resolve_docker_socket_with,
+        ProbeError, SocketScope, VerifiedSocket, get_json_bytes, post_empty,
+        resolve_docker_socket_with,
     },
 };
 use crate::repositories::settings::SettingsRepository;
@@ -63,6 +65,16 @@ impl DockerSource for TempSocketSource {
             max_body_bytes,
             deadline,
         ))
+    }
+
+    fn post_action<'a>(
+        &'a self,
+        socket: &'a VerifiedSocket,
+        request_path: &'a str,
+        max_body_bytes: usize,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<(u16, Vec<u8>), ProbeError>> {
+        Box::pin(post_empty(socket, request_path, max_body_bytes, deadline))
     }
 }
 
@@ -581,4 +593,215 @@ fn unavailable_projects_and_sanitizers_protect_paths_and_secrets() {
     ]);
     assert_eq!(env.visible_names, vec!["PORT"]);
     assert_eq!(env.redacted_count, 2);
+}
+
+#[test]
+fn lifecycle_actions_handle_204_304_identity_change_sanitized_errors_and_nonblocking_inventory() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+
+        let id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let state_mode = Arc::new(AtomicUsize::new(0));
+        // 0 = exited, 1 = running, 2 = replaced image/created, 3 = conflict 409 with path/secret, 4 = 304 not modified
+        let state_clone = state_mode.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = state_clone.clone();
+                tokio::spawn(async move {
+                    let req_path = read_request_line(&mut stream).await;
+                    let cur = mode.load(Ordering::SeqCst);
+                    if req_path == "/version" {
+                        let _ = stream
+                            .write_all(&http_ok_json(
+                                &json!({
+                                    "Version": "28.1.0",
+                                    "ApiVersion": "1.47",
+                                    "Platform": { "Name": "Docker Engine" }
+                                })
+                                .to_string(),
+                                false,
+                            ))
+                            .await;
+                    } else if matches!(
+                        req_path.as_str(),
+                        "/v1.47/containers/json?all=1" | "/v1.47/images/json" | "/v1.47/networks"
+                    ) {
+                        let _ = stream.write_all(&http_ok_json("[]", false)).await;
+                    } else if req_path == "/v1.47/volumes" {
+                        let _ = stream.write_all(&http_ok_json(r#"{"Volumes":[]}"#, false)).await;
+                    } else if req_path == format!("/v1.47/containers/{id}/json") {
+                        let (status, image_id, created) = match cur {
+                            0 => ("exited", "sha256:aaa", "2026-11-25T10:00:00Z"),
+                            1 | 3 | 4 => ("running", "sha256:aaa", "2026-11-25T10:00:00Z"),
+                            2 => ("exited", "sha256:bbb", "2026-11-26T00:00:00Z"),
+                            _ => ("dead", "sha256:aaa", "2026-11-25T10:00:00Z"),
+                        };
+                        let body = json!({
+                            "Id": id,
+                            "Name": "/api-svc",
+                            "Created": created,
+                            "Image": image_id,
+                            "State": { "Status": status, "ExitCode": 0 },
+                            "Config": { "Image": "node:22", "Cmd": ["node"] }
+                        })
+                        .to_string();
+                        let _ = stream.write_all(&http_ok_json(&body, false)).await;
+                    } else if req_path == format!("/v1.47/containers/{id}/start") {
+                        mode.store(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if req_path == format!("/v1.47/containers/{id}/stop?t=10") {
+                        if cur == 3 {
+                            let err = json!({
+                                "message": "cannot stop /home/secret/path Bearer tok_123"
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{err}",
+                                err.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else if cur == 4 {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            // Sleep briefly so test can verify inventory stays non-blocking during stop
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            mode.store(0, Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if req_path == format!("/v1.47/containers/{id}/restart?t=10") {
+                        mode.store(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let containers = Arc::new(Containers::with_source(Arc::new(TempSocketSource {
+            socket_path: sock_path,
+            scope: SocketScope::System,
+            uid,
+        })));
+
+        // Start from exited -> 204 Completed -> running
+        let prepared = match containers
+            .prepare_action(id, ContainerAction::Start, &[])
+            .await
+            .unwrap()
+        {
+            PrepareActionOutcome::NeedsConfirmation(p) => p,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        let started = containers.commit_action(&prepared, &[]).await.unwrap();
+        assert!(matches!(
+            started,
+            ContainerActionResult::Completed { ref detail } if detail.state == ContainerState::Running
+        ));
+
+        // Already running -> AlreadyInState without dialog
+        let already = containers
+            .prepare_action(id, ContainerAction::Start, &[])
+            .await
+            .unwrap();
+        assert!(matches!(already, PrepareActionOutcome::AlreadyInState(_)));
+
+        // Stop while sleeping 250ms does NOT block concurrent inventory()
+        let stop_prep = match containers
+            .prepare_action(id, ContainerAction::Stop, &[])
+            .await
+            .unwrap()
+        {
+            PrepareActionOutcome::NeedsConfirmation(p) => p,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        let c_stop = containers.clone();
+        let stop_handle = tokio::spawn(async move { c_stop.commit_action(&stop_prep, &[]).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let t0 = Instant::now();
+        let inv = containers.inventory(&[]).await;
+        assert_eq!(inv.adapter_status, AdapterStatus::Available);
+        assert!(t0.elapsed() < Duration::from_millis(150));
+        let stopped = stop_handle.await.unwrap().unwrap();
+        assert!(matches!(
+            stopped,
+            ContainerActionResult::Completed { ref detail } if detail.state == ContainerState::Exited
+        ));
+
+        // Container identity changed between prepare and commit -> IdentityChanged
+        let prep_before_replace = match containers
+            .prepare_action(id, ContainerAction::Start, &[])
+            .await
+            .unwrap()
+        {
+            PrepareActionOutcome::NeedsConfirmation(p) => p,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        state_mode.store(2, Ordering::SeqCst);
+        assert_eq!(
+            containers
+                .commit_action(&prep_before_replace, &[])
+                .await
+                .unwrap_err(),
+            ContainerActionError::IdentityChanged
+        );
+
+        // 304 Not Modified -> AlreadyInState
+        state_mode.store(1, Ordering::SeqCst);
+        let stop_304 = match containers
+            .prepare_action(id, ContainerAction::Stop, &[])
+            .await
+            .unwrap()
+        {
+            PrepareActionOutcome::NeedsConfirmation(p) => p,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        state_mode.store(4, Ordering::SeqCst);
+        let res_304 = containers.commit_action(&stop_304, &[]).await.unwrap();
+        assert!(matches!(res_304, ContainerActionResult::AlreadyInState { .. }));
+
+        // 409 error sanitizes paths/secrets cleanly
+        state_mode.store(1, Ordering::SeqCst);
+        let stop_err_prep = match containers
+            .prepare_action(id, ContainerAction::Stop, &[])
+            .await
+            .unwrap()
+        {
+            PrepareActionOutcome::NeedsConfirmation(p) => p,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        state_mode.store(3, Ordering::SeqCst);
+        let err = containers
+            .commit_action(&stop_err_prep, &[])
+            .await
+            .unwrap_err();
+        match err {
+            ContainerActionError::Failed(msg) => {
+                assert!(!msg.contains("/home/secret/path"), "{msg}");
+                assert!(!msg.contains("tok_123"), "{msg}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        server.abort();
+    });
 }

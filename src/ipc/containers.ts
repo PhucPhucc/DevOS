@@ -152,6 +152,13 @@ export type ContainerDetail = {
   compose: ComposeMetadata | null;
 };
 
+export type ContainerAction = 'start' | 'stop' | 'restart';
+
+export type ContainerActionResult =
+  | { outcome: 'completed'; detail: ContainerDetail }
+  | { outcome: 'alreadyInState'; detail: ContainerDetail }
+  | { outcome: 'cancelled' };
+
 export async function listContainers(): Promise<ContainerInventorySnapshot> {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
     throw { code: 'UNAVAILABLE', message: 'Container monitoring paused.', retryable: true } satisfies IpcError;
@@ -168,5 +175,16 @@ export async function getContainerDetails(containerId: string): Promise<Containe
     return await invoke<ContainerDetail>('get_container_details', { containerId });
   } catch (error) {
     throw normalizeIpcError(error, 'DevOS could not complete the container request.');
+  }
+}
+
+export async function containerAction(
+  containerId: string,
+  action: ContainerAction,
+): Promise<ContainerActionResult> {
+  try {
+    return await invoke<ContainerActionResult>('container_action', { containerId, action });
+  } catch (error) {
+    throw normalizeIpcError(error, 'DevOS could not complete the container action.');
   }
 }

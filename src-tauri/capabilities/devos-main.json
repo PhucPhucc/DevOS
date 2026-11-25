@@ -33,6 +33,7 @@
     "allow-list-service-runs",
     "allow-get-service-run-logs",
     "allow-list-containers",
-    "allow-get-container-details"
+    "allow-get-container-details",
+    "allow-container-action"
   ]
 }

@@ -210,6 +210,10 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
             "get_container_details",
             json!({"containerId": "abcdef012345"}),
         ),
+        (
+            "container_action",
+            json!({"containerId": "abcdef012345", "action": "start"}),
+        ),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -1272,4 +1276,54 @@ fn containers_ipc_defaults_disabled_and_validates_requests() {
     )
     .unwrap_err();
     assert_eq!(invalid_id["code"], "INVALID_INPUT");
+
+    // container_action validation: extra fields, invalid action, disabled check, invalid ID
+    assert_eq!(
+        invoke(
+            &main,
+            "container_action",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "action": "prune"})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "container_action",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "action": "start", "extra": true})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "container_action",
+            APP_ORIGIN,
+            json!({"containerId": "../version", "action": "start"})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+
+    invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"dockerEnabled": false}),
+    )
+    .unwrap();
+    assert_eq!(
+        invoke(
+            &main,
+            "container_action",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "action": "start"})
+        )
+        .unwrap_err()["code"],
+        "DOCKER_DISABLED"
+    );
 }

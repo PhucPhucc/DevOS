@@ -17,7 +17,10 @@ import {
   emptyContainerFeed,
   type ContainerFeed,
 } from '../src/features/containers/container-monitor';
-import { ContainersScreen } from '../src/features/containers/containers-page';
+import {
+  ContainersScreen,
+  formatContainerActionFeedback,
+} from '../src/features/containers/containers-page';
 import type { ContainerDetail, ContainerInventorySnapshot } from '../src/ipc/containers';
 import type { Project } from '../src/ipc/workspace';
 
@@ -213,6 +216,36 @@ test('renders Compose groups, linked workspace project, standalone group, and se
   expect(html).toContain('Values are never exposed (2 sensitive variables filtered)');
   expect(html).toContain('NODE_ENV, PORT');
   expect(html).toContain('[REDACTED]');
+  expect(html).toContain('>Stop</button>');
+  expect(html).toContain('>Start</button>');
+  expect(html).toContain('>Restart</span>');
+});
+
+test('renders pending action labels, feedback notices, and outcome copy cleanly', () => {
+  const pendingHtml = render({
+    pendingAction: { containerId: sampleSnapshot.containers[0].id, action: 'stop' },
+  });
+  expect(pendingHtml).toContain('Stopping…');
+
+  const noticeHtml = render({
+    actionNotice: {
+      containerId: sampleSnapshot.containers[0].id,
+      tone: 'error',
+      message: 'The container was replaced before confirmation completed.',
+    },
+  });
+  expect(noticeHtml).toContain('role="alert"');
+  expect(noticeHtml).toContain('The container was replaced before confirmation completed.');
+
+  expect(formatContainerActionFeedback('start', { outcome: 'completed', detail: sampleDetail })).toBe(
+    'Container started.',
+  );
+  expect(formatContainerActionFeedback('stop', { outcome: 'cancelled' })).toBe(
+    'Container action cancelled.',
+  );
+  expect(
+    formatContainerActionFeedback('restart', { outcome: 'alreadyInState', detail: sampleDetail }),
+  ).toBe('Container is already running.');
 });
 
 test('renders distinct socketMissing, permissionDenied, daemonUnavailable, unsupportedApi, and stale states', () => {

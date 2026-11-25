@@ -60,6 +60,7 @@ enum ErrorCode {
     DockerDisabled,
     DockerUnavailable,
     ContainerNotFound,
+    ContainerActionFailed,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,7 +175,8 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             services::list_service_runs,
             services::get_service_run_logs,
             containers::list_containers,
-            containers::get_container_details
+            containers::get_container_details,
+            containers::container_action
         ])
 }
 

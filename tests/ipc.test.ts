@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import {
+  containerAction,
   getContainerDetails,
   listContainers,
+  type ContainerActionResult,
   type ContainerDetail,
   type ContainerInventorySnapshot,
 } from '../src/ipc/containers';
@@ -321,7 +323,7 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
   }
 });
 
-test('normalizeIpcError preserves all 28 declared ErrorCode variants and rejects malformed envelopes', () => {
+test('normalizeIpcError preserves all 29 declared ErrorCode variants and rejects malformed envelopes', () => {
   const allCodes: IpcError['code'][] = [
     'INVALID_INPUT',
     'PERMISSION_DENIED',
@@ -351,6 +353,7 @@ test('normalizeIpcError preserves all 28 declared ErrorCode variants and rejects
     'DOCKER_DISABLED',
     'DOCKER_UNAVAILABLE',
     'CONTAINER_NOT_FOUND',
+    'CONTAINER_ACTION_FAILED',
   ];
 
   for (const code of allCodes) {
@@ -880,6 +883,16 @@ test('containers IPC wrappers cover list_containers and get_container_details an
     expect(await listContainers()).toEqual(snapshot);
     expect(await getContainerDetails(detail.id)).toEqual(detail);
 
+    const actionResult: ContainerActionResult = { outcome: 'completed', detail };
+    mockIPC((cmd, payload) => {
+      if (cmd === 'container_action') {
+        expect(payload).toEqual({ containerId: detail.id, action: 'restart' });
+        return actionResult;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    expect(await containerAction(detail.id, 'restart')).toEqual(actionResult);
+
     mockIPC(() =>
       Promise.reject({
         code: 'CONTAINER_NOT_FOUND',
@@ -888,6 +901,11 @@ test('containers IPC wrappers cover list_containers and get_container_details an
       }),
     );
     await expect(getContainerDetails('000000000000')).rejects.toEqual({
+      code: 'CONTAINER_NOT_FOUND',
+      message: 'The requested container was not found.',
+      retryable: false,
+    });
+    await expect(containerAction('000000000000', 'stop')).rejects.toEqual({
       code: 'CONTAINER_NOT_FOUND',
       message: 'The requested container was not found.',
       retryable: false,

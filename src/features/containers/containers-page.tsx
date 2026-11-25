@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useQuery } from '@tanstack/react-query';
-import { Box, FolderGit2, Layers, Network, HardDrive } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Box, FolderGit2, HardDrive, Layers, Network, Play, RotateCw, Square } from 'lucide-react';
 import { ToolbarSlot } from '../../app/toolbar-context';
 import { CapabilityBanner } from '../../components/ui/capability-banner';
 import {
@@ -16,24 +16,31 @@ import { FilterBar } from '../../components/ui/filter-bar';
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
 import { StatusIndicator } from '../../components/ui/status-indicator';
-import type {
-  AdapterStatus,
-  ContainerDetail,
-  ContainerHealthStatus,
-  ContainerInventorySnapshot,
-  ContainerPortBinding,
-  ContainerState,
-  ContainerSummary,
-  ImageSummary,
-  NetworkSummary,
-  VolumeSummary,
+import {
+  containerAction,
+  type AdapterStatus,
+  type ContainerAction,
+  type ContainerActionResult,
+  type ContainerDetail,
+  type ContainerHealthStatus,
+  type ContainerInventorySnapshot,
+  type ContainerPortBinding,
+  type ContainerState,
+  type ContainerSummary,
+  type ImageSummary,
+  type NetworkSummary,
+  type VolumeSummary,
 } from '../../ipc/containers';
 import type { Project } from '../../ipc/workspace';
 import { useSettingsStorage } from '../settings/settings-storage';
 import { formatBytes } from '../system/system-display';
 import { workspaceProjects } from '../workspace/workspace-data';
 import type { ContainerFeed } from './container-monitor';
-import { useContainerDetail, useContainerMonitor } from './container-provider';
+import {
+  containerDetailQueryKey,
+  useContainerDetail,
+  useContainerMonitor,
+} from './container-provider';
 
 export type ContainerInventoryTab = 'containers' | 'images' | 'networks' | 'volumes';
 
@@ -247,12 +254,57 @@ function feedStatusSummary(
   };
 }
 
+export type PendingContainerAction = {
+  containerId: string;
+  action: ContainerAction;
+};
+
+export type ContainerActionNotice = {
+  containerId: string;
+  tone: 'info' | 'error';
+  message: string;
+};
+
+export function formatContainerActionFeedback(
+  action: ContainerAction,
+  result: ContainerActionResult,
+): string {
+  if (result.outcome === 'cancelled') {
+    return 'Container action cancelled.';
+  }
+  if (result.outcome === 'alreadyInState') {
+    return `Container is already ${result.detail.state}.`;
+  }
+  switch (action) {
+    case 'start':
+      return 'Container started.';
+    case 'stop':
+      return 'Container stopped.';
+    case 'restart':
+      return 'Container restarted.';
+  }
+}
+
+function pendingActionLabel(action: ContainerAction): string {
+  switch (action) {
+    case 'start':
+      return 'Starting…';
+    case 'stop':
+      return 'Stopping…';
+    case 'restart':
+      return 'Restarting…';
+  }
+}
+
 export function ContainersPage() {
+  const queryClient = useQueryClient();
   const { ready, settings, save } = useSettingsStorage();
   const { inventory, refresh } = useContainerMonitor();
   const projectsQuery = useQuery({ ...workspaceProjects, enabled: ready });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [inspectorClosed, setInspectorClosed] = useState(false);
+  const [pendingAction, setPendingAction] = useState<PendingContainerAction | null>(null);
+  const [actionNotice, setActionNotice] = useState<ContainerActionNotice | null>(null);
 
   const dockerEnabled = Boolean(settings.data?.dockerEnabled);
   const shown = inventory.lastUsable ?? inventory.latest;
@@ -268,6 +320,37 @@ export function ContainersPage() {
 
   const detailQuery = useContainerDetail(activeContainerId, dockerEnabled && Boolean(activeContainerId));
 
+  const actionMutation = useMutation({
+    mutationFn: ({ containerId, action }: PendingContainerAction) =>
+      containerAction(containerId, action),
+    onMutate: (variables) => {
+      setPendingAction(variables);
+      setActionNotice(null);
+    },
+    onSuccess: (result, variables) => {
+      if (result.outcome !== 'cancelled') {
+        queryClient.setQueryData(containerDetailQueryKey(variables.containerId), result.detail);
+        void refresh();
+      }
+      setActionNotice({
+        containerId: variables.containerId,
+        tone: 'info',
+        message: formatContainerActionFeedback(variables.action, result),
+      });
+    },
+    onError: (error, variables) => {
+      setActionNotice({
+        containerId: variables.containerId,
+        tone: 'error',
+        message: error instanceof Error ? error.message : String((error as { message?: string })?.message ?? 'Container action failed.'),
+      });
+      void refresh();
+    },
+    onSettled: () => {
+      setPendingAction(null);
+    },
+  });
+
   return (
     <ContainersScreen
       dockerEnabled={dockerEnabled}
@@ -280,9 +363,17 @@ export function ContainersPage() {
       inventory={inventory}
       projects={projectsQuery.data?.projects ?? []}
       selectedContainerId={activeContainerId}
+      pendingAction={pendingAction}
+      actionNotice={actionNotice}
+      onContainerAction={(containerId, action) => {
+        setSelectedId(containerId);
+        setInspectorClosed(false);
+        actionMutation.mutate({ containerId, action });
+      }}
       onSelectContainer={(id) => {
         setSelectedId(id);
         setInspectorClosed(false);
+        setActionNotice(null);
       }}
       onCloseInspector={() => setInspectorClosed(true)}
       detail={
@@ -316,9 +407,12 @@ export function ContainersScreen({
   inventory,
   projects = [],
   selectedContainerId = null,
+  pendingAction = null,
+  actionNotice = null,
   initialTab = 'containers',
   initialSearch = '',
   detail,
+  onContainerAction,
   onSelectContainer,
   onCloseInspector,
   onRefresh,
@@ -331,9 +425,12 @@ export function ContainersScreen({
   inventory: ContainerFeed;
   projects?: readonly Project[];
   selectedContainerId?: string | null;
+  pendingAction?: PendingContainerAction | null;
+  actionNotice?: ContainerActionNotice | null;
   initialTab?: ContainerInventoryTab;
   initialSearch?: string;
   detail?: ContainerDetailState;
+  onContainerAction?: (containerId: string, action: ContainerAction) => void;
   onSelectContainer?: (id: string) => void;
   onCloseInspector?: () => void;
   onRefresh?: () => void | Promise<unknown>;
@@ -452,8 +549,37 @@ export function ContainersScreen({
         label: 'Status',
         render: (row) => <span className="muted">{row.statusText}</span>,
       },
+      {
+        id: 'action',
+        label: 'Action',
+        render: (row) => {
+          const isBusy = pendingAction?.containerId === row.id;
+          if (row.state === 'dead' || row.state === 'removing') {
+            return <span className="muted">—</span>;
+          }
+          const rowAction: ContainerAction =
+            row.state === 'running' || row.state === 'paused' || row.state === 'restarting'
+              ? 'stop'
+              : 'start';
+          const label = isBusy && pendingAction
+            ? pendingActionLabel(pendingAction.action)
+            : rowAction === 'stop'
+              ? 'Stop'
+              : 'Start';
+          return (
+            <button
+              type="button"
+              className={`button ${rowAction === 'start' ? 'primary-button' : 'secondary-button'} service-table-action`}
+              disabled={!onContainerAction || Boolean(pendingAction)}
+              onClick={() => onContainerAction?.(row.id, rowAction)}
+            >
+              {label}
+            </button>
+          );
+        },
+      },
     ],
-    [],
+    [onContainerAction, pendingAction],
   );
 
   const imageColumns = useMemo<readonly DataColumn<ImageSummary>[]>(
@@ -671,6 +797,11 @@ export function ContainersScreen({
                       <ContainerInspector
                         summary={selectedSummary}
                         detail={detail}
+                        pendingAction={pendingAction}
+                        actionNotice={
+                          actionNotice?.containerId === selectedSummary.id ? actionNotice : null
+                        }
+                        onContainerAction={onContainerAction}
                         linkedProject={
                           selectedSummary.compose?.projectId
                             ? projectsById.get(selectedSummary.compose.projectId)
@@ -791,27 +922,40 @@ export function ContainersScreen({
 function ContainerInspector({
   summary,
   detail,
+  pendingAction,
+  actionNotice,
+  onContainerAction,
   linkedProject,
   onClose,
 }: {
   summary: ContainerSummary;
   detail?: ContainerDetailState;
+  pendingAction?: PendingContainerAction | null;
+  actionNotice?: ContainerActionNotice | null;
+  onContainerAction?: (containerId: string, action: ContainerAction) => void;
   linkedProject?: Project;
   onClose: () => void;
 }) {
   const info = detail?.data;
   const ports = info?.ports ?? summary.ports;
+  const effectiveState = info?.state ?? summary.state;
+  const effectiveHealth = info?.health ?? summary.health;
+  const isBusy = pendingAction?.containerId === summary.id;
+  const anyActionBusy = Boolean(pendingAction);
+  const canOperate = effectiveState !== 'dead' && effectiveState !== 'removing';
+  const isRunning =
+    effectiveState === 'running' || effectiveState === 'paused' || effectiveState === 'restarting';
 
   return (
     <InspectorPane label={`Container ${summary.name}`} onClose={onClose}>
       <div className="service-inspector-header">
         <h2>{summary.name}</h2>
         <div className="service-inspector-badges">
-          <StatusIndicator tone={stateTone[summary.state]} label={stateLabel[summary.state]} />
-          {summary.health !== 'none' && (
+          <StatusIndicator tone={stateTone[effectiveState]} label={stateLabel[effectiveState]} />
+          {effectiveHealth !== 'none' && (
             <StatusIndicator
-              tone={healthTone[summary.health]}
-              label={healthLabel[summary.health]}
+              tone={healthTone[effectiveHealth]}
+              label={healthLabel[effectiveHealth]}
             />
           )}
           <code className="muted tabular">{summary.shortId}</code>
@@ -832,6 +976,53 @@ function ContainerInspector({
           </Link>
         )}
       </div>
+
+      {canOperate && (
+        <div className="service-inspector-actions">
+          {!isRunning && (
+            <button
+              type="button"
+              className="button primary-button"
+              disabled={!onContainerAction || anyActionBusy}
+              onClick={() => onContainerAction?.(summary.id, 'start')}
+            >
+              <Play size={14} aria-hidden="true" />
+              <span>{isBusy && pendingAction?.action === 'start' ? 'Starting…' : 'Start'}</span>
+            </button>
+          )}
+          {isRunning && (
+            <button
+              type="button"
+              className="button secondary-button"
+              disabled={!onContainerAction || anyActionBusy}
+              onClick={() => onContainerAction?.(summary.id, 'stop')}
+            >
+              <Square size={14} aria-hidden="true" />
+              <span>{isBusy && pendingAction?.action === 'stop' ? 'Stopping…' : 'Stop'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="button secondary-button"
+            disabled={!onContainerAction || anyActionBusy}
+            onClick={() => onContainerAction?.(summary.id, 'restart')}
+          >
+            <RotateCw size={14} aria-hidden="true" />
+            <span>
+              {isBusy && pendingAction?.action === 'restart' ? 'Restarting…' : 'Restart'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {actionNotice &&
+        (actionNotice.tone === 'error' ? (
+          <ErrorState message={actionNotice.message} />
+        ) : (
+          <p className="service-form-feedback selectable" role="status">
+            {actionNotice.message}
+          </p>
+        ))}
 
       <dl className="socket-details">
         <dt>Image</dt>

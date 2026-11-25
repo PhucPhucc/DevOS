@@ -16,6 +16,7 @@ pub const SYSTEM_DOCKER_SOCKET: &str = "/run/docker.sock";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_VERSION_OR_DETAIL_BYTES: usize = 512 * 1024;
 pub const MAX_LIST_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ACTION_ERROR_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +146,46 @@ pub async fn get_json_bytes(
     max_body_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, ProbeError> {
+    let (status, body) = send_http_request(
+        socket,
+        "GET",
+        request_path,
+        "Accept: application/json\r\n",
+        max_body_bytes,
+        deadline,
+    )
+    .await?;
+    if status != 200 {
+        return Err(ProbeError::HttpStatus(status));
+    }
+    Ok(body)
+}
+
+pub async fn post_empty(
+    socket: &VerifiedSocket,
+    request_path: &str,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>), ProbeError> {
+    send_http_request(
+        socket,
+        "POST",
+        request_path,
+        "Content-Length: 0\r\nAccept: application/json\r\n",
+        max_body_bytes,
+        deadline,
+    )
+    .await
+}
+
+async fn send_http_request(
+    socket: &VerifiedSocket,
+    method: &str,
+    request_path: &str,
+    extra_headers: &str,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>), ProbeError> {
     if !request_path.starts_with('/') || request_path.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(ProbeError::ProtocolError(
             "Invalid Docker request path.".to_owned(),
@@ -158,17 +199,19 @@ pub async fn get_json_bytes(
 
     tokio::time::timeout(
         remaining,
-        get_json_bytes_inner(socket, request_path, max_body_bytes),
+        send_http_request_inner(socket, method, request_path, extra_headers, max_body_bytes),
     )
     .await
     .map_err(|_| ProbeError::Timeout)?
 }
 
-async fn get_json_bytes_inner(
+async fn send_http_request_inner(
     socket: &VerifiedSocket,
+    method: &str,
     request_path: &str,
+    extra_headers: &str,
     max_body_bytes: usize,
-) -> Result<Vec<u8>, ProbeError> {
+) -> Result<(u16, Vec<u8>), ProbeError> {
     let mut stream = UnixStream::connect(&socket.path)
         .await
         .map_err(map_connect_error)?;
@@ -186,7 +229,7 @@ async fn get_json_bytes_inner(
     }
 
     let request = format!(
-        "GET {request_path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "{method} {request_path} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Connection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -232,23 +275,24 @@ async fn get_json_bytes_inner(
     if parsed.status == 404 {
         return Err(ProbeError::NotFound);
     }
+    if parsed.status == 204 || parsed.status == 304 {
+        return Ok((parsed.status, Vec::new()));
+    }
     if (300..400).contains(&parsed.status) {
         return Err(ProbeError::ProtocolError(
             "Unexpected HTTP redirect from Docker socket.".to_owned(),
         ));
     }
-    if parsed.status != 200 {
-        return Err(ProbeError::HttpStatus(parsed.status));
-    }
 
     let initial_body = &raw[header_end + 4..];
-    if parsed.chunked {
-        read_chunked_body(&mut stream, initial_body, max_body_bytes).await
+    let body = if parsed.chunked {
+        read_chunked_body(&mut stream, initial_body, max_body_bytes).await?
     } else if let Some(content_len) = parsed.content_length {
-        read_exact_length_body(&mut stream, initial_body, content_len, max_body_bytes).await
+        read_exact_length_body(&mut stream, initial_body, content_len, max_body_bytes).await?
     } else {
-        read_eof_body(&mut stream, initial_body, max_body_bytes).await
-    }
+        read_eof_body(&mut stream, initial_body, max_body_bytes).await?
+    };
+    Ok((parsed.status, body))
 }
 
 fn map_connect_error(error: io::Error) -> ProbeError {
@@ -478,4 +522,8 @@ async fn read_chunked_body(
 
 pub fn default_deadline() -> Instant {
     Instant::now() + Duration::from_millis(1_500)
+}
+
+pub fn action_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(15)
 }

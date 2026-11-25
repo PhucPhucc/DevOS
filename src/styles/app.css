@@ -1352,11 +1352,12 @@ kbd {
 .containers-groups .data-table :is(td, th) { padding: 8px 10px; overflow-wrap: anywhere; vertical-align: top; }
 .containers-groups .data-table :is(td, th):first-child { padding-inline-start: var(--space-3); }
 .containers-groups .data-table :is(td, th):last-child { padding-inline-end: var(--space-3); }
-.containers-groups .data-table th:nth-child(1) { width: 23%; }
-.containers-groups .data-table th:nth-child(2) { width: 24%; }
-.containers-groups .data-table th:nth-child(3) { width: 15%; }
-.containers-groups .data-table th:nth-child(4) { width: 19%; }
-.containers-groups .data-table th:nth-child(5) { width: 19%; }
+.containers-groups .data-table th:nth-child(1) { width: 21%; }
+.containers-groups .data-table th:nth-child(2) { width: 21%; }
+.containers-groups .data-table th:nth-child(3) { width: 13%; }
+.containers-groups .data-table th:nth-child(4) { width: 17%; }
+.containers-groups .data-table th:nth-child(5) { width: 15%; }
+.containers-groups .data-table th:nth-child(6) { width: 13%; }
 .container-group-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .container-project-link { font-size: 12px; }
 .container-name-cell { display: grid; gap: 2px; }
