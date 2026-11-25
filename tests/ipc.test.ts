@@ -7,6 +7,7 @@ import {
   type ServiceRunLogs,
 } from '../src/ipc/services';
 import { normalizeIpcError, type IpcError } from '../src/ipc/settings';
+import { getSystemSnapshot, type SystemSnapshot } from '../src/ipc/system';
 import fixture from './fixtures/ipc/settings.json';
 
 test('known native errors retain their typed code and safe message', () => {
@@ -153,5 +154,112 @@ test('listServiceRuns preserves canonical ServiceRunHealth wire fields', async (
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields and enforces visibility gate', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const page = { visibilityState: 'hidden' };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+
+  const fullSnapshot: SystemSnapshot = {
+    sampledAt: '2026-11-25T03:00:00.000Z',
+    cpu: { status: 'ready', usagePercent: 14.5, intervalMs: 2_000, issue: null },
+    memory: {
+      status: 'ready',
+      totalBytes: 16 * 1024 ** 3,
+      availableBytes: 10 * 1024 ** 3,
+      usedBytes: 6 * 1024 ** 3,
+      issue: null,
+    },
+    swap: {
+      status: 'ready',
+      totalBytes: 8 * 1024 ** 3,
+      availableBytes: 7 * 1024 ** 3,
+      usedBytes: 1 * 1024 ** 3,
+      issue: null,
+    },
+    loadAverage: {
+      status: 'ready',
+      one: 0.92,
+      five: 1.05,
+      fifteen: 0.88,
+      logicalCores: 16,
+      issue: null,
+    },
+    storage: {
+      status: 'ready',
+      mounts: [
+        {
+          id: 'root',
+          label: 'Root & Home',
+          mountPoint: '/',
+          filesystem: 'btrfs',
+          sharedHome: true,
+          totalBytes: 512 * 1024 ** 3,
+          usedBytes: 128 * 1024 ** 3,
+          availableBytes: 384 * 1024 ** 3,
+        },
+      ],
+      issue: null,
+    },
+    diskIo: {
+      status: 'ready',
+      readBytesPerSec: 2 * 1024 ** 2,
+      writeBytesPerSec: 512 * 1024,
+      intervalMs: 2_000,
+      deviceCount: 1,
+      issue: null,
+    },
+    network: {
+      status: 'ready',
+      rxBytesPerSec: 1024 * 1024,
+      txBytesPerSec: 128 * 1024,
+      totalRxBytes: 400 * 1024 ** 2,
+      totalTxBytes: 90 * 1024 ** 2,
+      intervalMs: 2_000,
+      interfaceCount: 1,
+      issue: null,
+    },
+    thermals: {
+      status: 'ready',
+      sensors: [
+        {
+          id: 'coretemp:temp1',
+          label: 'coretemp · Package id 0',
+          celsius: 52.5,
+          criticalCelsius: 100,
+        },
+      ],
+      issue: null,
+    },
+  };
+
+  try {
+    await expect(getSystemSnapshot()).rejects.toEqual({
+      code: 'UNAVAILABLE',
+      message: 'System monitoring paused.',
+      retryable: true,
+    });
+
+    page.visibilityState = 'visible';
+    mockIPC((cmd, payload) => {
+      if (cmd === 'get_system_snapshot') {
+        expect(payload).toEqual({});
+        return fullSnapshot;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const result = await getSystemSnapshot();
+    expect(result).toEqual(fullSnapshot);
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
   }
 });

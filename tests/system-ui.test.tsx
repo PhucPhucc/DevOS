@@ -2,10 +2,14 @@ import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { observeWindowAttention } from '../src/app/window-attention';
+import { resolveSubsystem } from '../src/features/system/system-display';
 import { SystemScreen } from '../src/features/system/system-page';
 import {
   emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
 } from '../src/features/system/system-monitor';
+import {
+  NetworkCard, StorageDiskCard, SwapLoadCard, ThermalsCard,
+} from '../src/features/system/system-subsystems';
 import type { SystemSnapshot } from '../src/ipc/system';
 
 const memory: SystemSnapshot['memory'] = {
@@ -272,4 +276,749 @@ test('chart fills have separate closed paths when a reading is missing or marked
   expect(fills.every((path) => path.match(/Z/g)?.length === 2)).toBe(true);
   expect(markup).toContain('Live · 2s');
   expect(markup).not.toContain('aria-busy');
+});
+
+test('expanded subsystems transition from initializing baseline to ready rates without faking zero or adding history charts', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  let tick = 0;
+  const monitor = new SystemMonitor(
+    client,
+    async (): Promise<SystemSnapshot> => {
+      tick++;
+      const sampledAt = new Date(time.now()).toISOString();
+      if (tick === 1) {
+        return {
+          sampledAt,
+          cpu: warming,
+          memory,
+          swap: {
+            status: 'ready',
+            totalBytes: 8 * 1024 ** 3,
+            usedBytes: 2 * 1024 ** 3,
+            availableBytes: 6 * 1024 ** 3,
+            issue: null,
+          },
+          loadAverage: {
+            status: 'ready',
+            one: 1.25,
+            five: 0.9,
+            fifteen: 0.55,
+            logicalCores: 16,
+            issue: null,
+          },
+          storage: {
+            status: 'ready',
+            mounts: [
+              {
+                id: 'root',
+                label: 'Root & Home',
+                mountPoint: '/',
+                filesystem: 'btrfs',
+                sharedHome: true,
+                totalBytes: 500 * 1024 ** 3,
+                usedBytes: 125 * 1024 ** 3,
+                availableBytes: 375 * 1024 ** 3,
+              },
+            ],
+            issue: null,
+          },
+          diskIo: {
+            status: 'initializing',
+            readBytesPerSec: null,
+            writeBytesPerSec: null,
+            intervalMs: null,
+            deviceCount: 2,
+            issue: null,
+          },
+          network: {
+            status: 'initializing',
+            rxBytesPerSec: null,
+            txBytesPerSec: null,
+            totalRxBytes: 64 * 1024 ** 2,
+            totalTxBytes: 16 * 1024 ** 2,
+            intervalMs: null,
+            interfaceCount: 2,
+            issue: null,
+          },
+          thermals: {
+            status: 'ready',
+            sensors: [
+              {
+                id: 'coretemp:package0',
+                label: 'coretemp · Package\u202eid 0',
+                celsius: 54.4,
+                criticalCelsius: 100,
+              },
+              {
+                id: 'nvme:composite',
+                label: 'nvme · Composite',
+                celsius: 39.0,
+                criticalCelsius: null,
+              },
+              {
+                id: 'hwmon12:temp1',
+                label: 'board\\u{202e}sensor',
+                celsius: 31.2,
+                criticalCelsius: null,
+              },
+            ],
+            issue: null,
+          },
+        };
+      }
+      return {
+        sampledAt,
+        cpu: { status: 'ready', usagePercent: 22.4, intervalMs: 2_000, issue: null },
+        memory,
+        swap: {
+          status: 'ready',
+          totalBytes: 8 * 1024 ** 3,
+          usedBytes: 2 * 1024 ** 3,
+          availableBytes: 6 * 1024 ** 3,
+          issue: null,
+        },
+        loadAverage: {
+          status: 'ready',
+          one: 1.3,
+          five: 0.95,
+          fifteen: 0.6,
+          logicalCores: 16,
+          issue: null,
+        },
+        storage: {
+          status: 'ready',
+          mounts: [
+            {
+              id: 'root',
+              label: 'Root & Home',
+              mountPoint: '/',
+              filesystem: 'btrfs',
+              sharedHome: true,
+              totalBytes: 500 * 1024 ** 3,
+              usedBytes: 125 * 1024 ** 3,
+              availableBytes: 375 * 1024 ** 3,
+            },
+          ],
+          issue: null,
+        },
+        diskIo: {
+          status: 'ready',
+          readBytesPerSec: 12 * 1024 ** 2,
+          writeBytesPerSec: 512 * 1024,
+          intervalMs: 2_000,
+          deviceCount: 2,
+          issue: null,
+        },
+        network: {
+          status: 'ready',
+          rxBytesPerSec: 3 * 1024 ** 2,
+          txBytesPerSec: 256 * 1024,
+          totalRxBytes: 70 * 1024 ** 2,
+          totalTxBytes: 16.5 * 1024 ** 2,
+          intervalMs: 2_000,
+          interfaceCount: 2,
+          issue: null,
+        },
+        thermals: {
+          status: 'ready',
+          sensors: [
+            {
+              id: 'coretemp:package0',
+              label: 'coretemp · Package\u202eid 0',
+              celsius: 56.1,
+              criticalCelsius: 100,
+            },
+          ],
+          issue: null,
+        },
+      };
+    },
+    time,
+  );
+
+  monitor.setAttention('focused');
+  await monitor.refresh();
+  const initialData = client.getQueryData<MonitorData>(systemMonitorKey)!;
+  const initialMarkup = renderToStaticMarkup(
+    <div data-motion="reduced">
+      <SystemScreen data={initialData} refresh={monitor.refresh} cadence="Live · 2s" />
+    </div>,
+  );
+
+  expect(initialMarkup.match(/class="metric-chart"/g)).toHaveLength(2);
+  expect(initialMarkup.match(/class="subsystem-card"/g)).toHaveLength(4);
+  expect(initialMarkup).not.toContain('style=');
+  expect(initialMarkup).not.toContain('aria-busy');
+  expect(initialMarkup.match(/Collecting baseline…/g)).toHaveLength(4);
+  expect(initialMarkup).not.toContain('0 B/s');
+  expect(initialMarkup).toContain('Sampling disk I/O');
+  expect(initialMarkup).toContain('Sampling network');
+  expect(initialMarkup).toContain('2.0 GiB');
+  expect(initialMarkup).toContain('25.0% used · 6.0 GiB free');
+  expect(initialMarkup).toContain('1.25');
+  expect(initialMarkup).toContain('0.90');
+  expect(initialMarkup).toContain('0.55');
+  expect(initialMarkup).toContain('16 logical CPUs');
+  expect(initialMarkup).toContain('Root &amp; Home');
+  expect(initialMarkup).toContain('Shared btrfs pool (/ &amp; /home)');
+  expect(initialMarkup).toContain('375.0 GiB available');
+  expect(initialMarkup).toContain('Total RX 64.0 MiB · TX 16.0 MiB · 2 active interfaces');
+  expect(initialMarkup).toContain('coretemp · Package\\u{202e}id 0');
+  expect(initialMarkup).toContain('board\\u{202e}sensor');
+  expect(initialMarkup).not.toContain('\\\\u{202e}');
+  expect(initialMarkup).toContain('54.4 °C');
+  expect(initialMarkup).toContain('crit 100 °C');
+  expect(initialMarkup).toContain('39.0 °C');
+  expect(initialMarkup).toContain('31.2 °C');
+
+  time.advance(2_000);
+  await monitor.refresh();
+  const readyData = client.getQueryData<MonitorData>(systemMonitorKey)!;
+  expect(Object.keys(readyData.history[1])).toEqual(['sampledAt', 'cpuPercent', 'memoryPercent', 'gapBefore']);
+
+  const readyMarkup = renderToStaticMarkup(
+    <SystemScreen data={readyData} refresh={monitor.refresh} cadence="Live · 2s" />,
+  );
+  expect(readyMarkup).not.toContain('Collecting baseline…');
+  expect(readyMarkup).toContain('12.0 MiB/s');
+  expect(readyMarkup).toContain('512.0 KiB/s');
+  expect(readyMarkup).toContain('Across 2 whole block devices · 2.0 s sample');
+  expect(readyMarkup).toContain('3.0 MiB/s');
+  expect(readyMarkup).toContain('256.0 KiB/s');
+  expect(readyMarkup).toContain('56.1 °C');
+  expect(readyMarkup).toContain('1 hardware sensor · Current sample');
+  monitor.setAttention('hidden');
+});
+
+test('expanded subsystems render unconfigured swap, distinct mounts with partial home warning, zero-device disk, loopback-only network, and missing thermals truthfully', () => {
+  const sampledAt = new Date(start).toISOString();
+  const snapshot: SystemSnapshot = {
+    sampledAt,
+    cpu,
+    memory,
+    swap: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null },
+    loadAverage: { status: 'ready', one: 0.05, five: 0.1, fifteen: 0.0, logicalCores: 1, issue: null },
+    storage: {
+      status: 'ready',
+      mounts: [
+        {
+          id: 'root',
+          label: 'Root',
+          mountPoint: '/',
+          filesystem: 'ext4',
+          sharedHome: false,
+          totalBytes: 100 * 1024 ** 3,
+          usedBytes: 40 * 1024 ** 3,
+          availableBytes: 60 * 1024 ** 3,
+        },
+        {
+          id: 'home',
+          label: 'Home',
+          mountPoint: '/home',
+          filesystem: 'xfs',
+          sharedHome: false,
+          totalBytes: 200 * 1024 ** 3,
+          usedBytes: 50 * 1024 ** 3,
+          availableBytes: 150 * 1024 ** 3,
+        },
+      ],
+      issue: null,
+    },
+    diskIo: {
+      status: 'unavailable',
+      readBytesPerSec: null,
+      writeBytesPerSec: null,
+      intervalMs: null,
+      deviceCount: null,
+      issue: { source: 'diskIo', code: 'SOURCE_MISSING', affectedCount: 0 },
+    },
+    network: {
+      status: 'unavailable',
+      rxBytesPerSec: null,
+      txBytesPerSec: null,
+      totalRxBytes: null,
+      totalTxBytes: null,
+      intervalMs: null,
+      interfaceCount: null,
+      issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 },
+    },
+    thermals: {
+      status: 'unavailable',
+      sensors: [],
+      issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 },
+    },
+  };
+
+  const data: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: start,
+    snapshot,
+    cpu: { sampledAt, reading: cpu },
+    memory: { sampledAt, reading: memory },
+    swap: { sampledAt, reading: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null } },
+    loadAverage: { sampledAt, reading: { status: 'ready', one: 0.05, five: 0.1, fifteen: 0.0, logicalCores: 1, issue: null } },
+    storage: {
+      sampledAt,
+      reading: snapshot.storage as Extract<NonNullable<SystemSnapshot['storage']>, { status: 'ready' }>,
+    },
+  };
+
+  const markup = renderToStaticMarkup(<SystemScreen data={data} refresh={async () => {}} />);
+  expect(markup).toContain('Not configured');
+  expect(markup).toContain('0 B swap space');
+  expect(markup).not.toContain('NaN');
+  expect(markup).toContain('1 logical CPU');
+  expect(markup).toContain('/ · ext4');
+  expect(markup).toContain('/home · xfs');
+  expect(markup).toContain('No whole block devices exposed.');
+  expect(markup).toContain('Partial · No whole block devices exposed.');
+  expect(markup).not.toContain('0 B/s');
+  expect(markup).toContain('No active non-loopback network interfaces.');
+  expect(markup).toContain('No readable hardware thermal sensors exposed.');
+  expect(markup).not.toContain('0.0 °C');
+
+  // Partial storage warning when / succeeds and $HOME is on skipped network/FUSE mount.
+  const partialStorage: Extract<NonNullable<SystemSnapshot['storage']>, { status: 'ready' }> = {
+    status: 'ready',
+    mounts: [
+      {
+        id: 'root',
+        label: 'Root',
+        mountPoint: '/',
+        filesystem: 'ext4',
+        sharedHome: false,
+        totalBytes: 100 * 1024 ** 3,
+        usedBytes: 40 * 1024 ** 3,
+        availableBytes: 60 * 1024 ** 3,
+      },
+    ],
+    issue: { source: 'storage', code: 'UNSUPPORTED_FS', affectedCount: 1 },
+  };
+  const readyDisk: Extract<NonNullable<SystemSnapshot['diskIo']>, { status: 'ready' }> = {
+    status: 'ready',
+    readBytesPerSec: 1024,
+    writeBytesPerSec: 2048,
+    intervalMs: 2_000,
+    deviceCount: 1,
+    issue: null,
+  };
+  const partialMarkup = renderToStaticMarkup(
+    <SystemScreen
+      data={{
+        ...data,
+        snapshot: { ...snapshot, storage: partialStorage, diskIo: readyDisk },
+        storage: { sampledAt, reading: partialStorage },
+        diskIo: { sampledAt, reading: readyDisk },
+      }}
+      refresh={async () => {}}
+    />,
+  );
+  expect(partialMarkup).toContain('Partial · Home folder uses an unsupported network or virtual filesystem.');
+  expect(partialMarkup).not.toContain('Stale ·');
+
+  const rootUnsupportedStorage: Extract<NonNullable<SystemSnapshot['storage']>, { status: 'unavailable' }> = {
+    status: 'unavailable',
+    mounts: [],
+    issue: { source: 'storage', code: 'UNSUPPORTED_FS', affectedCount: 1 },
+  };
+  const rootUnsupportedMarkup = renderToStaticMarkup(
+    <SystemScreen
+      data={{
+        ...data,
+        snapshot: { ...snapshot, storage: rootUnsupportedStorage, diskIo: readyDisk },
+        storage: null,
+        diskIo: { sampledAt, reading: readyDisk },
+      }}
+      refresh={async () => {}}
+    />,
+  );
+  expect(rootUnsupportedMarkup).toContain('Unsupported network or virtual filesystem skipped.');
+  expect(rootUnsupportedMarkup).not.toContain('Home folder uses an unsupported network or virtual filesystem.');
+});
+
+test('per-subsystem failures and IPC errors retain independent last verified readings and UTC timestamps', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  const firstStamp = new Date(start).toISOString();
+  const secondStamp = new Date(start + 2_000).toISOString();
+  let call = 0;
+
+  const monitor = new SystemMonitor(
+    client,
+    async (): Promise<SystemSnapshot> => {
+      call++;
+      if (call === 1) {
+        return {
+          sampledAt: firstStamp,
+          cpu,
+          memory,
+          swap: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null },
+          loadAverage: { status: 'ready', one: 2.1, five: 1.8, fifteen: 1.4, logicalCores: 8, issue: null },
+          storage: {
+            status: 'ready',
+            mounts: [
+              {
+                id: 'root',
+                label: 'Root & Home',
+                mountPoint: '/',
+                filesystem: 'btrfs',
+                sharedHome: true,
+                totalBytes: 256 * 1024 ** 3,
+                usedBytes: 64 * 1024 ** 3,
+                availableBytes: 192 * 1024 ** 3,
+              },
+            ],
+            issue: null,
+          },
+          diskIo: {
+            status: 'ready',
+            readBytesPerSec: 4 * 1024 ** 2,
+            writeBytesPerSec: 1024 ** 2,
+            intervalMs: 2_000,
+            deviceCount: 1,
+            issue: null,
+          },
+          network: {
+            status: 'ready',
+            rxBytesPerSec: 512 * 1024,
+            txBytesPerSec: 64 * 1024,
+            totalRxBytes: 10 * 1024 ** 2,
+            totalTxBytes: 2 * 1024 ** 2,
+            intervalMs: 2_000,
+            interfaceCount: 1,
+            issue: null,
+          },
+          thermals: {
+            status: 'ready',
+            sensors: [{ id: 'k10temp:tctl', label: 'k10temp · Tctl', celsius: 48.5, criticalCelsius: 95 }],
+            issue: null,
+          },
+        };
+      }
+      if (call === 2) {
+        return {
+          sampledAt: secondStamp,
+          cpu,
+          memory,
+          swap: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null },
+          loadAverage: {
+            status: 'unavailable',
+            one: null,
+            five: null,
+            fifteen: null,
+            logicalCores: null,
+            issue: { source: 'loadAverage', code: 'READ_FAILED', affectedCount: 1 },
+          },
+          storage: {
+            status: 'ready',
+            mounts: [
+              {
+                id: 'root',
+                label: 'Root & Home',
+                mountPoint: '/',
+                filesystem: 'btrfs',
+                sharedHome: true,
+                totalBytes: 256 * 1024 ** 3,
+                usedBytes: 64 * 1024 ** 3,
+                availableBytes: 192 * 1024 ** 3,
+              },
+            ],
+            issue: null,
+          },
+          diskIo: {
+            status: 'unavailable',
+            readBytesPerSec: null,
+            writeBytesPerSec: null,
+            intervalMs: null,
+            deviceCount: null,
+            issue: { source: 'diskIo', code: 'COUNTERS_RESET', affectedCount: 1 },
+          },
+          network: {
+            status: 'ready',
+            rxBytesPerSec: 1024 * 1024,
+            txBytesPerSec: 128 * 1024,
+            totalRxBytes: 12 * 1024 ** 2,
+            totalTxBytes: 2.25 * 1024 ** 2,
+            intervalMs: 2_000,
+            interfaceCount: 1,
+            issue: null,
+          },
+          thermals: {
+            status: 'unavailable',
+            sensors: [],
+            issue: { source: 'thermals', code: 'PERMISSION_DENIED', affectedCount: 1 },
+          },
+        };
+      }
+      throw { code: 'TIMEOUT', message: 'System snapshot timed out.', retryable: true };
+    },
+    time,
+  );
+
+  monitor.setAttention('focused');
+  await monitor.refresh();
+  time.advance(2_000);
+  await monitor.refresh();
+
+  const partialFailureData = client.getQueryData<MonitorData>(systemMonitorKey)!;
+  expect(partialFailureData.swap?.sampledAt).toBe(secondStamp);
+  expect(partialFailureData.loadAverage?.sampledAt).toBe(firstStamp);
+  expect(partialFailureData.storage?.sampledAt).toBe(secondStamp);
+  expect(partialFailureData.diskIo?.sampledAt).toBe(firstStamp);
+  expect(partialFailureData.network?.sampledAt).toBe(secondStamp);
+  expect(partialFailureData.thermals?.sampledAt).toBe(firstStamp);
+
+  const partialMarkup = renderToStaticMarkup(
+    <SystemScreen data={partialFailureData} refresh={monitor.refresh} />,
+  );
+  expect(partialMarkup).toContain('2.10');
+  expect(partialMarkup).toContain('Stale · Load: Kernel data could not be read.');
+  expect(partialMarkup).toContain('4.0 MiB/s');
+  expect(partialMarkup).toContain('Stale · Disk I/O: Disk I/O counters reset.');
+  expect(partialMarkup).toContain('1.0 MiB/s');
+  expect(partialMarkup).toContain('48.5 °C');
+  expect(partialMarkup).toContain('Stale · Permission denied.');
+  expect(partialMarkup).toContain(`dateTime="${firstStamp}"`);
+  expect(partialMarkup).toContain(`dateTime="${secondStamp}"`);
+
+  time.advance(2_000);
+  await monitor.refresh();
+  const timeoutData = client.getQueryData<MonitorData>(systemMonitorKey)!;
+  const timeoutMarkup = renderToStaticMarkup(
+    <SystemScreen data={timeoutData} refresh={monitor.refresh} />,
+  );
+  expect(timeoutMarkup).toContain('Not configured');
+  expect(timeoutMarkup).toContain('Stale · System snapshot timed out.');
+  expect(timeoutMarkup).toContain('1.0 MiB/s');
+  expect(timeoutMarkup).toContain('48.5 °C');
+  monitor.setAttention('hidden');
+});
+
+test('subsystem React.memo comparators skip re-renders on manual refresh start and cadence changes while updating on new samples', () => {
+  type MemoCard<P> = { compare: ((prev: P, next: P) => boolean) | null };
+  const swapLoadCompare = (SwapLoadCard as unknown as MemoCard<{
+    swap: ReturnType<typeof resolveSubsystem<'swap'>>;
+    loadAverage: ReturnType<typeof resolveSubsystem<'loadAverage'>>;
+  }>).compare;
+  const storageDiskCompare = (StorageDiskCard as unknown as MemoCard<{
+    storage: ReturnType<typeof resolveSubsystem<'storage'>>;
+    diskIo: ReturnType<typeof resolveSubsystem<'diskIo'>>;
+  }>).compare;
+  const networkCompare = (NetworkCard as unknown as MemoCard<{
+    network: ReturnType<typeof resolveSubsystem<'network'>>;
+  }>).compare;
+  const thermalsCompare = (ThermalsCard as unknown as MemoCard<{
+    thermals: ReturnType<typeof resolveSubsystem<'thermals'>>;
+  }>).compare;
+
+  expect(typeof swapLoadCompare).toBe('function');
+  expect(typeof storageDiskCompare).toBe('function');
+  expect(typeof networkCompare).toBe('function');
+  expect(typeof thermalsCompare).toBe('function');
+
+  const sampledAt = new Date(start).toISOString();
+  const nextSampledAt = new Date(start + 2_000).toISOString();
+  const swap: Extract<NonNullable<SystemSnapshot['swap']>, { status: 'ready' }> = {
+    status: 'ready',
+    totalBytes: 8 * 1024 ** 3,
+    usedBytes: 1024 ** 3,
+    availableBytes: 7 * 1024 ** 3,
+    issue: null,
+  };
+  const loadAverage: Extract<NonNullable<SystemSnapshot['loadAverage']>, { status: 'ready' }> = {
+    status: 'ready',
+    one: 0.75,
+    five: 0.5,
+    fifteen: 0.25,
+    logicalCores: 8,
+    issue: null,
+  };
+  const storage: Extract<NonNullable<SystemSnapshot['storage']>, { status: 'ready' }> = {
+    status: 'ready',
+    mounts: [
+      {
+        id: 'root',
+        label: 'Root & Home',
+        mountPoint: '/',
+        filesystem: 'btrfs',
+        sharedHome: true,
+        totalBytes: 256 * 1024 ** 3,
+        usedBytes: 64 * 1024 ** 3,
+        availableBytes: 192 * 1024 ** 3,
+      },
+    ],
+    issue: null,
+  };
+  const diskIo: Extract<NonNullable<SystemSnapshot['diskIo']>, { status: 'ready' }> = {
+    status: 'ready',
+    readBytesPerSec: 2048,
+    writeBytesPerSec: 1024,
+    intervalMs: 2_000,
+    deviceCount: 1,
+    issue: null,
+  };
+  const network: Extract<NonNullable<SystemSnapshot['network']>, { status: 'ready' }> = {
+    status: 'ready',
+    rxBytesPerSec: 4096,
+    txBytesPerSec: 512,
+    totalRxBytes: 65536,
+    totalTxBytes: 8192,
+    intervalMs: 2_000,
+    interfaceCount: 1,
+    issue: null,
+  };
+  const thermals: Extract<NonNullable<SystemSnapshot['thermals']>, { status: 'ready' }> = {
+    status: 'ready',
+    sensors: [{ id: 'coretemp:package0', label: 'CPU', celsius: 47.0, criticalCelsius: 100 }],
+    issue: null,
+  };
+  const snapshot: SystemSnapshot = {
+    sampledAt,
+    cpu,
+    memory,
+    swap,
+    loadAverage,
+    storage,
+    diskIo,
+    network,
+    thermals,
+  };
+  const baseData: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: start,
+    snapshot,
+    cpu: { sampledAt, reading: cpu },
+    memory: { sampledAt, reading: memory },
+    swap: { sampledAt, reading: swap },
+    loadAverage: { sampledAt, reading: loadAverage },
+    storage: { sampledAt, reading: storage },
+    diskIo: { sampledAt, reading: diskIo },
+    network: { sampledAt, reading: network },
+    thermals: { sampledAt, reading: thermals },
+  };
+
+  // Manual refresh start (fetching: false -> true) and focus/blur cadence re-renders produce new wrapper objects with identical fields.
+  const fetchingData: MonitorData = { ...baseData, fetching: true };
+  expect(
+    swapLoadCompare!(
+      { swap: resolveSubsystem(baseData, 'swap'), loadAverage: resolveSubsystem(baseData, 'loadAverage') },
+      { swap: resolveSubsystem(fetchingData, 'swap'), loadAverage: resolveSubsystem(fetchingData, 'loadAverage') },
+    ),
+  ).toBe(true);
+  expect(
+    storageDiskCompare!(
+      { storage: resolveSubsystem(baseData, 'storage'), diskIo: resolveSubsystem(baseData, 'diskIo') },
+      { storage: resolveSubsystem(fetchingData, 'storage'), diskIo: resolveSubsystem(fetchingData, 'diskIo') },
+    ),
+  ).toBe(true);
+  expect(
+    networkCompare!(
+      { network: resolveSubsystem(baseData, 'network') },
+      { network: resolveSubsystem(fetchingData, 'network') },
+    ),
+  ).toBe(true);
+  expect(
+    thermalsCompare!(
+      { thermals: resolveSubsystem(baseData, 'thermals') },
+      { thermals: resolveSubsystem(fetchingData, 'thermals') },
+    ),
+  ).toBe(true);
+
+  // Pausing or advancing to a new sample changes resolved fields and triggers re-render.
+  const pausedData: MonitorData = { ...baseData, active: false };
+  expect(
+    swapLoadCompare!(
+      { swap: resolveSubsystem(baseData, 'swap'), loadAverage: resolveSubsystem(baseData, 'loadAverage') },
+      { swap: resolveSubsystem(pausedData, 'swap'), loadAverage: resolveSubsystem(pausedData, 'loadAverage') },
+    ),
+  ).toBe(false);
+
+  const nextThermals = { ...thermals, sensors: [{ id: 'coretemp:package0', label: 'CPU', celsius: 49.5, criticalCelsius: 100 }] };
+  const nextData: MonitorData = {
+    ...baseData,
+    snapshot: { ...snapshot, sampledAt: nextSampledAt, thermals: nextThermals },
+    thermals: { sampledAt: nextSampledAt, reading: nextThermals },
+  };
+  expect(
+    thermalsCompare!(
+      { thermals: resolveSubsystem(baseData, 'thermals') },
+      { thermals: resolveSubsystem(nextData, 'thermals') },
+    ),
+  ).toBe(false);
+});
+
+test('inactive or zero-interface network never renders Ready with 0 B/s', async () => {
+  const sampledAt = new Date(start).toISOString();
+  const unavailableNetworkSnapshot: SystemSnapshot = {
+    sampledAt,
+    cpu,
+    memory,
+    swap: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null },
+    loadAverage: { status: 'ready', one: 0.1, five: 0.1, fifteen: 0.1, logicalCores: 4, issue: null },
+    storage: { status: 'unavailable', mounts: [], issue: { source: 'storage', code: 'SOURCE_MISSING', affectedCount: 0 } },
+    diskIo: {
+      status: 'unavailable',
+      readBytesPerSec: null,
+      writeBytesPerSec: null,
+      intervalMs: null,
+      deviceCount: null,
+      issue: { source: 'diskIo', code: 'SOURCE_MISSING', affectedCount: 0 },
+    },
+    network: {
+      status: 'unavailable',
+      rxBytesPerSec: null,
+      txBytesPerSec: null,
+      totalRxBytes: null,
+      totalTxBytes: null,
+      intervalMs: null,
+      interfaceCount: null,
+      issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 },
+    },
+    thermals: { status: 'unavailable', sensors: [], issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  };
+
+  const client = new QueryClient();
+  const time = timer();
+  const monitor = new SystemMonitor(
+    client,
+    async (): Promise<SystemSnapshot> => ({
+      ...unavailableNetworkSnapshot,
+      network: {
+        status: 'ready',
+        rxBytesPerSec: 0,
+        txBytesPerSec: 0,
+        totalRxBytes: 0,
+        totalTxBytes: 0,
+        intervalMs: 2_000,
+        interfaceCount: 0,
+        issue: null,
+      },
+    }),
+    time,
+  );
+  monitor.setAttention('focused');
+  await monitor.refresh();
+  const zeroIfaceData = client.getQueryData<MonitorData>(systemMonitorKey)!;
+  const unavailableMarkup = renderToStaticMarkup(
+    <NetworkCard network={resolveSubsystem({ ...emptyMonitor, active: true, now: start, snapshot: unavailableNetworkSnapshot }, 'network')} />,
+  );
+  const zeroIfaceMarkup = renderToStaticMarkup(
+    <NetworkCard network={resolveSubsystem(zeroIfaceData, 'network')} />,
+  );
+  monitor.setAttention('hidden');
+
+  expect({
+    unavailableShowsNoActiveMessage: unavailableMarkup.includes('No active non-loopback network interfaces.'),
+    unavailableAvoidsZeroRate: !unavailableMarkup.includes('0 B/s'),
+    zeroIfaceRecordedAsVerified: zeroIfaceData.network !== null,
+    zeroIfaceShowsFakeZeroRate: zeroIfaceMarkup.includes('0 B/s'),
+  }).toEqual({
+    unavailableShowsNoActiveMessage: true,
+    unavailableAvoidsZeroRate: true,
+    zeroIfaceRecordedAsVerified: false,
+    zeroIfaceShowsFakeZeroRate: false,
+  });
 });

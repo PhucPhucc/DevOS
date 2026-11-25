@@ -1,8 +1,11 @@
 mod procfs;
+mod storage;
+mod sysfs;
 #[cfg(test)]
 mod tests;
 
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,12 +16,18 @@ use std::{
 use serde::Serialize;
 use tauri::async_runtime::{self, Mutex};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::{Semaphore, watch};
 
-use self::procfs::{CpuCounters, Procfs, ProcfsSample};
+use self::{
+    procfs::{CpuCounters, LoadAverageSample, MAX_SAFE_INTEGER, Procfs, ProcfsSample, SwapBytes},
+    storage::{Storage, StorageProbe},
+    sysfs::{DiskDeviceCounters, DiskIoSample, NetIfaceCounters, NetworkSample, Thermals},
+};
 
 const COALESCE_FOR: Duration = Duration::from_secs(1);
 const BASELINE_MAX_AGE: Duration = Duration::from_secs(12);
 const COMMAND_DEADLINE: Duration = Duration::from_millis(500);
+const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -29,17 +38,25 @@ enum IssueCode {
     MalformedData,
     CountersReset,
     NoCpuDelta,
+    NoTimeDelta,
     LimitReached,
+    UnsupportedFs,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Source {
     Cpu,
     Memory,
+    Swap,
+    LoadAverage,
+    Storage,
+    DiskIo,
+    Network,
+    Thermals,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DataIssue {
     source: Source,
@@ -65,12 +82,26 @@ enum Status {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SwapStatus {
+    Ready,
+    NotConfigured,
+    Unavailable,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SystemSnapshot {
     sampled_at: String,
     cpu: Cpu,
     memory: Memory,
+    swap: Swap,
+    load_average: LoadAverage,
+    storage: Storage,
+    disk_io: DiskIo,
+    network: NetworkIo,
+    thermals: Thermals,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -92,6 +123,51 @@ struct Memory {
     issue: Option<DataIssue>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Swap {
+    status: SwapStatus,
+    total_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    issue: Option<DataIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadAverage {
+    status: Status,
+    one: Option<f64>,
+    five: Option<f64>,
+    fifteen: Option<f64>,
+    logical_cores: Option<u32>,
+    issue: Option<DataIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskIo {
+    status: Status,
+    read_bytes_per_sec: Option<u64>,
+    write_bytes_per_sec: Option<u64>,
+    interval_ms: Option<u64>,
+    device_count: Option<u32>,
+    issue: Option<DataIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkIo {
+    status: Status,
+    rx_bytes_per_sec: Option<u64>,
+    tx_bytes_per_sec: Option<u64>,
+    total_rx_bytes: Option<u64>,
+    total_tx_bytes: Option<u64>,
+    interval_ms: Option<u64>,
+    interface_count: Option<u32>,
+    issue: Option<DataIssue>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SampleError {
     Timeout,
@@ -99,18 +175,39 @@ pub(crate) enum SampleError {
     Paused,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Metrics {
     state: Arc<Mutex<SamplingState>>,
+    storage_gate: Arc<Semaphore>,
     hidden: Arc<AtomicBool>,
     visibility_generation: Arc<AtomicU64>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SamplingState::default())),
+            storage_gate: Arc::new(Semaphore::new(1)),
+            hidden: Arc::new(AtomicBool::new(false)),
+            visibility_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct InFlightSample {
+    generation: u64,
+    rx: watch::Receiver<Option<Result<SystemSnapshot, SampleError>>>,
 }
 
 #[derive(Default)]
 struct SamplingState {
     visibility_generation: u64,
     baseline: Option<(Instant, CpuCounters)>,
+    disk_baseline: Option<(Instant, BTreeMap<String, DiskDeviceCounters>)>,
+    net_baseline: Option<(Instant, BTreeMap<String, NetIfaceCounters>)>,
     last: Option<(Instant, SystemSnapshot)>,
+    in_flight: Option<InFlightSample>,
 }
 
 impl Metrics {
@@ -124,65 +221,201 @@ impl Metrics {
     }
 
     pub(crate) async fn snapshot(&self) -> Result<SystemSnapshot, SampleError> {
-        self.snapshot_with(Instant::now(), || Procfs::default().read())
+        self.snapshot_procfs(Instant::now(), Procfs::default())
             .await
     }
 
+    async fn snapshot_procfs(
+        &self,
+        requested_at: Instant,
+        procfs: Procfs,
+    ) -> Result<SystemSnapshot, SampleError> {
+        let (fast_reader, storage_probe) = procfs.into_parts();
+        let storage_gate = Arc::clone(&self.storage_gate);
+        self.run_sample(requested_at, move |paused| async move {
+            let fast_paused = paused.clone();
+            let fast_job = async_runtime::spawn_blocking(move || {
+                if fast_paused() {
+                    return Err(SampleError::Paused);
+                }
+                let fast = fast_reader.read();
+                if fast_paused() {
+                    return Err(SampleError::Paused);
+                }
+                let now = Instant::now();
+                let sampled_at = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .map_err(|_| SampleError::Internal)?;
+                Ok((fast, now, sampled_at))
+            });
+            let storage = sample_storage(storage_gate, storage_probe, paused).await;
+            let (fast, now, sampled_at) = fast_job.await.map_err(|_| SampleError::Internal)??;
+            Ok((fast.into_sample(storage), now, sampled_at))
+        })
+        .await
+    }
+
+    #[cfg(test)]
     async fn snapshot_with(
         &self,
         requested_at: Instant,
         read: impl FnOnce() -> ProcfsSample + Send + 'static,
     ) -> Result<SystemSnapshot, SampleError> {
+        self.run_sample(requested_at, move |paused| async move {
+            let job = async_runtime::spawn_blocking(move || {
+                if paused() {
+                    return Err(SampleError::Paused);
+                }
+                let raw = read();
+                if paused() {
+                    return Err(SampleError::Paused);
+                }
+                let now = Instant::now();
+                let sampled_at = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .map_err(|_| SampleError::Internal)?;
+                Ok((raw, now, sampled_at))
+            });
+            job.await.map_err(|_| SampleError::Internal)?
+        })
+        .await
+    }
+
+    async fn run_sample<F, Fut>(
+        &self,
+        requested_at: Instant,
+        sample: F,
+    ) -> Result<SystemSnapshot, SampleError>
+    where
+        F: FnOnce(Arc<dyn Fn() -> bool + Send + Sync>) -> Fut,
+        Fut: std::future::Future<Output = Result<(ProcfsSample, Instant, String), SampleError>>,
+    {
         let visibility = Arc::clone(&self.visibility_generation);
         let generation = visibility.load(Ordering::SeqCst);
         let hidden = Arc::clone(&self.hidden);
-        let paused = move || {
+        let paused: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
             hidden.load(Ordering::SeqCst) || visibility.load(Ordering::SeqCst) != generation
-        };
+        });
         let deadline = tokio::time::Instant::from_std(requested_at + COMMAND_DEADLINE);
-        let lock = Arc::clone(&self.state).lock_owned();
-        let mut state = tokio::time::timeout_at(deadline, lock)
+
+        let tx = {
+            let mut state = tokio::time::timeout_at(deadline, self.state.lock())
+                .await
+                .map_err(|_| SampleError::Timeout)?;
+
+            if paused() {
+                return Err(SampleError::Paused);
+            }
+            if state.visibility_generation != generation {
+                *state = SamplingState {
+                    visibility_generation: generation,
+                    ..SamplingState::default()
+                };
+            }
+            if let Some((completed_at, snapshot)) = &state.last
+                && requested_at.saturating_duration_since(*completed_at) < COALESCE_FOR
+            {
+                return Ok(snapshot.clone());
+            }
+            if let Some(inflight) = &state.in_flight
+                && inflight.generation == generation
+                && inflight.rx.borrow().is_none()
+                && inflight.rx.has_changed().is_ok()
+            {
+                let mut rx = inflight.rx.clone();
+                drop(state);
+                return Self::await_in_flight(&mut rx, deadline, paused.as_ref()).await;
+            }
+
+            let (tx, rx) = watch::channel(None);
+            state.in_flight = Some(InFlightSample { generation, rx });
+            tx
+        };
+
+        let sampled = tokio::time::timeout_at(deadline, sample(Arc::clone(&paused)))
+            .await
+            .map_err(|_| SampleError::Timeout)?;
+        let (raw, sample_instant, sampled_at) = match sampled {
+            Ok(values) => values,
+            Err(error) => {
+                let _ = tx.send(Some(Err(error)));
+                return Err(error);
+            }
+        };
+
+        let mut state = tokio::time::timeout_at(deadline, self.state.lock())
             .await
             .map_err(|_| SampleError::Timeout)?;
 
-        if paused() {
+        if paused() || state.visibility_generation != generation {
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|inflight| inflight.generation == generation)
+            {
+                state.in_flight = None;
+            }
+            let _ = tx.send(Some(Err(SampleError::Paused)));
             return Err(SampleError::Paused);
         }
-        if state.visibility_generation != generation {
-            *state = SamplingState {
-                visibility_generation: generation,
-                ..SamplingState::default()
-            };
-        }
-        if let Some((completed_at, snapshot)) = &state.last
-            && requested_at.saturating_duration_since(*completed_at) < COALESCE_FOR
+
+        if let Some((latest_at, latest_snapshot)) = &state.last
+            && sample_instant <= *latest_at
         {
-            return Ok(snapshot.clone());
+            let snapshot = latest_snapshot.clone();
+            state.in_flight = None;
+            let _ = tx.send(Some(Ok(snapshot.clone())));
+            return Ok(snapshot);
         }
 
-        // The blocking job owns the guard until it finishes, even if an
-        // awaiting command times out. Only that job can advance the baseline.
-        let job = async_runtime::spawn_blocking(move || {
-            if paused() {
-                return Err(SampleError::Paused);
-            }
-            let raw = read();
-            if paused() {
-                return Err(SampleError::Paused);
-            }
-            let now = Instant::now();
-            let sampled_at = OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .map_err(|_| SampleError::Internal)?;
-            let snapshot = state.record(raw, now, sampled_at);
-            state.last = Some((now, snapshot.clone()));
-            Ok(snapshot)
-        });
+        let snapshot = state.record(raw, sample_instant, sampled_at);
+        state.last = Some((sample_instant, snapshot.clone()));
+        state.in_flight = None;
+        let _ = tx.send(Some(Ok(snapshot.clone())));
+        Ok(snapshot)
+    }
 
-        tokio::time::timeout_at(deadline, job)
-            .await
-            .map_err(|_| SampleError::Timeout)?
-            .map_err(|_| SampleError::Internal)?
+    async fn await_in_flight(
+        rx: &mut watch::Receiver<Option<Result<SystemSnapshot, SampleError>>>,
+        deadline: tokio::time::Instant,
+        paused: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<SystemSnapshot, SampleError> {
+        loop {
+            if paused() {
+                return Err(SampleError::Paused);
+            }
+            if let Some(result) = rx.borrow_and_update().clone() {
+                return result;
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Err(SampleError::Timeout),
+            }
+        }
+    }
+}
+
+async fn sample_storage(
+    storage_gate: Arc<Semaphore>,
+    storage_probe: Arc<dyn StorageProbe>,
+    paused: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Storage {
+    if paused() {
+        return Storage::unavailable(IssueCode::ReadFailed);
+    }
+    let Ok(permit) = storage_gate.try_acquire_owned() else {
+        return Storage::unavailable(IssueCode::ReadFailed);
+    };
+    let job = async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        if paused() {
+            return Storage::unavailable(IssueCode::ReadFailed);
+        }
+        storage_probe.read_storage()
+    });
+    match tokio::time::timeout(STORAGE_PROBE_TIMEOUT, job).await {
+        Ok(Ok(storage)) => storage,
+        Ok(Err(_)) | Err(_) => Storage::unavailable(IssueCode::ReadFailed),
     }
 }
 
@@ -218,10 +451,47 @@ impl SamplingState {
                 issue: Some(DataIssue::new(Source::Memory, code)),
             },
         };
+        let swap = Swap::from_result(sample.swap);
+        let load_average = LoadAverage::from_result(sample.load_average);
+        let disk_io = match sample.disk_io {
+            Ok(current) => {
+                let baseline = self.disk_baseline.replace((now, current.devices.clone()));
+                let comparison = baseline.and_then(|(then, previous)| {
+                    let interval = now.saturating_duration_since(then);
+                    (interval <= BASELINE_MAX_AGE).then_some((interval, previous))
+                });
+                DiskIo::from_comparison(current, comparison)
+            }
+            Err(code) => {
+                self.disk_baseline = None;
+                DiskIo::unavailable(code)
+            }
+        };
+        let network = match sample.network {
+            Ok(current) => {
+                let baseline = self.net_baseline.replace((now, current.interfaces.clone()));
+                let comparison = baseline.and_then(|(then, previous)| {
+                    let interval = now.saturating_duration_since(then);
+                    (interval <= BASELINE_MAX_AGE).then_some((interval, previous))
+                });
+                NetworkIo::from_comparison(current, comparison)
+            }
+            Err(code) => {
+                self.net_baseline = None;
+                NetworkIo::unavailable(code)
+            }
+        };
+
         SystemSnapshot {
             sampled_at,
             cpu,
             memory,
+            swap,
+            load_average,
+            storage: sample.storage,
+            disk_io,
+            network,
+            thermals: sample.thermals,
         }
     }
 }
@@ -255,4 +525,234 @@ impl Cpu {
             issue: Some(DataIssue::new(Source::Cpu, code)),
         }
     }
+}
+
+impl Swap {
+    fn from_result(result: Result<SwapBytes, IssueCode>) -> Self {
+        match result {
+            Ok(SwapBytes::Active { total, available }) => Self {
+                status: SwapStatus::Ready,
+                total_bytes: Some(total),
+                available_bytes: Some(available),
+                used_bytes: Some(total - available),
+                issue: None,
+            },
+            Ok(SwapBytes::NotConfigured) => Self {
+                status: SwapStatus::NotConfigured,
+                total_bytes: Some(0),
+                available_bytes: Some(0),
+                used_bytes: Some(0),
+                issue: None,
+            },
+            Err(code) => Self {
+                status: SwapStatus::Unavailable,
+                total_bytes: None,
+                available_bytes: None,
+                used_bytes: None,
+                issue: Some(DataIssue::new(Source::Swap, code)),
+            },
+        }
+    }
+}
+
+impl LoadAverage {
+    fn from_result(result: Result<LoadAverageSample, IssueCode>) -> Self {
+        match result {
+            Ok(sample) => Self {
+                status: Status::Ready,
+                one: Some(sample.one),
+                five: Some(sample.five),
+                fifteen: Some(sample.fifteen),
+                logical_cores: Some(sample.logical_cores),
+                issue: None,
+            },
+            Err(code) => Self {
+                status: Status::Unavailable,
+                one: None,
+                five: None,
+                fifteen: None,
+                logical_cores: None,
+                issue: Some(DataIssue::new(Source::LoadAverage, code)),
+            },
+        }
+    }
+}
+
+impl DiskIo {
+    fn from_comparison(
+        current: DiskIoSample,
+        comparison: Option<(Duration, BTreeMap<String, DiskDeviceCounters>)>,
+    ) -> Self {
+        let device_count = current.devices.len() as u32;
+        let Some((interval, previous)) = comparison else {
+            return Self {
+                status: Status::Initializing,
+                read_bytes_per_sec: None,
+                write_bytes_per_sec: None,
+                interval_ms: None,
+                device_count: Some(device_count),
+                issue: None,
+            };
+        };
+        let elapsed_ns = interval.as_nanos();
+        if elapsed_ns == 0 {
+            return Self::unavailable(IssueCode::NoTimeDelta);
+        }
+
+        let mut matched = 0usize;
+        let mut read_delta = 0u128;
+        let mut write_delta = 0u128;
+        for (name, now_counters) in &current.devices {
+            if let Some(prev_counters) = previous.get(name) {
+                let Some(rd) = now_counters
+                    .read_bytes
+                    .checked_sub(prev_counters.read_bytes)
+                else {
+                    return Self::unavailable(IssueCode::CountersReset);
+                };
+                let Some(wr) = now_counters
+                    .write_bytes
+                    .checked_sub(prev_counters.write_bytes)
+                else {
+                    return Self::unavailable(IssueCode::CountersReset);
+                };
+                read_delta = read_delta.saturating_add(rd);
+                write_delta = write_delta.saturating_add(wr);
+                matched += 1;
+            }
+        }
+        if matched < current.devices.len() {
+            return Self {
+                status: Status::Initializing,
+                read_bytes_per_sec: None,
+                write_bytes_per_sec: None,
+                interval_ms: None,
+                device_count: Some(device_count),
+                issue: None,
+            };
+        }
+
+        let Some(read_bps) = rate_bytes_per_sec(read_delta, elapsed_ns) else {
+            return Self::unavailable(IssueCode::MalformedData);
+        };
+        let Some(write_bps) = rate_bytes_per_sec(write_delta, elapsed_ns) else {
+            return Self::unavailable(IssueCode::MalformedData);
+        };
+
+        Self {
+            status: Status::Ready,
+            read_bytes_per_sec: Some(read_bps),
+            write_bytes_per_sec: Some(write_bps),
+            interval_ms: Some(interval.as_millis() as u64),
+            device_count: Some(device_count),
+            issue: None,
+        }
+    }
+
+    fn unavailable(code: IssueCode) -> Self {
+        Self {
+            status: Status::Unavailable,
+            read_bytes_per_sec: None,
+            write_bytes_per_sec: None,
+            interval_ms: None,
+            device_count: None,
+            issue: Some(DataIssue::new(Source::DiskIo, code)),
+        }
+    }
+}
+
+impl NetworkIo {
+    fn from_comparison(
+        current: NetworkSample,
+        comparison: Option<(Duration, BTreeMap<String, NetIfaceCounters>)>,
+    ) -> Self {
+        if current.interfaces.is_empty() {
+            return Self::unavailable(IssueCode::SourceMissing);
+        }
+        let interface_count = current.interfaces.len() as u32;
+        let Some((interval, previous)) = comparison else {
+            return Self {
+                status: Status::Initializing,
+                rx_bytes_per_sec: None,
+                tx_bytes_per_sec: None,
+                total_rx_bytes: Some(current.total_rx_bytes),
+                total_tx_bytes: Some(current.total_tx_bytes),
+                interval_ms: None,
+                interface_count: Some(interface_count),
+                issue: None,
+            };
+        };
+        let elapsed_ns = interval.as_nanos();
+        if elapsed_ns == 0 {
+            return Self::unavailable(IssueCode::NoTimeDelta);
+        }
+
+        let mut matched = 0usize;
+        let mut rx_delta = 0u128;
+        let mut tx_delta = 0u128;
+        for (name, now_counters) in &current.interfaces {
+            if let Some(prev_counters) = previous.get(name) {
+                let Some(rx) = now_counters.rx_bytes.checked_sub(prev_counters.rx_bytes) else {
+                    return Self::unavailable(IssueCode::CountersReset);
+                };
+                let Some(tx) = now_counters.tx_bytes.checked_sub(prev_counters.tx_bytes) else {
+                    return Self::unavailable(IssueCode::CountersReset);
+                };
+                rx_delta = rx_delta.saturating_add(u128::from(rx));
+                tx_delta = tx_delta.saturating_add(u128::from(tx));
+                matched += 1;
+            }
+        }
+        if matched < current.interfaces.len() {
+            return Self {
+                status: Status::Initializing,
+                rx_bytes_per_sec: None,
+                tx_bytes_per_sec: None,
+                total_rx_bytes: Some(current.total_rx_bytes),
+                total_tx_bytes: Some(current.total_tx_bytes),
+                interval_ms: None,
+                interface_count: Some(interface_count),
+                issue: None,
+            };
+        }
+
+        let Some(rx_bps) = rate_bytes_per_sec(rx_delta, elapsed_ns) else {
+            return Self::unavailable(IssueCode::MalformedData);
+        };
+        let Some(tx_bps) = rate_bytes_per_sec(tx_delta, elapsed_ns) else {
+            return Self::unavailable(IssueCode::MalformedData);
+        };
+
+        Self {
+            status: Status::Ready,
+            rx_bytes_per_sec: Some(rx_bps),
+            tx_bytes_per_sec: Some(tx_bps),
+            total_rx_bytes: Some(current.total_rx_bytes),
+            total_tx_bytes: Some(current.total_tx_bytes),
+            interval_ms: Some(interval.as_millis() as u64),
+            interface_count: Some(interface_count),
+            issue: None,
+        }
+    }
+
+    fn unavailable(code: IssueCode) -> Self {
+        Self {
+            status: Status::Unavailable,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
+            total_rx_bytes: None,
+            total_tx_bytes: None,
+            interval_ms: None,
+            interface_count: None,
+            issue: Some(DataIssue::new(Source::Network, code)),
+        }
+    }
+}
+
+fn rate_bytes_per_sec(delta_bytes: u128, elapsed_ns: u128) -> Option<u64> {
+    let scaled = delta_bytes.checked_mul(1_000_000_000)?;
+    let rate = scaled / elapsed_ns;
+    u64::try_from(rate)
+        .ok()
+        .filter(|&bytes| bytes <= MAX_SAFE_INTEGER)
 }

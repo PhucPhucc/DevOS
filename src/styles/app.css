@@ -631,6 +631,222 @@ kbd {
   .metric-chart svg { height: 180px; }
 }
 
+.system-subsystems {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--color-border);
+  border-block-end: 1px solid var(--color-border);
+}
+
+.subsystem-card {
+  contain: layout paint;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-block-size: 168px;
+  background: var(--color-canvas);
+}
+
+.subsystem-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4) 0;
+}
+
+.subsystem-heading h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 14px;
+}
+
+.subsystem-heading h2 svg { color: var(--color-muted); }
+
+.subsystem-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) var(--space-4) var(--space-3);
+}
+
+.subsystem-block {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.subsystem-divider {
+  border-block-start: 1px solid var(--color-border-subtle);
+}
+
+.subsystem-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.subsystem-label {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.subsystem-mount-scope {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.subsystem-value {
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.subsystem-value > span {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.subsystem-detail {
+  font-size: 12px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subsystem-bar {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.subsystem-bar-track { fill: var(--color-border-subtle); }
+.subsystem-bar-fill { fill: var(--color-accent); }
+
+.subsystem-mounts {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.subsystem-mount {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.subsystem-load-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.subsystem-load-grid dt,
+.subsystem-rate-grid dt {
+  font-size: 12px;
+}
+
+.subsystem-rate-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.subsystem-rate-grid > div + div {
+  border-inline-start: 1px solid var(--color-border-subtle);
+  padding-inline-start: var(--space-2);
+}
+
+.thermal-sensor-list {
+  display: grid;
+  gap: 0;
+}
+
+.thermal-sensor-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: 5px;
+  min-width: 0;
+}
+
+.thermal-sensor-row + .thermal-sensor-row {
+  border-block-start: 1px solid var(--color-border-subtle);
+}
+
+.thermal-sensor-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.thermal-sensor-reading {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.thermal-sensor-crit {
+  font-size: 11px;
+}
+
+.subsystem-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: 28px;
+  padding-inline: var(--space-4);
+  border-block-start: 1px solid var(--color-border);
+  background: var(--color-surface-subtle);
+  font-size: 12px;
+}
+
+.subsystem-status {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subsystem-footer[data-stale='true'] .subsystem-status {
+  color: var(--color-warning);
+}
+
+.subsystem-time {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 719px) {
+  .system-subsystems { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 640px) {
+  .system-kpis { grid-template-columns: minmax(0, 1fr); }
+  .metric-summary + .metric-summary {
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--color-border);
+  }
+}
+
 .route-content[data-view='/services'] { overflow: hidden; }
 .services-workbench, .services-panes { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 

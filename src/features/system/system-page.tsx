@@ -4,9 +4,10 @@ import { samplingLabels } from '../../app/status-bar';
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { StatusIndicator } from '../../components/ui/status-indicator';
 import type { ReactNode } from 'react';
-import { formatBytes, HistoryChart, metricFeedback } from './system-display';
+import { formatBytes, HistoryChart, metricFeedback, resolveSubsystem } from './system-display';
 import type { MonitorData } from './system-monitor';
 import { useSystemMonitor } from './system-provider';
+import { NetworkCard, StorageDiskCard, SwapLoadCard, ThermalsCard } from './system-subsystems';
 
 function MetricSummary({ title, icon, value, total, detail, stale, sampledAt }: {
   title: string;
@@ -67,6 +68,12 @@ export function SystemScreen({ data, refresh, cadence }: {
   const memory = data.memory?.reading;
   const cpuFeedback = metricFeedback(data, 'cpu');
   const memoryFeedback = metricFeedback(data, 'memory');
+  const swap = resolveSubsystem(data, 'swap');
+  const loadAverage = resolveSubsystem(data, 'loadAverage');
+  const storage = resolveSubsystem(data, 'storage');
+  const diskIo = resolveSubsystem(data, 'diskIo');
+  const network = resolveSubsystem(data, 'network');
+  const thermals = resolveSubsystem(data, 'thermals');
 
   return (
     <>
@@ -90,6 +97,12 @@ export function SystemScreen({ data, refresh, cadence }: {
           <MetricChartPane title="RAM" {...memoryFeedback}>
             <HistoryChart history={data.history} field="memoryPercent" label="Recent RAM used, 0 to 100 percent." />
           </MetricChartPane>
+        </div>
+        <div className="system-subsystems">
+          <SwapLoadCard swap={swap} loadAverage={loadAverage} />
+          <StorageDiskCard storage={storage} diskIo={diskIo} />
+          <NetworkCard network={network} />
+          <ThermalsCard thermals={thermals} />
         </div>
       </div>
     </>

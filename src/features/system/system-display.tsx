@@ -1,8 +1,8 @@
 import { memo } from 'react';
-import type { SystemIssueCode } from '../../ipc/system';
+import type { SystemIssueCode, SystemSource } from '../../ipc/system';
 import type { HistoryPoint, MonitorData } from './system-monitor';
 
-const STALE_AFTER_MS = 12_000;
+export const STALE_AFTER_MS = 12_000;
 const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 const issueText: Record<SystemIssueCode, string> = {
   SOURCE_MISSING: 'Kernel data is missing.',
@@ -11,16 +11,171 @@ const issueText: Record<SystemIssueCode, string> = {
   MALFORMED_DATA: 'Kernel data could not be parsed.',
   COUNTERS_RESET: 'CPU counters reset.',
   NO_CPU_DELTA: 'CPU counters did not advance.',
+  NO_TIME_DELTA: 'Sample interval was too short to measure throughput.',
   LIMIT_REACHED: 'Kernel data exceeded the read limit.',
+  UNSUPPORTED_FS: 'Unsupported network or virtual filesystem skipped.',
 };
 
+export function formatSubsystemIssue(
+  source: SystemSource,
+  code: SystemIssueCode,
+  partial = false,
+): string {
+  if (code === 'SOURCE_MISSING') {
+    switch (source) {
+      case 'diskIo':
+        return 'No whole block devices exposed.';
+      case 'thermals':
+        return 'No readable hardware thermal sensors exposed.';
+      case 'swap':
+        return 'Swap metrics are missing from kernel data.';
+      case 'loadAverage':
+        return 'Load average data is missing.';
+      case 'storage':
+        return 'Storage mount could not be found.';
+      case 'network':
+        return 'No active non-loopback network interfaces.';
+      default:
+        return issueText.SOURCE_MISSING;
+    }
+  }
+  if (code === 'COUNTERS_RESET') {
+    if (source === 'diskIo') return 'Disk I/O counters reset.';
+    if (source === 'network') return 'Network counters reset.';
+  }
+  if (code === 'UNSUPPORTED_FS' && source === 'storage' && partial) {
+    return 'Home folder uses an unsupported network or virtual filesystem.';
+  }
+  return issueText[code];
+}
+
 export function formatBytes(bytes: number) {
+  let value = bytes;
   let unit = 0;
-  while (bytes >= 1_024 && unit < units.length - 1) {
-    bytes /= 1_024;
+  while (value >= 1_024 && unit < units.length - 1) {
+    value /= 1_024;
     unit++;
   }
-  return `${unit === 0 ? bytes : bytes.toFixed(1)} ${units[unit]}`;
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+}
+
+export function formatRate(bytesPerSec: number) {
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatUsagePercent(usedBytes: number, totalBytes: number): number {
+  if (totalBytes <= 0) return 0;
+  return Math.min(100, Math.max(0, (100 * usedBytes) / totalBytes));
+}
+
+export type SubsystemKey = 'swap' | 'loadAverage' | 'storage' | 'diskIo' | 'network' | 'thermals';
+
+export type ResolvedSubsystem<K extends SubsystemKey> = {
+  last: MonitorData[K];
+  latest: NonNullable<MonitorData['snapshot']>[K];
+  sampledAt: string | undefined;
+  stale: boolean;
+  initializing: boolean;
+  partialReason: string | null;
+  status: string;
+  badgeLabel: 'Live' | 'Stale' | 'Partial' | 'Sampling' | 'Unavailable' | 'Paused';
+  badgeTone: 'success' | 'warning' | 'danger' | 'neutral';
+};
+
+const initializingStatus: Partial<Record<SubsystemKey, string>> = {
+  diskIo: 'Sampling disk I/O',
+  network: 'Sampling network',
+};
+
+export function resolveSubsystem<K extends SubsystemKey>(
+  data: MonitorData,
+  key: K,
+): ResolvedSubsystem<K> {
+  const last = data[key];
+  const latest = data.snapshot?.[key];
+  const zeroActiveNetwork = Boolean(
+    key === 'network' && latest && 'interfaceCount' in latest && latest.interfaceCount === 0,
+  );
+  const latestVerified = Boolean(
+    latest &&
+      !zeroActiveNetwork &&
+      (latest.status === 'ready' || (key === 'swap' && latest.status === 'notConfigured')),
+  );
+  const aged = Boolean(last && data.now - Date.parse(last.sampledAt) > STALE_AFTER_MS);
+  const stale = Boolean(
+    last && (!data.active || data.awaitingFresh || data.failure || !latestVerified || aged),
+  );
+  const sampledAt = last?.sampledAt ?? (latest ? data.snapshot?.sampledAt : undefined);
+  const initializing = Boolean(
+    !last && !zeroActiveNetwork && latest && 'status' in latest && latest.status === 'initializing',
+  );
+
+  const partialReason =
+    !stale && latest?.status === 'ready' && latest.issue
+      ? formatSubsystemIssue(key, latest.issue.code, true)
+      : null;
+
+  let status = 'Current sample';
+  if (!data.active) {
+    status = 'Paused';
+  } else if (data.failure) {
+    status = data.failure.message;
+  } else if (partialReason) {
+    status = `Partial · ${partialReason}`;
+  } else if (latest && latest.issue) {
+    status = formatSubsystemIssue(key, latest.issue.code);
+  } else if (zeroActiveNetwork) {
+    status = 'No active non-loopback network interfaces.';
+  } else if (initializing) {
+    status = initializingStatus[key] ?? 'Collecting baseline';
+  } else if (data.awaitingFresh || !latest || aged) {
+    status = 'Waiting for a fresh sample';
+  }
+
+  let badgeLabel: ResolvedSubsystem<K>['badgeLabel'] = 'Live';
+  let badgeTone: ResolvedSubsystem<K>['badgeTone'] = 'success';
+
+  if (stale) {
+    badgeLabel = 'Stale';
+    badgeTone = 'warning';
+  } else if (!data.active && !last) {
+    badgeLabel = 'Paused';
+    badgeTone = 'neutral';
+  } else if (partialReason) {
+    badgeLabel = 'Partial';
+    badgeTone = 'warning';
+  } else if (initializing) {
+    badgeLabel = 'Sampling';
+    badgeTone = 'neutral';
+  } else if (!last) {
+    if (data.failure) {
+      badgeLabel = 'Unavailable';
+      badgeTone = 'danger';
+    } else if (latest?.status === 'unavailable' || zeroActiveNetwork) {
+      badgeLabel = 'Unavailable';
+      badgeTone =
+        latest?.status !== 'unavailable' ||
+        latest.issue.code === 'SOURCE_MISSING' ||
+        latest.issue.code === 'COUNTERS_RESET'
+          ? 'neutral'
+          : 'warning';
+    } else {
+      badgeLabel = 'Sampling';
+      badgeTone = 'neutral';
+    }
+  }
+
+  return {
+    last,
+    latest,
+    sampledAt,
+    stale,
+    initializing,
+    partialReason,
+    status,
+    badgeLabel,
+    badgeTone,
+  };
 }
 
 export function metricFeedback(data: MonitorData, metric: 'cpu' | 'memory') {
