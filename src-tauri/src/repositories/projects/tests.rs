@@ -651,3 +651,112 @@ fn linux_probe_reads_real_btrfs_identity_when_running_on_btrfs() {
         assert!(reopened.identity.root_identity.starts_with("posix:v1:dev="));
     }
 }
+
+#[test]
+fn remove_checked_rejects_service_count_mismatch_and_active_runs_before_cascading() {
+    block_on(async {
+        let fixture = tempfile::tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let project_dir = fixture.path().join("checked-remove-proj");
+        fs::create_dir(&project_dir).unwrap();
+
+        let storage = SettingsRepository::open(&app_data).await.unwrap();
+        let repository = storage.projects();
+        let (_, registered) = repository.register(project_dir).await.unwrap();
+        let project_id = Uuid::parse_str(&registered.id).unwrap();
+
+        let service_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO service_definitions (
+                id, project_id, name, executable, args_json, relative_cwd,
+                approval_digest, approved_at, created_at, updated_at
+             ) VALUES (?, ?, 'Web', '/bin/sh', '[]', '', 'digest', 't', 't', 't')",
+        )
+        .bind(&service_id)
+        .bind(project_id.to_string())
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(repository.service_count(project_id).await.unwrap(), 1);
+
+        // 1. Stale service count (concurrent service creation or deletion while confirmation dialog was open).
+        assert!(matches!(
+            repository.remove_checked(project_id, 0).await,
+            Err(ProjectError::RemoveConflict)
+        ));
+        assert!(matches!(
+            repository.remove_checked(project_id, 2).await,
+            Err(ProjectError::RemoveConflict)
+        ));
+        assert_eq!(repository.list().await.unwrap().len(), 1);
+        assert_eq!(repository.service_count(project_id).await.unwrap(), 1);
+
+        // 2. Active run in starting/running/stopping blocks remove_checked with RemoveConflict.
+        let run_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO service_runs (id, service_id, state, started_at)
+             VALUES (?, ?, 'starting', '2026-11-25T00:00:00.000Z')",
+        )
+        .bind(&run_id)
+        .bind(&service_id)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        for active_state in ["starting", "running", "stopping"] {
+            sqlx::query("UPDATE service_runs SET state = ? WHERE id = ?")
+                .bind(active_state)
+                .bind(&run_id)
+                .execute(storage.pool())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    repository.remove_checked(project_id, 1).await,
+                    Err(ProjectError::RemoveConflict)
+                ),
+                "remove_checked must reject active state {active_state}"
+            );
+            assert_eq!(repository.list().await.unwrap().len(), 1);
+        }
+
+        // 3. Terminal runs (exited, failed, unknown) allow remove_checked and cascade cleanly.
+        sqlx::query("UPDATE service_runs SET state = 'exited' WHERE id = ?")
+            .bind(&run_id)
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        for terminal_state in ["failed", "unknown"] {
+            sqlx::query(
+                "INSERT INTO service_runs (id, service_id, state, started_at)
+                 VALUES (?, ?, ?, '2026-11-25T00:01:00.000Z')",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&service_id)
+            .bind(terminal_state)
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        }
+
+        repository.remove_checked(project_id, 1).await.unwrap();
+        assert!(repository.list().await.unwrap().is_empty());
+        let remaining_services: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM service_definitions")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+        let remaining_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM service_runs")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(remaining_services, 0);
+        assert_eq!(remaining_runs, 0);
+
+        assert!(matches!(
+            repository.remove_checked(project_id, 0).await,
+            Err(ProjectError::NotFound)
+        ));
+    });
+}

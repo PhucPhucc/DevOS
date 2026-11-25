@@ -143,12 +143,12 @@ export type ServiceRun = {
   startedAt: string;
   endedAt: string | null;
   exitCode: number | null;
-  signal: string | number | null;
+  signal: string | null;
   outcomeReason: string | null;
   forceStopAvailable: boolean;
-  stopRetryAvailable?: boolean;
+  stopRetryAvailable: boolean;
   escapedDescendantsWarning: boolean;
-  health?: ServiceRunHealth | null;
+  health: ServiceRunHealth | null;
 };
 
 export type ServiceRunList = {
@@ -226,7 +226,7 @@ async function invokeServices<T extends keyof Commands>(
   try {
     return await invoke<Commands[T]['result']>(command, args);
   } catch (error) {
-    throw normalizeIpcError(error, 'DevOS could not complete the service definition request.');
+    throw normalizeIpcError(error, 'DevOS could not complete the service request.');
   }
 }
 

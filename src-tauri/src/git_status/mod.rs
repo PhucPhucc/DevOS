@@ -130,7 +130,15 @@ async fn supervise(mut command: Command, deadline: Duration) -> Result<Status, U
 
 pub fn is_worker_request(mut arguments: impl Iterator<Item = OsString>) -> bool {
     let _ = arguments.next();
-    arguments.next().is_some_and(|arg| arg == WORKER_ARGUMENT) && arguments.next().is_none()
+    arguments.next().as_deref() == Some(std::ffi::OsStr::new(WORKER_ARGUMENT))
+}
+
+pub fn parse_worker_request(mut arguments: impl Iterator<Item = OsString>) -> Option<()> {
+    let _ = arguments.next()?;
+    if arguments.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARGUMENT)) {
+        return None;
+    }
+    arguments.next().is_none().then_some(())
 }
 
 pub fn run_worker(descriptors_closed: bool) -> ExitCode {
@@ -268,5 +276,42 @@ mod tests {
                 Err(Unavailable::EngineUnavailable)
             ));
         });
+    }
+
+    #[test]
+    fn worker_argument_detection_catches_malformed_invocations() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(!is_worker_request(args(&["devos"])));
+        assert!(!is_worker_request(args(&["devos", "--other"])));
+        assert_eq!(parse_worker_request(args(&["devos"])), None);
+
+        assert!(is_worker_request(args(&[
+            "devos",
+            "--devos-git-status-worker"
+        ])));
+        assert_eq!(
+            parse_worker_request(args(&["devos", "--devos-git-status-worker"])),
+            Some(())
+        );
+
+        assert!(is_worker_request(args(&[
+            "devos",
+            "--devos-git-status-worker",
+            "--unexpected"
+        ])));
+        assert_eq!(
+            parse_worker_request(args(&[
+                "devos",
+                "--devos-git-status-worker",
+                "--unexpected"
+            ])),
+            None
+        );
     }
 }

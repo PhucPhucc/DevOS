@@ -3,6 +3,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MutationObserver, QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { observeWindowAttention } from '../src/app/window-attention';
+import { resolveLogScrollContainer } from '../src/components/ui/log-viewer';
 import {
   emptyFeed, listenerKey, ListenerMonitor, processKey, type Feed,
 } from '../src/features/services/listener-monitor';
@@ -13,6 +14,7 @@ import {
   formatRunStateBadge,
   formatServiceHealthBadge,
   formatServiceMutationFeedback,
+  hasSkippedTailEntries,
   hasTrackedSubdirectoryMismatch,
   isNameOnlyServiceEdit,
   matchesTrackedScriptCommand,
@@ -20,13 +22,16 @@ import {
   mergeServiceRunLogs,
   purgeServiceLogsForService,
   safeLogText,
+  serviceDefinitionsQuery,
   ServiceRunLogsMonitor,
   serviceRunLogsKey,
   serviceRunLogsStatusKey,
   serviceRunsKey,
   ServiceRunsMonitor,
   serviceRunsStatusKey,
+  sliceRenderedLogWindow,
   startServiceMutationOptions,
+  upsertServiceDefinition,
   upsertServiceRun,
   upsertServiceRunLogs,
   type ServiceRunLogsStatus,
@@ -342,6 +347,7 @@ const fixtureProject: Project = {
   name: 'web-app',
   createdAt: stamp,
   rootState: 'available',
+  canReverify: false,
   manifests: ['package.json'],
 };
 
@@ -481,6 +487,9 @@ test('tracked command detection and name-only edit helpers preserve approval bou
   expect(matchesTrackedScriptCommand('/usr/bin/pnpm', ['run', 'dev'], 'dev')).toBe(true);
   expect(matchesTrackedScriptCommand('sh', ['run', 'dev'], 'dev')).toBe(false);
   expect(matchesTrackedScriptCommand('bun', ['exec', 'dev'], 'dev')).toBe(false);
+  expect(matchesTrackedScriptCommand('bun', ['run', '--workspaces'], '--workspaces')).toBe(false);
+  expect(matchesTrackedScriptCommand('bun', ['run', '-e'], '-e')).toBe(false);
+  expect(matchesTrackedScriptCommand('bun', ['run', 'dev\u202e'], 'dev\u202e')).toBe(false);
 
   expect(isNameOnlyServiceEdit(baseService, {
     name: 'Renamed',
@@ -582,7 +591,9 @@ const baseRun: ServiceRun = {
   signal: null,
   outcomeReason: null,
   forceStopAvailable: false,
+  stopRetryAvailable: false,
   escapedDescendantsWarning: false,
+  health: null,
 };
 
 test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escaped notices, history, and supervisor lock banner', () => {
@@ -804,7 +815,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
     state: 'unknown',
     endedAt: '2026-11-23T00:05:00.000Z',
     exitCode: null,
-    signal: 9,
+    signal: 'SIGKILL',
     outcomeReason: 'app_restarted',
     escapedDescendantsWarning: true,
   };
@@ -826,7 +837,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
   expect(lockUnavailableMarkup).toContain('Another DevOS instance owns this profile.');
   expect(lockUnavailableMarkup).toContain('Unknown');
   expect(lockUnavailableMarkup).toContain('aaaaaaaa');
-  expect(lockUnavailableMarkup).toContain('Signal 9');
+  expect(lockUnavailableMarkup).toContain('Signal SIGKILL');
   expect(lockUnavailableMarkup).toContain('DevOS restarted while this run was active');
   expect(lockUnavailableMarkup).toContain('aria-label="Start Frontend" disabled=""');
 
@@ -1078,7 +1089,7 @@ test('ServiceInspector Logs tab renders truthful states, stream badges, bounded 
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
-      logs={{ isPending: true }}
+      logs={{}}
       initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs' }}
     />,
   );
@@ -1219,6 +1230,44 @@ test('ServiceInspector Logs tab renders truthful states, stream badges, bounded 
   expect(richMarkup).toContain('Fatal: bind EADDRINUSE \\u{202e}127.0.0.1:5173');
   expect(richMarkup).not.toContain('>tick 1<');
   expect(richMarkup).toContain('>tick 449<');
+
+  // Pausing Follow freezes the visible 300-line window so incoming tail polls never shift lines under selection
+  const initial350 = Array.from({ length: 350 }, (_, idx) => makeLogEntry(idx + 1));
+  const pausedAt350 = sliceRenderedLogWindow(initial350, {
+    renderLimit: 300,
+    follow: false,
+    pausedEndSeq: 350,
+    seenSeq: 350,
+    latestAvailableSequence: 350,
+  });
+  expect(pausedAt350.shown[0].sequence).toBe(51);
+  expect(pausedAt350.shown[pausedAt350.shown.length - 1].sequence).toBe(350);
+  expect(pausedAt350.hiddenEarlierCount).toBe(50);
+  expect(pausedAt350.unreadBelow).toBe(0);
+
+  const afterIncomingPoll = Array.from({ length: 375 }, (_, idx) => makeLogEntry(idx + 1));
+  const stillPaused = sliceRenderedLogWindow(afterIncomingPoll, {
+    renderLimit: 300,
+    follow: false,
+    pausedEndSeq: 350,
+    seenSeq: 350,
+    latestAvailableSequence: 375,
+  });
+  expect(stillPaused.shown.map((e) => e.sequence)).toEqual(pausedAt350.shown.map((e) => e.sequence));
+  expect(stillPaused.hiddenEarlierCount).toBe(50);
+  expect(stillPaused.unreadBelow).toBe(25);
+
+  const expandedWhilePaused = sliceRenderedLogWindow(afterIncomingPoll, {
+    renderLimit: 600,
+    follow: false,
+    pausedEndSeq: 350,
+    seenSeq: 350,
+    latestAvailableSequence: 375,
+  });
+  expect(expandedWhilePaused.shown[0].sequence).toBe(1);
+  expect(expandedWhilePaused.shown[expandedWhilePaused.shown.length - 1].sequence).toBe(350);
+  expect(expandedWhilePaused.hiddenEarlierCount).toBe(0);
+  expect(expandedWhilePaused.unreadBelow).toBe(25);
 });
 
 test('ServiceRunLogsMonitor polls 1000ms focused / 5000ms unfocused, merges cursors & wraps, loads earlier, and drains once on exit', async () => {
@@ -1291,6 +1340,7 @@ test('ServiceRunLogsMonitor polls 1000ms focused / 5000ms unfocused, merges curs
     input: { runId: baseRun.runId, beforeSequence: 3, limit: 300 },
   });
   expect(client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))?.entries.map((e) => e.sequence)).toEqual([1, 2, 3, 4]);
+  expect(client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))?.hasMoreBefore).toBe(false);
 
   // Next focused tick at +1000ms uses afterSequence: 4 and evicts seq 1 due to firstRetainedSequence: 2
   time.step(999);
@@ -1302,6 +1352,7 @@ test('ServiceRunLogsMonitor polls 1000ms focused / 5000ms unfocused, merges curs
     input: { runId: baseRun.runId, afterSequence: 4, limit: 500 },
   });
   expect(client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))?.entries.map((e) => e.sequence)).toEqual([2, 3, 4, 5]);
+  expect(client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))?.hasMoreBefore).toBe(false);
 
   // Blur slows cadence to 5000ms
   webview.dispatchEvent(new Event('blur'));
@@ -1742,5 +1793,433 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
     );
     expect(failureMarkup).toContain(expectedTitle);
     expect(failureMarkup).toContain(expectedDetail);
+  }
+});
+
+test('mergeServiceRunLogs never latches hasMoreBefore on incremental afterSequence tail polls when firstRetainedSequence is already in cache', () => {
+  const endpoints = ready(inventory([]));
+  const firstPoll = mergeServiceRunLogs(
+    undefined,
+    makeRunLogs({
+      entries: [makeLogEntry(1)],
+      firstRetainedSequence: 1,
+      lastSequence: 1,
+      hasMoreBefore: false,
+    }),
+    'tail',
+  );
+  expect(firstPoll.hasMoreBefore).toBe(false);
+
+  // Server incremental slice [seq 2] has slice[0].sequence (2) > firstRetainedSequence (1), so incoming.hasMoreBefore is true
+  const afterSecondLine = mergeServiceRunLogs(
+    firstPoll,
+    makeRunLogs({
+      entries: [makeLogEntry(2)],
+      firstRetainedSequence: 1,
+      lastSequence: 2,
+      hasMoreBefore: true,
+    }),
+    'tail',
+  );
+  expect(afterSecondLine.entries.map((e) => e.sequence)).toEqual([1, 2]);
+  expect(afterSecondLine.hasMoreBefore).toBe(false);
+
+  // Idle incremental poll with empty slice also keeps hasMoreBefore false while seq 1 is present
+  const afterIdleTick = mergeServiceRunLogs(
+    afterSecondLine,
+    makeRunLogs({
+      entries: [],
+      firstRetainedSequence: 1,
+      lastSequence: 2,
+      hasMoreBefore: true,
+    }),
+    'tail',
+  );
+  expect(afterIdleTick.entries.map((e) => e.sequence)).toEqual([1, 2]);
+  expect(afterIdleTick.hasMoreBefore).toBe(false);
+
+  const markup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+      logs={{ snapshotsByRunId: { [baseRun.runId]: afterIdleTick } }}
+      initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs' }}
+    />,
+  );
+  expect(markup).not.toContain('Earlier retained lines exist in the 1 MiB run buffer');
+  expect(markup).not.toContain('Load earlier');
+});
+
+test('loadEarlier clamps request limit to remaining 2000-entry capacity without creating missing-sequence tail holes', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const calls: GetServiceRunLogsInput[] = [];
+
+  const cached1850 = makeRunLogs({
+    entries: Array.from({ length: 1_850 }, (_, idx) => makeLogEntry(651 + idx)),
+    firstRetainedSequence: 1,
+    lastSequence: 2_500,
+    hasMoreBefore: true,
+  });
+  upsertServiceRunLogs(client, cached1850, 'tail');
+
+  const monitor = new ServiceRunLogsMonitor(
+    client,
+    async (input) => {
+      calls.push(input);
+      if (input.beforeSequence != null) {
+        const count = input.limit ?? 300;
+        const startSeq = input.beforeSequence - count;
+        return makeRunLogs({
+          entries: Array.from({ length: count }, (_, idx) => makeLogEntry(startSeq + idx)),
+          firstRetainedSequence: 1,
+          lastSequence: 2_500,
+          hasMoreBefore: startSeq > 1,
+        });
+      }
+      return makeRunLogs({
+        entries: [makeLogEntry(2_501)],
+        firstRetainedSequence: 1,
+        lastSequence: 2_501,
+        hasMoreBefore: true,
+      });
+    },
+    time,
+  );
+
+  monitor.setTarget({ runId: baseRun.runId, active: true });
+  const loaded = await monitor.loadEarlier(300);
+  expect(loaded).toBe(true);
+  expect(calls).toEqual([{ runId: baseRun.runId, beforeSequence: 651, limit: 150 }]);
+
+  const afterLoad = client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))!;
+  expect(afterLoad.entries).toHaveLength(MAX_CLIENT_LOG_ENTRIES);
+  expect(afterLoad.entries[0].sequence).toBe(501);
+  expect(afterLoad.entries[afterLoad.entries.length - 1].sequence).toBe(2_500);
+  expect(afterLoad.lastSequence).toBe(2_500);
+  expect(afterLoad.hasMoreBefore).toBe(true);
+  for (let i = 0; i < afterLoad.entries.length; i++) {
+    expect(afterLoad.entries[i].sequence).toBe(501 + i);
+  }
+
+  // At 2,000 entries, loadEarlier returns false immediately without issuing IPC
+  expect(await monitor.loadEarlier(300)).toBe(false);
+  expect(calls).toHaveLength(1);
+
+  // Direct mergeServiceRunLogs('before') across 2,000 cap also preserves tail up to lastSequence
+  const directMerged = mergeServiceRunLogs(
+    cached1850,
+    makeRunLogs({
+      entries: Array.from({ length: 300 }, (_, idx) => makeLogEntry(351 + idx)),
+      firstRetainedSequence: 1,
+      lastSequence: 2_500,
+      hasMoreBefore: true,
+    }),
+    'before',
+  );
+  expect(directMerged.entries).toHaveLength(MAX_CLIENT_LOG_ENTRIES);
+  expect(directMerged.entries[0].sequence).toBe(501);
+  expect(directMerged.entries[directMerged.entries.length - 1].sequence).toBe(2_500);
+  expect(directMerged.lastSequence).toBe(2_500);
+
+  monitor.setTarget(null);
+  client.clear();
+});
+
+test('ServiceRunLogsMonitor preserves paused history at 2000-entry capacity, tracks unreadBelow, and re-syncs fresh tail on resume', async () => {
+  const time = fakeClock();
+  const client = new QueryClient();
+  const calls: GetServiceRunLogsInput[] = [];
+  let resolveMidFlight!: (value: ServiceRunLogs) => void;
+
+  const monitor = new ServiceRunLogsMonitor(
+    client,
+    (input) => {
+      calls.push(input);
+      if (input.afterSequence === undefined) {
+        if (calls.length === 1) {
+          return Promise.resolve(
+            makeRunLogs({
+              entries: Array.from({ length: 1_900 }, (_, idx) => makeLogEntry(idx + 1)),
+              firstRetainedSequence: 1,
+              lastSequence: 1_900,
+            }),
+          );
+        }
+        return Promise.resolve(
+          makeRunLogs({
+            entries: Array.from({ length: 500 }, (_, idx) => makeLogEntry(1_951 + idx)),
+            firstRetainedSequence: 1,
+            lastSequence: 2_450,
+            hasMoreBefore: true,
+          }),
+        );
+      }
+      if (input.afterSequence === 1_900) {
+        return Promise.resolve(
+          makeRunLogs({
+            entries: Array.from({ length: 250 }, (_, idx) => makeLogEntry(1_901 + idx)),
+            firstRetainedSequence: 1,
+            lastSequence: 2_150,
+            hasMoreBefore: true,
+          }),
+        );
+      }
+      if (input.afterSequence === 2_150) {
+        return new Promise<ServiceRunLogs>((resolve) => {
+          resolveMidFlight = resolve;
+        });
+      }
+      return Promise.resolve(
+        makeRunLogs({
+          entries: [makeLogEntry(2_451)],
+          firstRetainedSequence: 1,
+          lastSequence: 2_451,
+          hasMoreBefore: true,
+        }),
+      );
+    },
+    time,
+  );
+
+  monitor.setAttention('focused');
+  monitor.setTarget({ runId: baseRun.runId, active: true });
+  time.step(0);
+  await settle();
+
+  // Pause follow at sequence 1,900
+  monitor.setTarget({ runId: baseRun.runId, active: true, paused: true });
+
+  // First paused tick emits 1901..=2150 -> fills cache to 1..=2000 without evicting line 1, advances lastSequence to 2150
+  time.step(1_000);
+  await settle();
+  const pausedAtCap = client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))!;
+  expect(pausedAtCap.entries).toHaveLength(MAX_CLIENT_LOG_ENTRIES);
+  expect(pausedAtCap.entries[0].sequence).toBe(1);
+  expect(pausedAtCap.entries[pausedAtCap.entries.length - 1].sequence).toBe(2_000);
+  expect(pausedAtCap.lastSequence).toBe(2_150);
+  expect(hasSkippedTailEntries(pausedAtCap)).toBe(true);
+
+  const windowWhilePaused = sliceRenderedLogWindow(pausedAtCap.entries, {
+    renderLimit: 300,
+    follow: false,
+    pausedEndSeq: 1_900,
+    seenSeq: 1_900,
+    latestAvailableSequence: 2_000,
+    latestServerSequence: pausedAtCap.lastSequence,
+    maxCachedSequence: 2_000,
+  });
+  expect(windowWhilePaused.shown[0].sequence).toBe(1_601);
+  expect(windowWhilePaused.shown[windowWhilePaused.shown.length - 1].sequence).toBe(1_900);
+  expect(windowWhilePaused.unreadBelow).toBe(250);
+
+  // Start second paused tick (afterSequence: 2150) and resume Follow mid-flight -> must immediately resync fresh tail without hole
+  time.step(1_000);
+  expect(calls[2]).toEqual({ runId: baseRun.runId, afterSequence: 2_150, limit: 500 });
+  monitor.setTarget({ runId: baseRun.runId, active: true, paused: false });
+
+  resolveMidFlight(
+    makeRunLogs({
+      entries: Array.from({ length: 300 }, (_, idx) => makeLogEntry(2_151 + idx)),
+      firstRetainedSequence: 1,
+      lastSequence: 2_450,
+      hasMoreBefore: true,
+    }),
+  );
+  await settle();
+  await settle();
+
+  expect(calls[3]).toEqual({ runId: baseRun.runId, limit: 500 });
+  const resynced = client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))!;
+  expect(hasSkippedTailEntries(resynced)).toBe(false);
+  expect(resynced.entries[0].sequence).toBe(1_951);
+  expect(resynced.entries[resynced.entries.length - 1].sequence).toBe(2_450);
+  expect(resynced.lastSequence).toBe(2_450);
+  expect(resynced.hasMoreBefore).toBe(true);
+
+  // Subsequent tick resumes incremental afterSequence: 2450
+  time.step(1_000);
+  await settle();
+  expect(calls[4]).toEqual({ runId: baseRun.runId, afterSequence: 2_450, limit: 500 });
+  expect(
+    client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(baseRun.runId))?.entries[500]?.sequence,
+  ).toBe(2_451);
+
+  monitor.setTarget(null);
+  monitor.setAttention('hidden');
+  client.clear();
+});
+
+test('ServiceInspector Clear view watermark, Show all retained, and stdout/stderr stream filtering render accurately', () => {
+  const endpoints = ready(inventory([]));
+  const mixedSnapshot = makeRunLogs({
+    entries: [
+      makeLogEntry(1, { stream: 'stdout', text: 'booting server' }),
+      makeLogEntry(2, { stream: 'stderr', text: 'warn: deprecated flag' }),
+      makeLogEntry(3, { stream: 'stdout', text: 'listening on 5173' }),
+      makeLogEntry(4, { stream: 'stderr', text: 'error: request failed' }),
+      makeLogEntry(5, { stream: 'stdout', text: 'recovered' }),
+    ],
+    firstRetainedSequence: 1,
+    lastSequence: 5,
+  });
+
+  // Stream filter: stderr only
+  const stderrMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+      logs={{ snapshotsByRunId: { [baseRun.runId]: mixedSnapshot } }}
+      initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs', streamFilter: 'stderr' }}
+    />,
+  );
+  expect(stderrMarkup).toContain('warn: deprecated flag');
+  expect(stderrMarkup).toContain('error: request failed');
+  expect(stderrMarkup).not.toContain('booting server');
+  expect(stderrMarkup).not.toContain('listening on 5173');
+
+  // Stream filter with zero matching stderr lines renders empty-stream state + Show all streams
+  const stdoutOnlySnapshot = makeRunLogs({
+    entries: [makeLogEntry(1, { stream: 'stdout', text: 'stdout only' })],
+    firstRetainedSequence: 1,
+    lastSequence: 1,
+  });
+  const emptyStderrMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+      logs={{ snapshotsByRunId: { [baseRun.runId]: stdoutOnlySnapshot } }}
+      initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs', streamFilter: 'stderr' }}
+    />,
+  );
+  expect(emptyStderrMarkup).toContain('No stderr lines in the retained buffer.');
+  expect(emptyStderrMarkup).toContain('Show all streams');
+
+  // Clear view watermark hides lines <= clearedThrough while keeping newer lines and Show all retained
+  const partiallyClearedMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+      logs={{
+        snapshotsByRunId: {
+          [baseRun.runId]: { ...mixedSnapshot, firstRetainedSequence: 1, hasMoreBefore: true },
+        },
+      }}
+      initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs', clearedThrough: 3 }}
+    />,
+  );
+  expect(partiallyClearedMarkup).toContain('Cleared 3 earlier lines from view.');
+  expect(partiallyClearedMarkup).toContain('Show all retained');
+  expect(partiallyClearedMarkup).not.toContain('booting server');
+  expect(partiallyClearedMarkup).not.toContain('listening on 5173');
+  expect(partiallyClearedMarkup).toContain('error: request failed');
+  expect(partiallyClearedMarkup).toContain('recovered');
+  expect(partiallyClearedMarkup).not.toContain('Load earlier');
+
+  // Clearing all retained lines renders explicit Clear view empty notice
+  const fullyClearedMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+      logs={{ snapshotsByRunId: { [baseRun.runId]: mixedSnapshot } }}
+      initialMode={{ kind: 'service', serviceId: 's1', tab: 'logs', clearedThrough: 5 }}
+    />,
+  );
+  expect(fullyClearedMarkup).toContain('All 5 retained lines hidden by Clear view.');
+  expect(fullyClearedMarkup).toContain('Show all retained');
+});
+
+test('Services workbench wraps ToolbarSlot for Escape dismissal, upserts definitions into cache, and delegates LogViewer scroll below 860x520', () => {
+  const endpoints = ready(inventory([]));
+
+  // ToolbarSlot renders inside <section class="services-workbench"> so Escape on Add service closes inspector
+  const createMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      projectChoices={[fixtureProject]}
+      initialMode={{ kind: 'create', projectId: 'p1' }}
+    />,
+  );
+  const workbenchStart = createMarkup.indexOf('<section class="services-workbench"');
+  const toolbarPos = createMarkup.indexOf('Add service');
+  const formHeadingPos = createMarkup.indexOf('<h2 tabindex="-1">Add service definition</h2>');
+  expect(workbenchStart).toBeGreaterThanOrEqual(0);
+  expect(toolbarPos).toBeGreaterThan(workbenchStart);
+  expect(formHeadingPos).toBeGreaterThan(toolbarPos);
+
+  const editMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      projectChoices={[fixtureProject]}
+      initialMode={{ kind: 'edit', serviceId: 's1' }}
+    />,
+  );
+  expect(editMarkup).toContain('<h2 tabindex="-1">Edit service definition</h2>');
+
+  // upsertServiceDefinition updates existing entries in place and appends new definitions immediately
+  const client = new QueryClient();
+  const secondService: ServiceDefinition = { ...baseService, id: 's2', name: 'API' };
+  upsertServiceDefinition(client, baseService);
+  upsertServiceDefinition(client, secondService);
+  expect(
+    client.getQueryData<{ services: ServiceDefinition[] }>(serviceDefinitionsQuery.queryKey)?.services.map((s) => s.id),
+  ).toEqual(['s1', 's2']);
+
+  const renamedFirst: ServiceDefinition = { ...baseService, name: 'Web UI' };
+  upsertServiceDefinition(client, renamedFirst);
+  expect(
+    client.getQueryData<{ services: ServiceDefinition[] }>(serviceDefinitionsQuery.queryKey)?.services.map((s) => [s.id, s.name]),
+  ).toEqual([
+    ['s1', 'Web UI'],
+    ['s2', 'API'],
+  ]);
+  client.clear();
+
+  // resolveLogScrollContainer selects viewport when overflowY !== 'visible' and .inspector-pane when overflowY === 'visible' (640x460)
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  let mockOverflowY = 'auto';
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      getComputedStyle: () => ({ overflowY: mockOverflowY }),
+    },
+  });
+  try {
+    const inspectorPane = { scrollHeight: 900, clientHeight: 460 } as unknown as HTMLElement;
+    const viewport = {
+      scrollHeight: 600,
+      clientHeight: 300,
+      closest: (selector: string) => (selector === '.inspector-pane' ? inspectorPane : null),
+    } as unknown as HTMLElement;
+
+    expect(resolveLogScrollContainer(null)).toBeNull();
+    expect(resolveLogScrollContainer(viewport)).toBe(viewport);
+
+    mockOverflowY = 'visible';
+    expect(resolveLogScrollContainer(viewport)).toBe(inspectorPane);
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });

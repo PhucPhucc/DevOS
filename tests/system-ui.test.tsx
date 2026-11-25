@@ -25,6 +25,17 @@ const denied: SystemSnapshot['memory'] = {
   status: 'unavailable', totalBytes: null, availableBytes: null, usedBytes: null,
   issue: { source: 'memory', code: 'PERMISSION_DENIED', affectedCount: 1 },
 };
+const baseSubsystems: Omit<SystemSnapshot, 'sampledAt' | 'cpu' | 'memory'> = {
+  swap: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null },
+  loadAverage: { status: 'ready', one: 0.2, five: 0.2, fifteen: 0.2, logicalCores: 4, issue: null },
+  storage: { status: 'unavailable', mounts: [], issue: { source: 'storage', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  diskIo: { status: 'unavailable', readBytesPerSec: null, writeBytesPerSec: null, intervalMs: null, deviceCount: null, issue: { source: 'diskIo', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  network: { status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null, intervalMs: null, interfaceCount: null, issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  thermals: { status: 'unavailable', sensors: [], issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 } },
+};
+function makeSnap(sampledAt: string, c: SystemSnapshot['cpu'], m: SystemSnapshot['memory']): SystemSnapshot {
+  return { sampledAt, cpu: c, memory: m, ...baseSubsystems };
+}
 const start = Date.parse('2026-11-23T00:00:00Z');
 
 function timer() {
@@ -67,7 +78,7 @@ test('navigation and manual refresh share the sample and keep one two-second sch
   expect(monitor.refresh()).toBe(first);
   expect(calls).toBe(1);
   time.advance(150);
-  resolve({ sampledAt: new Date(start).toISOString(), cpu: warming, memory });
+  resolve(makeSnap(new Date(start).toISOString(), warming, memory));
   await first;
   expect(client.getQueryData<MonitorData>(systemMonitorKey)?.fetching).toBe(false);
 
@@ -77,7 +88,7 @@ test('navigation and manual refresh share the sample and keep one two-second sch
   time.advance(1);
   expect(calls).toBe(2);
   const second = monitor.refresh();
-  resolve({ sampledAt: new Date(start + 2_000).toISOString(), cpu, memory });
+  resolve(makeSnap(new Date(start + 2_000).toISOString(), cpu, memory));
   await second;
   const data = client.getQueryData<MonitorData>(systemMonitorKey)!;
   expect(data.history.map((point) => point.cpuPercent)).toEqual([null, 0]);
@@ -114,7 +125,7 @@ test('startup hidden, WebKit hidden and route exit perform no new reads and disc
   time.advance(8_000);
   await monitor.refresh();
   expect(calls).toBe(1);
-  resolve({ sampledAt: new Date(start).toISOString(), cpu: warming, memory });
+  resolve(makeSnap(new Date(start).toISOString(), warming, memory));
   await beforePause;
   expect(client.getQueryData<MonitorData>(systemMonitorKey)?.snapshot).toBeNull();
   expect(time.pending()).toBe(0);
@@ -123,7 +134,7 @@ test('startup hidden, WebKit hidden and route exit perform no new reads and disc
   page.dispatchEvent(new Event('visibilitychange'));
   time.advance(0);
   const resumed = monitor.refresh();
-  resolve({ sampledAt: new Date(time.now()).toISOString(), cpu: warming, memory });
+  resolve(makeSnap(new Date(time.now()).toISOString(), warming, memory));
   await resumed;
   expect(calls).toBe(2);
   expect(client.getQueryData<MonitorData>(systemMonitorKey)?.history[0].gapBefore).toBe(true);
@@ -155,7 +166,7 @@ test('blur while visible stretches the cadence without dropping an in-flight sna
   time.advance(300);
   focused = false;
   windowEvents.dispatchEvent(new Event('blur'));
-  complete({ sampledAt: new Date(start).toISOString(), cpu, memory });
+  complete(makeSnap(new Date(start).toISOString(), cpu, memory));
   await initial;
 
   time.advance(4_699);
@@ -163,7 +174,7 @@ test('blur while visible stretches the cadence without dropping an in-flight sna
   expect(client.getQueryData<MonitorData>(systemMonitorKey)?.cpu?.reading.usagePercent).toBe(0);
   time.advance(1);
   const unfocused = monitor.refresh();
-  complete({ sampledAt: new Date(time.now()).toISOString(), cpu, memory });
+  complete(makeSnap(new Date(time.now()).toISOString(), cpu, memory));
   await unfocused;
   time.advance(1_000);
   focused = true;
@@ -173,7 +184,7 @@ test('blur while visible stretches the cadence without dropping an in-flight sna
   time.advance(1);
   expect(starts).toEqual([0, 5_000, 7_000]);
   const focusedRead = monitor.refresh();
-  complete({ sampledAt: new Date(time.now()).toISOString(), cpu, memory });
+  complete(makeSnap(new Date(time.now()).toISOString(), cpu, memory));
   await focusedRead;
   unbind();
   expect(time.pending()).toBe(0);
@@ -185,7 +196,7 @@ test('a manual refresh served by the native cache leaves the automatic sample on
   const calls: number[] = [];
   const monitor = new SystemMonitor(client, async () => {
     calls.push(time.elapsed());
-    return { sampledAt: new Date(start).toISOString(), cpu, memory };
+    return makeSnap(new Date(start).toISOString(), cpu, memory);
   }, time);
 
   monitor.setAttention('focused');
@@ -203,11 +214,9 @@ test('a manual refresh served by the native cache leaves the automatic sample on
 test('failed reads leave independent last verified values and history is bounded', async () => {
   const time = timer();
   const client = new QueryClient();
-  const monitor = new SystemMonitor(client, async () => ({
-    sampledAt: new Date(time.now()).toISOString(),
-    cpu,
-    memory: time.elapsed() === 0 ? memory : denied,
-  }), time);
+  const monitor = new SystemMonitor(client, async () =>
+    makeSnap(new Date(time.now()).toISOString(), cpu, time.elapsed() === 0 ? memory : denied),
+  time);
   monitor.setAttention('focused');
   await monitor.refresh();
   for (let index = 0; index < 65; index++) {
@@ -231,9 +240,9 @@ test('failed reads leave independent last verified values and history is bounded
 test('the same chart, value, timestamp and status slots exist across 14 telemetry states', () => {
   const sampledAt = new Date(start).toISOString();
   const active = { ...emptyMonitor, active: true, now: start };
-  const current = { ...active, snapshot: { sampledAt, cpu, memory },
+  const current = { ...active, snapshot: makeSnap(sampledAt, cpu, memory),
     cpu: { sampledAt, reading: cpu }, memory: { sampledAt, reading: memory } };
-  const warmingSnapshot = { sampledAt, cpu: warming, memory: denied };
+  const warmingSnapshot = makeSnap(sampledAt, warming, denied);
   const failure = { code: 'TIMEOUT', message: 'System sample timed out.', retryable: true } as const;
   const cases: { data: MonitorData; message: string; unknown?: number }[] = [
     { data: emptyMonitor, message: 'Paused', unknown: 2 },
@@ -241,13 +250,13 @@ test('the same chart, value, timestamp and status slots exist across 14 telemetr
     { data: { ...active, fetching: true }, message: 'Waiting for a fresh sample', unknown: 2 },
     { data: { ...active, snapshot: { ...warmingSnapshot, memory }, memory: current.memory }, message: 'Sampling CPU', unknown: 1 },
     { data: { ...active, snapshot: warmingSnapshot }, message: 'Permission denied.', unknown: 2 },
-    { data: { ...active, snapshot: { sampledAt, cpu, memory: denied }, cpu: current.cpu }, message: 'Permission denied.', unknown: 1 },
+    { data: { ...active, snapshot: makeSnap(sampledAt, cpu, denied), cpu: current.cpu }, message: 'Permission denied.', unknown: 1 },
     { data: current, message: 'Current sample', unknown: 0 },
     { data: { ...current, fetching: true }, message: 'Current sample' },
     { data: { ...current, active: false }, message: 'Stale · Paused' },
     { data: { ...current, awaitingFresh: true }, message: 'Stale · Waiting for a fresh sample' },
     { data: { ...current, now: start + 12_001 }, message: 'Stale · Waiting for a fresh sample' },
-    { data: { ...current, snapshot: { sampledAt, cpu, memory: denied } }, message: 'Stale · Permission denied.' },
+    { data: { ...current, snapshot: makeSnap(sampledAt, cpu, denied) }, message: 'Stale · Permission denied.' },
     { data: { ...active, failure }, message: failure.message, unknown: 2 },
     { data: { ...current, failure }, message: 'Stale · ' + failure.message },
   ];

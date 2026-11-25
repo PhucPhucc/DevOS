@@ -20,11 +20,14 @@ pub const DEFAULT_LOG_QUERY_LIMIT: u16 = 500;
 pub const MAX_LOG_QUERY_LIMIT: u16 = 1_000;
 pub const PARTIAL_LINE_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 pub const LOG_POST_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+pub const MAX_PEM_BLOCK_LINES: u16 = 256;
 pub const PANIC_REDACTED_PLACEHOLDER: &str = "[log line omitted due to internal processing error]";
 #[cfg(test)]
 pub const TEST_REDACT_PANIC_SENTINEL: &str = "__DEVOS_TEST_INJECT_REDACT_PANIC__";
 
 const READ_CHUNK_BYTES: usize = 8_192;
+const COOP_YIELD_LINES: usize = 256;
+const SPLIT_BOUNDARY_CARRY_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,11 +183,14 @@ impl RunLogBuffer {
     pub fn push_prepared_entry(
         &mut self,
         stream: LogStream,
-        text: String,
+        mut text: String,
         truncated: bool,
         redacted: bool,
         timestamp: String,
     ) {
+        if text.capacity() > MAX_LINE_BYTES + 256 {
+            text.shrink_to_fit();
+        }
         let byte_len = text.len();
         while !self.entries.is_empty()
             && (self.retained_bytes + byte_len > MAX_RUN_LOG_BYTES
@@ -244,10 +250,13 @@ impl RunLogBuffer {
                 let start_idx = first_match_idx + skip_for_limit;
                 let slice: Vec<ServiceLogEntryDto> =
                     self.entries.iter().skip(start_idx).cloned().collect();
-                let has_more = slice
-                    .first()
-                    .and_then(|first| first_retained_sequence.map(|f| f < first.sequence))
-                    .unwrap_or(false);
+                let has_more = match slice.first() {
+                    Some(first) => first_retained_sequence.is_some_and(|f| f < first.sequence),
+                    None => first_retained_sequence.is_some_and(|first| {
+                        first <= last_sequence
+                            && cursor.after_sequence.is_some_and(|after| after >= first)
+                    }),
+                };
                 let gap = match cursor.after_sequence {
                     Some(cursor_after) => match slice.first() {
                         Some(first) => first.sequence > cursor_after.saturating_add(1),
@@ -278,12 +287,54 @@ impl RunLogBuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PemBlockPhase {
+    #[default]
+    Idle,
+    Headers,
+    Body,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PemRedactState {
+    phase: PemBlockPhase,
+    lines_remaining: u16,
+}
+
+impl PemRedactState {
+    fn from_bool(in_pem: bool) -> Self {
+        if in_pem {
+            Self {
+                phase: PemBlockPhase::Headers,
+                lines_remaining: MAX_PEM_BLOCK_LINES,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.phase != PemBlockPhase::Idle && self.lines_remaining > 0
+    }
+
+    fn enter(&mut self) {
+        self.phase = PemBlockPhase::Headers;
+        self.lines_remaining = MAX_PEM_BLOCK_LINES;
+    }
+
+    fn reset(&mut self) {
+        self.phase = PemBlockPhase::Idle;
+        self.lines_remaining = 0;
+    }
+}
+
 pub struct StreamFramer {
     stream: LogStream,
     pending: Vec<u8>,
     saw_cr: bool,
     overwrite_on_next_byte: bool,
-    in_pem_private_key: bool,
+    pem_state: PemRedactState,
+    split_tail: String,
 }
 
 impl StreamFramer {
@@ -293,7 +344,8 @@ impl StreamFramer {
             pending: Vec::new(),
             saw_cr: false,
             overwrite_on_next_byte: false,
-            in_pem_private_key: false,
+            pem_state: PemRedactState::default(),
+            split_tail: String::new(),
         }
     }
 
@@ -301,13 +353,17 @@ impl StreamFramer {
         !self.pending.is_empty()
     }
 
-    pub fn ingest(&mut self, bytes: &[u8], buffer: &StdMutex<RunLogBuffer>) {
+    pub fn ingest(&mut self, bytes: &[u8], buffer: &StdMutex<RunLogBuffer>) -> usize {
+        let mut chunk_timestamp: Option<String> = None;
+        let mut emitted = 0usize;
+
         for &byte in bytes {
             if self.saw_cr {
                 self.saw_cr = false;
                 if byte == b'\n' {
                     self.overwrite_on_next_byte = false;
-                    self.emit_complete_line(buffer);
+                    self.emit_complete_line(buffer, &mut chunk_timestamp);
+                    emitted += 1;
                     continue;
                 }
                 self.overwrite_on_next_byte = true;
@@ -316,7 +372,8 @@ impl StreamFramer {
             match byte {
                 b'\n' => {
                     self.overwrite_on_next_byte = false;
-                    self.emit_complete_line(buffer);
+                    self.emit_complete_line(buffer, &mut chunk_timestamp);
+                    emitted += 1;
                 }
                 b'\r' => {
                     self.saw_cr = true;
@@ -324,15 +381,19 @@ impl StreamFramer {
                 _ => {
                     if self.overwrite_on_next_byte {
                         self.pending.clear();
+                        self.split_tail.clear();
                         self.overwrite_on_next_byte = false;
                     }
                     if self.pending.len() >= MAX_LINE_BYTES {
-                        self.emit_split_chunk(buffer);
+                        self.emit_split_chunk(buffer, &mut chunk_timestamp);
+                        emitted += 1;
                     }
                     self.pending.push(byte);
                 }
             }
         }
+
+        emitted
     }
 
     pub fn flush_idle(&mut self, buffer: &StdMutex<RunLogBuffer>) {
@@ -347,39 +408,53 @@ impl StreamFramer {
         }
         let remainder = self.pending.split_off(split_at);
         let prepared = {
-            let raw_text = String::from_utf8_lossy(&self.pending);
-            prepare_log_entry(&raw_text, false, &mut self.in_pem_private_key)
+            let raw_text = String::from_utf8_lossy(&self.pending).into_owned();
+            self.prepare_framed_chunk(&raw_text, false, true)
         };
         self.pending = remainder;
         self.saw_cr = false;
         self.overwrite_on_next_byte = false;
-        self.push_prepared_to_buffer(prepared, buffer);
+        self.push_prepared_to_buffer(prepared, buffer, None);
     }
 
     pub fn flush_eof(&mut self, buffer: &StdMutex<RunLogBuffer>) {
         self.saw_cr = false;
         self.overwrite_on_next_byte = false;
         if self.pending.is_empty() {
+            self.split_tail.clear();
             return;
         }
         let prepared = {
-            let raw_text = String::from_utf8_lossy(&self.pending);
-            prepare_log_entry(&raw_text, false, &mut self.in_pem_private_key)
+            let raw_text = String::from_utf8_lossy(&self.pending).into_owned();
+            self.prepare_framed_chunk(&raw_text, false, false)
         };
         self.pending.clear();
-        self.push_prepared_to_buffer(prepared, buffer);
+        self.split_tail.clear();
+        self.push_prepared_to_buffer(prepared, buffer, None);
     }
 
-    fn emit_complete_line(&mut self, buffer: &StdMutex<RunLogBuffer>) {
+    fn emit_complete_line(
+        &mut self,
+        buffer: &StdMutex<RunLogBuffer>,
+        chunk_timestamp: &mut Option<String>,
+    ) {
         let prepared = {
-            let raw_text = String::from_utf8_lossy(&self.pending);
-            prepare_log_entry(&raw_text, false, &mut self.in_pem_private_key)
+            let raw_text = String::from_utf8_lossy(&self.pending).into_owned();
+            self.prepare_framed_chunk(&raw_text, false, false)
         };
         self.pending.clear();
-        self.push_prepared_to_buffer(prepared, buffer);
+        self.split_tail.clear();
+        let ts = chunk_timestamp
+            .get_or_insert_with(utc_timestamp_now)
+            .clone();
+        self.push_prepared_to_buffer(prepared, buffer, Some(ts));
     }
 
-    fn emit_split_chunk(&mut self, buffer: &StdMutex<RunLogBuffer>) {
+    fn emit_split_chunk(
+        &mut self,
+        buffer: &StdMutex<RunLogBuffer>,
+        chunk_timestamp: &mut Option<String>,
+    ) {
         let split_at = utf8_safe_prefix_len(&self.pending);
         let split_at = if split_at == 0 {
             self.pending.len()
@@ -388,19 +463,94 @@ impl StreamFramer {
         };
         let remainder = self.pending.split_off(split_at);
         let prepared = {
-            let raw_text = String::from_utf8_lossy(&self.pending);
-            prepare_log_entry(&raw_text, true, &mut self.in_pem_private_key)
+            let raw_text = String::from_utf8_lossy(&self.pending).into_owned();
+            self.prepare_framed_chunk(&raw_text, true, true)
         };
         self.pending = remainder;
-        self.push_prepared_to_buffer(prepared, buffer);
+        let ts = chunk_timestamp
+            .get_or_insert_with(utc_timestamp_now)
+            .clone();
+        self.push_prepared_to_buffer(prepared, buffer, Some(ts));
+    }
+
+    fn prepare_framed_chunk(
+        &mut self,
+        raw_text: &str,
+        truncated: bool,
+        keep_tail: bool,
+    ) -> (String, bool, bool) {
+        let prev_tail = std::mem::take(&mut self.split_tail);
+        let initial_pem = self.pem_state;
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut local_pem = initial_pem;
+            let sanitized = sanitize_log_line(raw_text);
+
+            let (mut text, redacted) = if !prev_tail.is_empty()
+                && let Some(boundary_redacted) =
+                    redact_split_pem_boundary(&prev_tail, &sanitized, &mut local_pem)
+            {
+                (boundary_redacted, true)
+            } else {
+                redact_log_line_with_state(&sanitized, &mut local_pem)
+            };
+
+            let next_tail = if keep_tail {
+                update_split_tail(&prev_tail, &sanitized)
+            } else {
+                String::new()
+            };
+
+            let mut is_truncated = truncated;
+            if text.len() > MAX_LINE_BYTES {
+                let split = floor_char_boundary(&text, MAX_LINE_BYTES);
+                text.truncate(split);
+                is_truncated = true;
+            }
+            if text.capacity() > MAX_LINE_BYTES + 256 {
+                text.shrink_to_fit();
+            }
+
+            (text, is_truncated, redacted, local_pem, next_tail)
+        }));
+
+        match outcome {
+            Ok((text, is_truncated, redacted, next_pem, next_tail)) => {
+                self.pem_state = next_pem;
+                self.split_tail = next_tail;
+                (text, is_truncated, redacted)
+            }
+            Err(_) => {
+                let joined_raw = if prev_tail.is_empty() {
+                    raw_text.to_owned()
+                } else {
+                    format!("{prev_tail}{raw_text}")
+                };
+                if let Some((_, header_end)) =
+                    find_pem_private_key_marker(&joined_raw, "-----BEGIN ")
+                {
+                    if find_pem_private_key_marker(&joined_raw[header_end..], "-----END ").is_some()
+                    {
+                        self.pem_state.reset();
+                    } else {
+                        self.pem_state.enter();
+                    }
+                } else {
+                    self.pem_state = initial_pem;
+                }
+                self.split_tail.clear();
+                (PANIC_REDACTED_PLACEHOLDER.to_owned(), truncated, true)
+            }
+        }
     }
 
     fn push_prepared_to_buffer(
         &self,
         (text, truncated, redacted): (String, bool, bool),
         buffer: &StdMutex<RunLogBuffer>,
+        preformatted_timestamp: Option<String>,
     ) {
-        let timestamp = utc_timestamp_now();
+        let timestamp = preformatted_timestamp.unwrap_or_else(utc_timestamp_now);
         let mut guard = lock_run_buffer(buffer);
         guard.push_prepared_entry(self.stream, text, truncated, redacted, timestamp);
     }
@@ -412,11 +562,13 @@ impl StreamFramer {
     ) {
         if catch_unwind(AssertUnwindSafe(|| op(self, buffer))).is_err() {
             self.pending.clear();
+            self.split_tail.clear();
             self.saw_cr = false;
             self.overwrite_on_next_byte = false;
             self.push_prepared_to_buffer(
                 (PANIC_REDACTED_PLACEHOLDER.to_owned(), false, true),
                 buffer,
+                None,
             );
         }
     }
@@ -431,33 +583,35 @@ fn prepare_log_entry(
     truncated: bool,
     in_pem_private_key: &mut bool,
 ) -> (String, bool, bool) {
-    let initial_pem = *in_pem_private_key;
+    let initial_pem = PemRedactState::from_bool(*in_pem_private_key);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let mut local_pem = initial_pem;
         let sanitized = sanitize_log_line(raw_text);
-        let (mut text, redacted) = redact_log_line(&sanitized, &mut local_pem);
+        let (mut text, redacted) = redact_log_line_with_state(&sanitized, &mut local_pem);
         let mut is_truncated = truncated;
         if text.len() > MAX_LINE_BYTES {
             let split = floor_char_boundary(&text, MAX_LINE_BYTES);
             text.truncate(split);
             is_truncated = true;
         }
+        if text.capacity() > MAX_LINE_BYTES + 256 {
+            text.shrink_to_fit();
+        }
         (text, is_truncated, redacted, local_pem)
     }));
 
     match outcome {
         Ok((text, is_truncated, redacted, next_pem)) => {
-            *in_pem_private_key = next_pem;
+            *in_pem_private_key = next_pem.is_active();
             (text, is_truncated, redacted)
         }
         Err(_) => {
-            if raw_text.contains("-----BEGIN ")
-                && raw_text.contains("PRIVATE KEY-----")
-                && !raw_text.contains("-----END ")
+            if let Some((_, header_end)) = find_pem_private_key_marker(raw_text, "-----BEGIN ")
+                && find_pem_private_key_marker(&raw_text[header_end..], "-----END ").is_none()
             {
                 *in_pem_private_key = true;
             } else {
-                *in_pem_private_key = initial_pem;
+                *in_pem_private_key = initial_pem.is_active();
             }
             (PANIC_REDACTED_PLACEHOLDER.to_owned(), truncated, true)
         }
@@ -509,6 +663,7 @@ pub async fn read_stream_loop(
 
     let mut framer = StreamFramer::new(stream);
     let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut lines_since_yield = 0usize;
 
     loop {
         if *cancel_rx.borrow_and_update() {
@@ -569,7 +724,15 @@ pub async fn read_stream_loop(
                 break;
             }
             Step::Read(Ok(n)) => {
-                framer.run_contained(&buffer, |f, b| f.ingest(&chunk[..n], b));
+                let mut emitted = 0usize;
+                framer.run_contained(&buffer, |f, b| {
+                    emitted = f.ingest(&chunk[..n], b);
+                });
+                lines_since_yield = lines_since_yield.saturating_add(emitted);
+                if lines_since_yield >= COOP_YIELD_LINES {
+                    lines_since_yield = 0;
+                    tokio::task::yield_now().await;
+                }
             }
             Step::Read(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Step::Read(Err(_)) => {
@@ -785,14 +948,21 @@ pub fn sanitize_log_line(raw: &str) -> String {
     out
 }
 
-/// Stateless best-effort secret redaction. Never reads `.env` files or host secret values.
+/// Best-effort secret redaction with bounded PEM continuation state. Never reads `.env` files or host secret values.
 pub fn redact_log_line(input: &str, in_pem_private_key: &mut bool) -> (String, bool) {
+    let mut state = PemRedactState::from_bool(*in_pem_private_key);
+    let out = redact_log_line_with_state(input, &mut state);
+    *in_pem_private_key = state.is_active();
+    out
+}
+
+fn redact_log_line_with_state(input: &str, pem_state: &mut PemRedactState) -> (String, bool) {
     #[cfg(test)]
     if input.contains(TEST_REDACT_PANIC_SENTINEL) {
         panic!("injected test panic in redact_log_line");
     }
 
-    if let Some(pem_redacted) = redact_pem_line(input, in_pem_private_key) {
+    if let Some(pem_redacted) = redact_pem_line_with_state(input, pem_state) {
         return (pem_redacted, true);
     }
 
@@ -821,14 +991,157 @@ pub fn redact_log_line(input: &str, in_pem_private_key: &mut bool) -> (String, b
     (current, redacted)
 }
 
-fn redact_pem_line(input: &str, in_pem_private_key: &mut bool) -> Option<String> {
-    if let Some(begin_idx) = input.find("-----BEGIN ")
-        && let Some(rel_end) = input[begin_idx..].find("PRIVATE KEY-----")
+fn find_pem_private_key_marker(input: &str, opener: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while let Some(rel) = input[search_from..].find(opener) {
+        let start = search_from + rel;
+        let mid_start = start + opener.len();
+        let rest = &input[mid_start..];
+        let max_scan = floor_char_boundary(rest, 64);
+        if let Some(pk_rel) = rest[..max_scan].find("PRIVATE KEY") {
+            let mid = &rest[..pk_rel];
+            let valid_mid = mid.len() <= 48
+                && mid.bytes().all(|b| {
+                    b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b' ' | b'-')
+                });
+            if valid_mid {
+                let after_pk = mid_start + pk_rel + "PRIVATE KEY".len();
+                if input[after_pk..].starts_with(" BLOCK-----") {
+                    return Some((start, after_pk + " BLOCK-----".len()));
+                }
+                if input[after_pk..].starts_with("-----") {
+                    return Some((start, after_pk + "-----".len()));
+                }
+            }
+        }
+        search_from = mid_start;
+    }
+    None
+}
+
+fn update_split_tail(prev_tail: &str, current_chunk: &str) -> String {
+    let mut combined = String::with_capacity(prev_tail.len() + SPLIT_BOUNDARY_CARRY_BYTES);
+    combined.push_str(prev_tail);
+    if current_chunk.len() <= SPLIT_BOUNDARY_CARRY_BYTES {
+        combined.push_str(current_chunk);
+    } else {
+        let mut start = current_chunk.len() - SPLIT_BOUNDARY_CARRY_BYTES;
+        while start < current_chunk.len() && !current_chunk.is_char_boundary(start) {
+            start += 1;
+        }
+        combined.push_str(&current_chunk[start..]);
+    }
+    if combined.len() <= SPLIT_BOUNDARY_CARRY_BYTES {
+        return combined;
+    }
+    let mut trim_from = combined.len() - SPLIT_BOUNDARY_CARRY_BYTES;
+    while trim_from < combined.len() && !combined.is_char_boundary(trim_from) {
+        trim_from += 1;
+    }
+    combined[trim_from..].to_owned()
+}
+
+fn redact_split_pem_boundary(
+    prev_tail: &str,
+    sanitized: &str,
+    pem_state: &mut PemRedactState,
+) -> Option<String> {
+    #[cfg(test)]
+    if sanitized.contains(TEST_REDACT_PANIC_SENTINEL) {
+        panic!("injected test panic in redact_split_pem_boundary");
+    }
+
+    let head_len = floor_char_boundary(sanitized, SPLIT_BOUNDARY_CARRY_BYTES);
+    let mut joined = String::with_capacity(prev_tail.len() + head_len);
+    joined.push_str(prev_tail);
+    joined.push_str(&sanitized[..head_len]);
+    let tail_len = prev_tail.len();
+
+    if let Some((m_start, m_end)) = find_pem_private_key_marker(&joined, "-----BEGIN ")
+        && m_start < tail_len
+        && m_end > tail_len
     {
-        let header_end = begin_idx + rel_end + "PRIVATE KEY-----".len();
-        let has_end = input[header_end..].contains("-----END ")
-            && input[header_end..].contains("PRIVATE KEY-----");
-        *in_pem_private_key = !has_end;
+        let chunk_after = m_end - tail_len;
+        let has_end = find_pem_private_key_marker(&sanitized[chunk_after..], "-----END ").is_some();
+        if has_end {
+            pem_state.reset();
+            return Some(
+                "-----BEGIN [REDACTED PRIVATE KEY]----- -----END [REDACTED PRIVATE KEY]-----"
+                    .to_owned(),
+            );
+        }
+        pem_state.enter();
+        return Some("-----BEGIN [REDACTED PRIVATE KEY]-----".to_owned());
+    }
+
+    if pem_state.is_active()
+        && let Some((m_start, m_end)) = find_pem_private_key_marker(&joined, "-----END ")
+        && m_start < tail_len
+        && m_end > tail_len
+    {
+        pem_state.reset();
+        return Some("-----END [REDACTED PRIVATE KEY]-----".to_owned());
+    }
+
+    None
+}
+
+fn is_base64_alphabet(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
+}
+
+fn is_valid_pem_armor_header(input: &str) -> bool {
+    let trimmed = input.trim_start_matches([' ', '\t']);
+    let Some(colon_idx) = trimmed.find(':') else {
+        return false;
+    };
+    let key = &trimmed[..colon_idx];
+    let val = &trimmed[colon_idx + 1..];
+    if key.is_empty() || key.len() > 32 || !val.starts_with([' ', '\t']) {
+        return false;
+    }
+    if !val.bytes().all(|b| matches!(b, 0x20..=0x7e | b'\t')) {
+        return false;
+    }
+    let key_bytes = key.as_bytes();
+    if !key_bytes[0].is_ascii_alphabetic()
+        || !key_bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return false;
+    }
+    key.contains('-')
+        || ["version", "comment", "messageid", "hash", "charset"]
+            .iter()
+            .any(|known| key.eq_ignore_ascii_case(known))
+}
+
+fn is_valid_pem_base64_line(input: &str) -> bool {
+    let trimmed = input.trim_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() == 5 && bytes[0] == b'=' {
+        return bytes[1..].iter().all(|b| is_base64_alphabet(*b));
+    }
+    let eq_count = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if eq_count > 2 || bytes.len() <= eq_count {
+        return false;
+    }
+    let body = &bytes[..bytes.len() - eq_count];
+    body.len() >= 2 && body.iter().all(|b| is_base64_alphabet(*b))
+}
+
+fn redact_pem_line_with_state(input: &str, pem_state: &mut PemRedactState) -> Option<String> {
+    if let Some((begin_idx, header_end)) = find_pem_private_key_marker(input, "-----BEGIN ") {
+        let has_end = find_pem_private_key_marker(&input[header_end..], "-----END ").is_some();
+        if has_end {
+            pem_state.reset();
+        } else {
+            pem_state.enter();
+        }
         let prefix = &input[..begin_idx];
         return Some(if has_end {
             format!(
@@ -839,12 +1152,41 @@ fn redact_pem_line(input: &str, in_pem_private_key: &mut bool) -> Option<String>
         });
     }
 
-    if *in_pem_private_key {
-        if input.contains("-----END ") && input.contains("PRIVATE KEY-----") {
-            *in_pem_private_key = false;
+    if pem_state.is_active() {
+        if find_pem_private_key_marker(input, "-----END ").is_some() {
+            pem_state.reset();
             return Some("-----END [REDACTED PRIVATE KEY]-----".to_owned());
         }
-        return Some("[REDACTED PRIVATE KEY]".to_owned());
+
+        let valid_continuation = match pem_state.phase {
+            PemBlockPhase::Idle => false,
+            PemBlockPhase::Headers => {
+                if input.trim_matches([' ', '\t']).is_empty() {
+                    pem_state.phase = PemBlockPhase::Body;
+                    true
+                } else if is_valid_pem_armor_header(input) {
+                    true
+                } else if is_valid_pem_base64_line(input) {
+                    pem_state.phase = PemBlockPhase::Body;
+                    true
+                } else {
+                    false
+                }
+            }
+            PemBlockPhase::Body => is_valid_pem_base64_line(input),
+        };
+
+        if valid_continuation {
+            pem_state.lines_remaining = pem_state.lines_remaining.saturating_sub(1);
+            if pem_state.lines_remaining == 0 {
+                pem_state.reset();
+            }
+            return Some("[REDACTED PRIVATE KEY]".to_owned());
+        }
+
+        pem_state.reset();
+    } else {
+        pem_state.reset();
     }
 
     None
@@ -908,46 +1250,131 @@ fn redact_url_userinfo_in_place(text: &mut String) -> bool {
     changed
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle_lower_ascii: &[u8]) -> Option<usize> {
+    debug_assert!(!needle_lower_ascii.is_empty());
+    let bytes = haystack.as_bytes();
+    if bytes.len() < needle_lower_ascii.len() {
+        return None;
+    }
+    let first_lower = needle_lower_ascii[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let max_start = bytes.len() - needle_lower_ascii.len();
+    let mut idx = 0usize;
+    while idx <= max_start {
+        let b = bytes[idx];
+        if (b == first_lower || b == first_upper)
+            && bytes[idx..idx + needle_lower_ascii.len()].eq_ignore_ascii_case(needle_lower_ascii)
+        {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn match_header_colon_end(text: &str, hdr_idx: usize, name_len: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut after_name = hdr_idx + name_len;
+    if hdr_idx > 0 && matches!(bytes[hdr_idx - 1], b'"' | b'\'') {
+        let quote = bytes[hdr_idx - 1];
+        if hdr_idx >= 2
+            && bytes[hdr_idx - 2] == b'\\'
+            && bytes.get(after_name..after_name + 2)
+                == Some(if quote == b'"' { b"\\\"" } else { b"\\'" })
+        {
+            after_name += 2;
+        } else if bytes.get(after_name) == Some(&quote) {
+            after_name += 1;
+        }
+    }
+    while matches!(bytes.get(after_name), Some(b' ' | b'\t')) {
+        after_name += 1;
+    }
+    if bytes.get(after_name) != Some(&b':') {
+        return None;
+    }
+    let after_colon = after_name + 1;
+    if bytes.get(after_colon..after_colon + 2) == Some(b"//") {
+        return None;
+    }
+    Some(after_colon)
+}
+
+fn skip_auth_scheme_prefix(text: &str, mut val_start: usize, limit_end: usize) -> usize {
+    for scheme in ["bearer", "basic", "token"] {
+        if val_start + scheme.len() < limit_end
+            && text
+                .get(val_start..val_start + scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        {
+            let after_scheme = val_start + scheme.len();
+            if text[after_scheme..limit_end]
+                .chars()
+                .next()
+                .is_some_and(|c| c == ' ' || c == '\t')
+            {
+                val_start = after_scheme;
+                while let Some(ch) = text[val_start..limit_end].chars().next() {
+                    if ch == ' ' || ch == '\t' {
+                        val_start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    val_start
+}
+
 fn redact_auth_headers_in_place(text: &mut String) -> bool {
-    const HEADERS: &[(&str, bool)] = &[
-        ("authorization:", true),
-        ("proxy-authorization:", true),
-        ("cookie:", false),
-        ("set-cookie:", false),
-        ("x-api-key:", false),
+    const HEADERS: &[(&[u8], bool)] = &[
+        (b"authorization", true),
+        (b"proxy-authorization", true),
+        (b"cookie", false),
+        (b"set-cookie", false),
+        (b"x-api-key", false),
     ];
 
     let mut changed = false;
     let mut pos = 0usize;
 
     while pos < text.len() {
-        let lower_tail = text[pos..].to_ascii_lowercase();
+        if !text.as_bytes()[pos..].contains(&b':') {
+            break;
+        }
         let mut earliest: Option<(usize, usize, bool)> = None;
 
         for &(header, has_auth_scheme) in HEADERS {
-            let mut offset = 0usize;
-            while let Some(found) = lower_tail[offset..].find(header) {
-                let abs = pos + offset + found;
+            let mut offset = pos;
+            while offset < text.len() {
+                let Some(found) = find_ascii_case_insensitive(&text[offset..], header) else {
+                    break;
+                };
+                let abs = offset + found;
                 let boundary_ok = abs == 0
                     || !text[..abs]
                         .chars()
                         .next_back()
                         .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-                if boundary_ok {
+                if boundary_ok
+                    && let Some(after_colon) = match_header_colon_end(text, abs, header.len())
+                {
                     if earliest.is_none_or(|(best_abs, _, _)| abs < best_abs) {
-                        earliest = Some((abs, header.len(), has_auth_scheme));
+                        earliest = Some((abs, after_colon, has_auth_scheme));
                     }
                     break;
                 }
-                offset += found + header.len();
+                offset = abs + header.len();
             }
         }
 
-        let Some((hdr_idx, hdr_len, has_auth_scheme)) = earliest else {
+        let Some((hdr_idx, after_colon, has_auth_scheme)) = earliest else {
             break;
         };
 
-        let mut val_start = hdr_idx + hdr_len;
+        let mut val_start = after_colon;
         while let Some(ch) = text[val_start..].chars().next() {
             if ch == ' ' || ch == '\t' {
                 val_start += ch.len_utf8();
@@ -956,34 +1383,42 @@ fn redact_auth_headers_in_place(text: &mut String) -> bool {
             }
         }
 
-        if has_auth_scheme {
-            for scheme in ["bearer", "basic", "token"] {
-                if text[val_start..].len() > scheme.len()
-                    && text
-                        .get(val_start..val_start + scheme.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-                {
-                    let after_scheme = val_start + scheme.len();
-                    if text[after_scheme..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c == ' ' || c == '\t')
-                    {
-                        val_start = after_scheme;
-                        while let Some(ch) = text[val_start..].chars().next() {
-                            if ch == ' ' || ch == '\t' {
-                                val_start += ch.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                        break;
-                    }
+        let mut closing_quote_idx: Option<usize> = None;
+        if let Some(first_ch) = text[val_start..].chars().next()
+            && (first_ch == '"' || first_ch == '\'')
+        {
+            let content_start = val_start + 1;
+            closing_quote_idx =
+                find_closing_quote(&text[content_start..], first_ch).map(|rel| content_start + rel);
+            val_start = content_start;
+            let bound = closing_quote_idx.unwrap_or(text.len());
+            while let Some(ch) = text[val_start..bound].chars().next() {
+                if ch == ' ' || ch == '\t' {
+                    val_start += ch.len_utf8();
+                } else {
+                    break;
                 }
+            }
+            if has_auth_scheme {
+                val_start = skip_auth_scheme_prefix(text, val_start, bound);
+            }
+        } else {
+            if has_auth_scheme {
+                val_start = skip_auth_scheme_prefix(text, val_start, text.len());
+            }
+            if let Some(first_ch) = text[val_start..].chars().next()
+                && (first_ch == '"' || first_ch == '\'')
+            {
+                let content_start = val_start + 1;
+                closing_quote_idx = find_closing_quote(&text[content_start..], first_ch)
+                    .map(|rel| content_start + rel);
+                val_start = content_start;
             }
         }
 
-        let val_end = if has_auth_scheme {
+        let val_end = if let Some(q_end) = closing_quote_idx {
+            q_end
+        } else if has_auth_scheme {
             text[val_start..]
                 .find(|ch: char| {
                     matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}') || ch.is_whitespace()
@@ -998,11 +1433,18 @@ fn redact_auth_headers_in_place(text: &mut String) -> bool {
         let candidate = text[val_start..val_end].trim_end();
         let trimmed_end = val_start + candidate.len();
         if !candidate.is_empty() && candidate != "[REDACTED]" {
+            let old_len = trimmed_end - val_start;
             text.replace_range(val_start..trimmed_end, "[REDACTED]");
             changed = true;
-            pos = val_start + "[REDACTED]".len();
+            pos = match closing_quote_idx {
+                Some(q_end) => q_end - old_len + "[REDACTED]".len() + 1,
+                None => val_start + "[REDACTED]".len(),
+            };
         } else {
-            pos = trimmed_end.max(hdr_idx + hdr_len);
+            pos = match closing_quote_idx {
+                Some(q_end) => q_end + 1,
+                None => trimmed_end.max(after_colon).max(hdr_idx + 1),
+            };
         }
     }
 
@@ -1014,8 +1456,7 @@ fn redact_standalone_bearer_in_place(text: &mut String) -> bool {
     let mut search_from = 0usize;
 
     while search_from < text.len() {
-        let lower = text[search_from..].to_ascii_lowercase();
-        let Some(rel) = lower.find("bearer ") else {
+        let Some(rel) = find_ascii_case_insensitive(&text[search_from..], b"bearer ") else {
             break;
         };
         let idx = search_from + rel;
@@ -1247,11 +1688,51 @@ fn redact_known_token_prefixes_in_place(text: &mut String) -> bool {
 }
 
 fn normalize_secret_key_candidate(raw_key: &str) -> String {
-    raw_key
-        .trim_start_matches('-')
-        .chars()
-        .map(|ch| if ch == '-' || ch == '.' { '_' } else { ch })
-        .collect()
+    let trimmed = raw_key.trim_start_matches('-');
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut chars = trimmed.chars().peekable();
+    let mut prev_raw: Option<char> = None;
+    let mut prev_was_lower_run = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '-' || ch == '.' || ch == '_' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_raw = Some('_');
+            prev_was_lower_run = false;
+            continue;
+        }
+
+        if ch.is_ascii_uppercase() {
+            let next_is_lower = chars.peek().is_some_and(char::is_ascii_lowercase);
+            let need_underscore = match prev_raw {
+                Some(p) if p.is_ascii_lowercase() => true,
+                Some(p) if p.is_ascii_digit() && (prev_was_lower_run || next_is_lower) => true,
+                Some(p) if p.is_ascii_uppercase() && next_is_lower => true,
+                _ => false,
+            };
+            if need_underscore && !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(ch);
+            prev_raw = Some(ch);
+            prev_was_lower_run = false;
+        } else if ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
+            prev_raw = Some(ch);
+            prev_was_lower_run = true;
+        } else if ch.is_ascii_digit() {
+            out.push(ch);
+            prev_raw = Some(ch);
+        } else {
+            out.push(ch);
+            prev_raw = Some(ch);
+            prev_was_lower_run = false;
+        }
+    }
+
+    out
 }
 
 fn rfind_after_char(s: &str, pred: impl Fn(char) -> bool) -> usize {
@@ -1412,6 +1893,26 @@ fn find_value_redaction_span(
     Some((val_start..val_start + end_rel, next_pos))
 }
 
+fn is_already_redacted_auth_value(s: &str) -> bool {
+    let trimmed = s.trim_matches([' ', '\t']);
+    if trimmed == "[REDACTED]" {
+        return true;
+    }
+    for scheme in ["bearer", "basic", "token"] {
+        if trimmed.len() > scheme.len()
+            && trimmed
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+        {
+            let rest = trimmed[scheme.len()..].trim_start_matches([' ', '\t']);
+            if rest == "[REDACTED]" || rest == "\"[REDACTED]\"" || rest == "'[REDACTED]'" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_colon_value_span(text: &str, val_start: usize) -> Option<(std::ops::Range<usize>, usize)> {
     let rest = text.get(val_start..)?;
     if rest.is_empty() {
@@ -1423,7 +1924,7 @@ fn find_colon_value_span(text: &str, val_start: usize) -> Option<(std::ops::Rang
         let end_rel = find_closing_quote(&text[content_start..], first_char)?;
         let content_end = content_start + end_rel;
         let inner = &text[content_start..content_end];
-        if inner.is_empty() || inner == "[REDACTED]" {
+        if inner.is_empty() || is_already_redacted_auth_value(inner) {
             return None;
         }
         let next_pos = content_start + "[REDACTED]".len() + 1;
@@ -1441,6 +1942,18 @@ fn find_colon_value_span(text: &str, val_start: usize) -> Option<(std::ops::Rang
         || matches!(candidate, "null" | "true" | "false" | "None")
     {
         return None;
+    }
+    if ["bearer", "basic", "token"]
+        .iter()
+        .any(|scheme| candidate.eq_ignore_ascii_case(scheme))
+    {
+        let after_scheme = rest[end_rel..].trim_start_matches([' ', '\t']);
+        if after_scheme.starts_with("[REDACTED]")
+            || after_scheme.starts_with("\"[REDACTED]\"")
+            || after_scheme.starts_with("'[REDACTED]'")
+        {
+            return None;
+        }
     }
     let next_pos = val_start + "[REDACTED]".len();
     Some((val_start..val_start + end_rel, next_pos))
@@ -2003,5 +2516,272 @@ mod tests {
         }
         framer.flush_eof(&buf);
         assert!(lock_run_buffer(&buf).next_sequence > 1);
+    }
+
+    #[test]
+    fn quoted_auth_headers_json_auth_and_camel_case_secret_keys_are_redacted_while_preserving_env()
+    {
+        let mut pem = false;
+
+        // 1. Quoted header values (`Authorization: "Basic ..."`, `Authorization: 'Token ...'`, `Cookie: "..."`)
+        let (quoted_hdr, r1) = redact_log_line(
+            "Authorization: \"Basic dXNlcjpwYXNz\" Proxy-Authorization: 'Token s3cr3t' Cookie: \"sid=abc; role=admin\" ok=1",
+            &mut pem,
+        );
+        assert!(r1);
+        assert_eq!(
+            quoted_hdr,
+            "Authorization: \"Basic [REDACTED]\" Proxy-Authorization: 'Token [REDACTED]' Cookie: \"[REDACTED]\" ok=1"
+        );
+
+        // 2. JSON / quoted header names (`"authorization": ...`, `'x-api-key': ...`, `"set-cookie": ...`)
+        let (json_hdr, r2) = redact_log_line(
+            "{\"authorization\": \"Bearer short_tok\", 'x-api-key': 'k_123', \"set-cookie\": \"id=99\", \"status\": 200}",
+            &mut pem,
+        );
+        assert!(r2);
+        assert_eq!(
+            json_hdr,
+            "{\"authorization\": \"Bearer [REDACTED]\", 'x-api-key': '[REDACTED]', \"set-cookie\": \"[REDACTED]\", \"status\": 200}"
+        );
+
+        // 3. `camelCase` and `a0A` secret keys in JSON and `key=value`, while keeping `env=production` untouched!
+        assert_eq!(normalize_secret_key_candidate("privateKey"), "PRIVATE_KEY");
+        assert_eq!(normalize_secret_key_candidate("accessKey"), "ACCESS_KEY");
+        assert_eq!(normalize_secret_key_candidate("authKey"), "AUTH_KEY");
+        assert_eq!(normalize_secret_key_candidate("sessionId"), "SESSION_ID");
+        assert_eq!(normalize_secret_key_candidate("sessionKey"), "SESSION_KEY");
+        assert_eq!(
+            normalize_secret_key_candidate("databaseUrl"),
+            "DATABASE_URL"
+        );
+        assert_eq!(normalize_secret_key_candidate("redisUrl"), "REDIS_URL");
+        assert_eq!(
+            normalize_secret_key_candidate("oauth2AccessKey"),
+            "OAUTH2_ACCESS_KEY"
+        );
+
+        let (camel_out, r3) = redact_log_line(
+            "env=production {\"privateKey\":\"pk_1\",\"accessKey\":\"ak_2\",\"authKey\":\"au_3\",\"sessionId\":\"s_4\",\"sessionKey\":\"sk_5\",\"databaseUrl\":\"sqlite://mem\",\"redisUrl\":\"tcp://cache\",\"oauth2AccessKey\":\"oa_6\",\"port\":3000}",
+            &mut pem,
+        );
+        assert!(r3);
+        assert!(camel_out.starts_with("env=production "));
+        for leaked in [
+            "pk_1",
+            "ak_2",
+            "au_3",
+            "s_4",
+            "sk_5",
+            "sqlite://mem",
+            "tcp://cache",
+            "oa_6",
+        ] {
+            assert!(
+                !camel_out.contains(leaked),
+                "leaked {leaked} in {camel_out}"
+            );
+        }
+        assert!(camel_out.contains("\"port\":3000"));
+    }
+
+    #[test]
+    fn pem_and_pgp_blocks_handle_split_headers_unclosed_error_lines_and_256_line_cap() {
+        // 1. PGP PRIVATE KEY BLOCK with RFC-4880 armor headers, blank line, base64, and `=CRC24` checksum.
+        let pgp_buf = StdMutex::new(RunLogBuffer::new("svc-pgp".into(), "run-pgp".into()));
+        let mut pgp_framer = StreamFramer::new(LogStream::Stdout);
+        pgp_framer.ingest(
+            b"-----BEGIN PGP PRIVATE KEY BLOCK-----\n\
+              Version: GnuPG v2\n\
+              \n\
+              lQdGBGY1234BEACsecretpgpbody+/0123==\n\
+              =twTO\n\
+              -----END PGP PRIVATE KEY BLOCK-----\n\
+              Server ready on port 4000\n",
+            &pgp_buf,
+        );
+        let pgp_snap = pgp_buf
+            .lock()
+            .unwrap()
+            .query(LogQueryCursor::validate(None, None, None).unwrap());
+        assert_eq!(pgp_snap.entries.len(), 7);
+        assert_eq!(
+            pgp_snap.entries[0].text,
+            "-----BEGIN [REDACTED PRIVATE KEY]-----"
+        );
+        for entry in &pgp_snap.entries[1..5] {
+            assert_eq!(entry.text, "[REDACTED PRIVATE KEY]");
+            assert!(entry.redacted);
+        }
+        assert_eq!(
+            pgp_snap.entries[5].text,
+            "-----END [REDACTED PRIVATE KEY]-----"
+        );
+        assert_eq!(pgp_snap.entries[6].text, "Server ready on port 4000");
+        assert!(!pgp_snap.entries[6].redacted);
+
+        // 2. PEM header split across 4,096B forced chunk boundary AND 250ms idle flush boundary.
+        let split_buf = StdMutex::new(RunLogBuffer::new("svc-split".into(), "run-split".into()));
+        let mut split_framer = StreamFramer::new(LogStream::Stderr);
+        let prefix_len = MAX_LINE_BYTES - "-----BEGIN RSA ".len();
+        let mut first_4k = "P".repeat(prefix_len);
+        first_4k.push_str("-----BEGIN RSA ");
+        assert_eq!(first_4k.len(), MAX_LINE_BYTES);
+        split_framer.ingest(first_4k.as_bytes(), &split_buf);
+        split_framer.ingest(
+            b"PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,AABB\n\nMIIEpAIBAAKCAQEAsecret4ksplit==\n-----END RSA ",
+            &split_buf,
+        );
+        split_framer.flush_idle(&split_buf);
+        split_framer.ingest(b"PRIVATE KEY-----\nafter-split-ok\n", &split_buf);
+
+        let split_snap = split_buf
+            .lock()
+            .unwrap()
+            .query(LogQueryCursor::validate(None, None, None).unwrap());
+        let all_split_text: Vec<&str> =
+            split_snap.entries.iter().map(|e| e.text.as_str()).collect();
+        assert!(
+            all_split_text
+                .iter()
+                .all(|t| !t.contains("secret4ksplit") && !t.contains("AES-256-CBC")),
+            "split PEM header leaked body: {all_split_text:?}"
+        );
+        assert_eq!(*all_split_text.last().unwrap(), "after-split-ok");
+
+        // 3. Unclosed error message `Error: expected -----BEGIN PRIVATE KEY-----` exits PEM mode immediately
+        //    on the next normal log line without blacking out subsequent logs!
+        let err_buf = StdMutex::new(RunLogBuffer::new("svc-err".into(), "run-err".into()));
+        let mut err_framer = StreamFramer::new(LogStream::Stderr);
+        err_framer.ingest(
+            b"Error: expected -----BEGIN PRIVATE KEY-----\n\
+              INFO listening on http://127.0.0.1:5173\n\
+              env=development ready\n",
+            &err_buf,
+        );
+        let err_snap = err_buf
+            .lock()
+            .unwrap()
+            .query(LogQueryCursor::validate(None, None, None).unwrap());
+        assert_eq!(err_snap.entries.len(), 3);
+        assert_eq!(
+            err_snap.entries[0].text,
+            "Error: expected -----BEGIN [REDACTED PRIVATE KEY]-----"
+        );
+        assert_eq!(
+            err_snap.entries[1].text,
+            "INFO listening on http://127.0.0.1:5173"
+        );
+        assert!(!err_snap.entries[1].redacted);
+        assert_eq!(err_snap.entries[2].text, "env=development ready");
+        assert!(!err_snap.entries[2].redacted);
+
+        // 4. Unclosed base64 stream after `-----BEGIN PRIVATE KEY-----` is bounded to `MAX_PEM_BLOCK_LINES` (256).
+        let cap_buf = StdMutex::new(RunLogBuffer::new("svc-cap".into(), "run-cap".into()));
+        let mut cap_framer = StreamFramer::new(LogStream::Stdout);
+        cap_framer.ingest(b"-----BEGIN PRIVATE KEY-----\n", &cap_buf);
+        for _ in 0..260 {
+            cap_framer.ingest(b"MIIEpAIBAAKCAQEAvalidbase64line0123456789==\n", &cap_buf);
+        }
+        let cap_snap = cap_buf
+            .lock()
+            .unwrap()
+            .query(LogQueryCursor::validate(None, None, Some(500)).unwrap());
+        assert_eq!(cap_snap.entries.len(), 261);
+        assert!(cap_snap.entries[1..=256].iter().all(|e| e.redacted));
+        assert!(!cap_snap.entries[257].redacted);
+    }
+
+    #[test]
+    fn incremental_empty_after_sequence_cursor_preserves_has_more_before_and_shrinks_oversized_capacity()
+     {
+        let buf = StdMutex::new(RunLogBuffer::new("svc-cur".into(), "run-cur".into()));
+        let mut framer = StreamFramer::new(LogStream::Stdout);
+
+        // Empty buffer (`0` lines) -> `has_more_before = false` on both initial and `after_sequence`.
+        {
+            let guard = buf.lock().unwrap();
+            let empty_init = guard.query(LogQueryCursor::validate(None, None, None).unwrap());
+            assert!(!empty_init.has_more_before);
+            let empty_after = guard.query(LogQueryCursor::validate(Some(0), None, None).unwrap());
+            assert!(!empty_after.has_more_before);
+        }
+
+        // Ingest `3,900` raw UTF-8 bytes of `\u{202e}` (`< 4,096` so 1 framed line, expanding ~2.67x to
+        // `10,400` bytes during sanitization before truncating at 4 KiB) and verify `shrink_to_fit()`
+        // bounds `String` capacity to `<= MAX_LINE_BYTES + 256`.
+        let mut bidi_flood = "\u{202e}".repeat(1_300);
+        bidi_flood.push('\n');
+        framer.ingest(bidi_flood.as_bytes(), &buf);
+        framer.ingest(b"second-line\n", &buf);
+
+        let guard = buf.lock().unwrap();
+        assert!(guard.entries[0].truncated);
+        assert!(
+            guard.entries[0].text.capacity() <= MAX_LINE_BYTES + 256,
+            "expected shrunk capacity <= {}, got {}",
+            MAX_LINE_BYTES + 256,
+            guard.entries[0].text.capacity()
+        );
+
+        // Idle incremental tail poll (`afterSequence == lastSequence == 2`) returns `entries = []`
+        // with `has_more_before = true` because sequences `1..=2` remain retained before the cursor.
+        let idle_tail = guard.query(LogQueryCursor::validate(Some(2), None, Some(500)).unwrap());
+        assert!(idle_tail.entries.is_empty());
+        assert_eq!(idle_tail.first_retained_sequence, Some(1));
+        assert_eq!(idle_tail.last_sequence, 2);
+        assert!(idle_tail.has_more_before);
+        assert!(!idle_tail.gap_before_cursor);
+    }
+
+    #[test]
+    fn read_stream_loop_yields_cooperatively_during_short_line_flood() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut sender, receiver) = tokio::net::unix::pipe::pipe().unwrap();
+            let buffer = Arc::new(StdMutex::new(RunLogBuffer::new(
+                "svc-coop".into(),
+                "run-coop".into(),
+            )));
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+            let sibling_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sibling_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ticks_ref = Arc::clone(&sibling_ticks);
+            let done_ref = Arc::clone(&sibling_done);
+            let sibling = tokio::spawn(async move {
+                while !done_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    ticks_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let reader_buf = Arc::clone(&buffer);
+            let reader = tokio::spawn(async move {
+                read_stream_loop(receiver, LogStream::Stdout, reader_buf, cancel_rx).await;
+            });
+
+            use tokio::io::AsyncWriteExt;
+            let flood_chunk = b"x\n".repeat(4_096); // 8 KiB = 4,096 lines per chunk
+            for _ in 0..8 {
+                sender.write_all(&flood_chunk).await.unwrap();
+            }
+            drop(sender);
+
+            reader.await.unwrap();
+            sibling_done.store(true, std::sync::atomic::Ordering::Relaxed);
+            sibling.await.unwrap();
+
+            assert!(
+                sibling_ticks.load(std::sync::atomic::Ordering::Relaxed) >= 4,
+                "expected sibling task to be scheduled repeatedly during 32k-line flood"
+            );
+            let snap = lock_run_buffer(&buffer)
+                .query(LogQueryCursor::validate(None, None, Some(10)).unwrap());
+            assert_eq!(snap.last_sequence, 32_768);
+        });
     }
 }

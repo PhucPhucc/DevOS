@@ -39,8 +39,8 @@ export function GitSample({ sample }: { sample: GitStatus }) {
           ) : <p className="muted"><code>.env</code> and <code>.env.*</code> paths are excluded from these counts.</p>}
         </>
       )}
-      <p className="muted">Sampled <time dateTime={sample.sampledAt} title={sample.sampledAt}>
-        {new Date(sample.sampledAt).toLocaleTimeString()}
+      <p className="muted tabular">Sampled <time dateTime={sample.sampledAt} title={sample.sampledAt}>
+        {sample.sampledAt.slice(0, 19).replace('T', ' ')} UTC
       </time></p>
     </div>
   );

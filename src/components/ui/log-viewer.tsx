@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useRef, useState, type ReactNode, type UIEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState, type ReactNode, type UIEvent } from 'react';
 import { ArrowDown, Copy, Eraser, RotateCcw } from 'lucide-react';
 import { formatBytes } from '../../features/system/system-display';
 import { formatLogUnavailableMessage, safeLogText } from '../../features/services/services-data';
@@ -18,6 +18,7 @@ export type LogViewerState =
       copyEntries: readonly ServiceLogEntry[];
       totalFilteredCount: number;
       totalRetainedCount: number;
+      hiddenEarlierCount?: number;
       activeRun: boolean;
     };
 
@@ -62,6 +63,29 @@ function formatLogClock(timestamp: string): string {
     return timestamp.slice(11, 19);
   }
   return timestamp;
+}
+
+export function resolveLogScrollContainer(viewport: HTMLElement | null): HTMLElement | null {
+  if (!viewport) return null;
+  const computedOverflowY =
+    typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(viewport).overflowY
+      : '';
+  if (computedOverflowY === 'visible') {
+    return viewport.closest<HTMLElement>('.inspector-pane') ?? viewport;
+  }
+  if (
+    computedOverflowY === 'auto' ||
+    computedOverflowY === 'scroll' ||
+    viewport.scrollHeight > viewport.clientHeight
+  ) {
+    return viewport;
+  }
+  const inspectorPane = viewport.closest<HTMLElement>('.inspector-pane');
+  if (inspectorPane && inspectorPane.scrollHeight > inspectorPane.clientHeight) {
+    return inspectorPane;
+  }
+  return viewport;
 }
 
 async function copyTextWithFallback(text: string, trigger: HTMLButtonElement): Promise<boolean> {
@@ -146,12 +170,41 @@ export function LogViewer({
   const filterGroupName = useId();
   const viewportRef = useRef<HTMLDivElement>(null);
   const autoScrollingRef = useRef(false);
+  const scrollStateRef = useRef({ follow, canFollow, onFollowChange });
+  scrollStateRef.current = { follow, canFollow, onFollowChange };
   const [copyStatus, setCopyStatus] = useState<string>();
 
   const tailSequence =
     state.kind === 'ready' && state.entries.length > 0
       ? state.entries[state.entries.length - 1].sequence
       : null;
+
+  const scrollToLatest = useCallback((viewport: HTMLDivElement | null) => {
+    const container = resolveLogScrollContainer(viewport);
+    if (!container) return;
+    autoScrollingRef.current = true;
+    container.scrollTop = container.scrollHeight;
+    autoScrollingRef.current = false;
+  }, []);
+
+  const evaluateScrollContainer = useCallback(
+    (container: HTMLElement, viewport: HTMLDivElement) => {
+      if (autoScrollingRef.current) return;
+      if (resolveLogScrollContainer(viewport) !== container) return;
+      const {
+        follow: isFollowing,
+        canFollow: allowFollow,
+        onFollowChange: updateFollow,
+      } = scrollStateRef.current;
+      const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 16;
+      if (!atBottom && isFollowing) {
+        updateFollow(false);
+      } else if (atBottom && !isFollowing && allowFollow) {
+        updateFollow(true);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!follow || tailSequence === null) return;
@@ -168,37 +221,33 @@ export function LogViewer({
         return;
       }
     }
-    autoScrollingRef.current = true;
-    viewport.scrollTop = viewport.scrollHeight;
-    autoScrollingRef.current = false;
-  }, [follow, tailSequence, streamFilter]);
+    scrollToLatest(viewport);
+  }, [follow, tailSequence, streamFilter, scrollToLatest]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const inspectorPane = viewport?.closest<HTMLElement>('.inspector-pane');
+    if (!viewport || !inspectorPane) return;
+    const onInspectorScroll = () => {
+      evaluateScrollContainer(inspectorPane, viewport);
+    };
+    inspectorPane.addEventListener('scroll', onInspectorScroll, { passive: true });
+    return () => {
+      inspectorPane.removeEventListener('scroll', onInspectorScroll);
+    };
+  }, [evaluateScrollContainer]);
 
   function handleScroll(event: UIEvent<HTMLDivElement>) {
-    if (autoScrollingRef.current) return;
-    const viewport = event.currentTarget;
-    const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 16;
-    if (!atBottom && follow) {
-      if (typeof window !== 'undefined') {
-        const selection = window.getSelection?.();
-        if (
-          selection &&
-          !selection.isCollapsed &&
-          selection.rangeCount > 0 &&
-          selection.getRangeAt(0).intersectsNode(viewport)
-        ) {
-          onFollowChange(false);
-          return;
-        }
-      }
-      onFollowChange(false);
-    } else if (atBottom && !follow && canFollow) {
-      onFollowChange(true);
-    }
+    evaluateScrollContainer(event.currentTarget, event.currentTarget);
   }
 
   const copyableEntries = state.kind === 'ready' ? state.copyEntries : [];
   const hiddenCachedCount =
-    state.kind === 'ready' ? Math.max(0, state.totalFilteredCount - state.entries.length) : 0;
+    state.kind === 'ready'
+      ? (state.hiddenEarlierCount ?? Math.max(0, state.totalFilteredCount - state.entries.length))
+      : 0;
+  const cachedWindowTotal =
+    state.kind === 'ready' ? state.entries.length + hiddenCachedCount : 0;
 
   async function handleCopy(trigger: HTMLButtonElement) {
     if (copyableEntries.length === 0) return;
@@ -219,12 +268,7 @@ export function LogViewer({
     } else {
       onFollowChange(true);
     }
-    const viewport = viewportRef.current;
-    if (viewport) {
-      autoScrollingRef.current = true;
-      viewport.scrollTop = viewport.scrollHeight;
-      autoScrollingRef.current = false;
-    }
+    scrollToLatest(viewportRef.current);
   }
 
   const showWrapBanner = droppedLines > 0 || droppedBytes > 0 || gapBeforeCursor || truncatedLines > 0;
@@ -260,10 +304,8 @@ export function LogViewer({
               onClick={() => {
                 const next = !follow;
                 onFollowChange(next);
-                if (next && viewportRef.current) {
-                  autoScrollingRef.current = true;
-                  viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
-                  autoScrollingRef.current = false;
+                if (next) {
+                  scrollToLatest(viewportRef.current);
                 }
               }}
             >
@@ -411,7 +453,7 @@ export function LogViewer({
               <div className="log-viewer-window-bar tabular">
                 <span className="muted">
                   Showing latest {state.entries.length.toLocaleString()} of{' '}
-                  {state.totalFilteredCount.toLocaleString()} cached lines
+                  {cachedWindowTotal.toLocaleString()} cached lines
                 </span>
                 <button
                   type="button"

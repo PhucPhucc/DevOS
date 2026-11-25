@@ -172,7 +172,7 @@ fn versioned_upgrade_preserves_preference() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(upgraded.get().await.unwrap(), saved);
         assert!(upgraded.projects().list().await.unwrap().is_empty());
         assert!(upgraded.services().list().await.unwrap().is_empty());
@@ -279,7 +279,7 @@ fn v4_to_v5_upgrade_preserves_projects_and_adds_service_tables() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(upgraded.get().await.unwrap(), saved_pref);
         assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
         assert_eq!(
@@ -364,7 +364,7 @@ fn v5_to_v6_upgrade_preserves_projects_services_runs_and_legacy_null_root_identi
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let root_identity: Option<String> =
             sqlx::query_scalar("SELECT root_identity FROM projects WHERE id = ?")
@@ -397,6 +397,281 @@ fn v5_to_v6_upgrade_preserves_projects_services_runs_and_legacy_null_root_identi
         assert_eq!(svc_count, 1);
         assert_eq!(run_count, 1);
         upgraded.pool.close().await;
+    });
+}
+
+#[test]
+fn v6_to_v7_upgrade_preserves_active_and_terminal_service_runs_and_uses_indexes() {
+    use sqlx::Row;
+
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let migrations = fixture.path().join("v6-migrations");
+        fs::create_dir(&migrations).unwrap();
+        for (name, sql) in [
+            ("0001_create_settings.sql", INITIAL_MIGRATION),
+            (
+                "0002_create_projects.sql",
+                include_str!("../../../migrations/0002_create_projects.sql"),
+            ),
+            (
+                "0003_create_editor_profiles.sql",
+                include_str!("../../../migrations/0003_create_editor_profiles.sql"),
+            ),
+            (
+                "0004_add_project_editor_app_id.sql",
+                include_str!("../../../migrations/0004_add_project_editor_app_id.sql"),
+            ),
+            (
+                "0005_create_services.sql",
+                include_str!("../../../migrations/0005_create_services.sql"),
+            ),
+            (
+                "0006_add_project_root_identity.sql",
+                include_str!("../../../migrations/0006_add_project_root_identity.sql"),
+            ),
+        ] {
+            fs::write(migrations.join(name), sql).unwrap();
+        }
+        let migrator = Migrator::new(migrations).await.unwrap();
+        let app_data = isolated_app_data(&fixture);
+        let v6_store = SettingsRepository::open_with_migrator(&app_data, &migrator)
+            .await
+            .unwrap();
+
+        let v6_version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&v6_store.pool)
+            .await
+            .unwrap();
+        assert_eq!(v6_version, 6);
+
+        let folder = fixture.path().join("v6-project");
+        fs::create_dir(&folder).unwrap();
+        let (_, registered) = v6_store.projects().register(folder).await.unwrap();
+        let project_id: uuid::Uuid =
+            serde_json::from_value(serde_json::to_value(registered).unwrap()["id"].clone())
+                .unwrap();
+
+        let service_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO service_definitions (
+                id, project_id, name, executable, args_json, relative_cwd,
+                approval_digest, approved_at, created_at, updated_at
+             ) VALUES (?, ?, 'Api', '/bin/sh', '[]', '', 'v6-digest', 't', 't', 't')",
+        )
+        .bind(service_id.to_string())
+        .bind(project_id.to_string())
+        .execute(&v6_store.pool)
+        .await
+        .unwrap();
+
+        let seeded_runs = [
+            (
+                "00000000-0000-4000-8000-000000000001",
+                "exited",
+                "2026-11-24T01:00:00.000Z",
+                Some("2026-11-24T01:05:00.000Z"),
+                Some(0i64),
+                None::<&str>,
+            ),
+            (
+                "00000000-0000-4000-8000-000000000002",
+                "failed",
+                "2026-11-24T02:00:00.000Z",
+                Some("2026-11-24T02:01:00.000Z"),
+                Some(1i64),
+                Some("non_zero_exit"),
+            ),
+            (
+                "00000000-0000-4000-8000-000000000003",
+                "starting",
+                "2026-11-24T03:00:00.000Z",
+                None,
+                None,
+                None,
+            ),
+            (
+                "00000000-0000-4000-8000-000000000004",
+                "running",
+                "2026-11-24T04:00:00.000Z",
+                None,
+                None,
+                None,
+            ),
+            (
+                "00000000-0000-4000-8000-000000000005",
+                "stopping",
+                "2026-11-24T05:00:00.000Z",
+                None,
+                None,
+                None,
+            ),
+        ];
+        for (id, state, started_at, ended_at, exit_code, outcome_reason) in seeded_runs {
+            sqlx::query(
+                "INSERT INTO service_runs (id, service_id, state, started_at, ended_at, exit_code, outcome_reason)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(service_id.to_string())
+            .bind(state)
+            .bind(started_at)
+            .bind(ended_at)
+            .bind(exit_code)
+            .bind(outcome_reason)
+            .execute(&v6_store.pool)
+            .await
+            .unwrap();
+        }
+        v6_store.pool.close().await;
+
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 7);
+
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, state, started_at FROM service_runs ORDER BY started_at DESC, id DESC",
+        )
+        .fetch_all(&upgraded.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "00000000-0000-4000-8000-000000000005".into(),
+                    "stopping".into(),
+                    "2026-11-24T05:00:00.000Z".into(),
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000004".into(),
+                    "running".into(),
+                    "2026-11-24T04:00:00.000Z".into(),
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000003".into(),
+                    "starting".into(),
+                    "2026-11-24T03:00:00.000Z".into(),
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000002".into(),
+                    "failed".into(),
+                    "2026-11-24T02:00:00.000Z".into(),
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000001".into(),
+                    "exited".into(),
+                    "2026-11-24T01:00:00.000Z".into(),
+                ),
+            ]
+        );
+
+        let active_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, state
+             FROM service_runs
+             WHERE state IN ('starting', 'running', 'stopping')
+             ORDER BY started_at DESC, id DESC",
+        )
+        .fetch_all(&upgraded.pool)
+        .await
+        .unwrap();
+        assert_eq!(active_rows.len(), 3);
+
+        let checksums: Vec<(i64, String)> =
+            sqlx::query_as("SELECT version, hex(checksum) FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&upgraded.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            checksums,
+            vec![
+                (
+                    1,
+                    "80E7DAB259BB7E8BEA4ED89D5698342EBF5D89E6AB9946EEEC879A2A6B2D04AAAE0125AE5621538AD76BBAE7364CC790".into(),
+                ),
+                (
+                    2,
+                    "F684E091E194C811DE19A4995D2F4326B3940F6D5B70E98AD2B8546DB1E8BE6923025D445CE9C7597A8F6773DC0C67ED".into(),
+                ),
+                (
+                    3,
+                    "EAD1F3C5817F8D8AE230C7C763FE7C74532733EA0FE9F7A3318143DF9ADDA22E75C8325D99EB28E19E3C8768CAEDE75A".into(),
+                ),
+                (
+                    4,
+                    "A13CAF8213A011C16202277565172120FFB8CA8AD199A47EB39FA8070D654A589CA38B484F25B66CBE1A43248CF8401E".into(),
+                ),
+                (
+                    5,
+                    "2F79FC749882C4684CF7944CFA8F828BC1CC574A761DB7AD77A87ED53FB01842F7F3A3F629095FA9951EFC30FBDE21F1".into(),
+                ),
+                (
+                    6,
+                    "A77233E5F064DFF0040DD9E898B5830E250F7B894930A89A6224F5A3AD907C3168AA267830F36614D934F07A12979D18".into(),
+                ),
+                (
+                    7,
+                    "0652842F8C09F0FF40DE0F8ECAFB5E24CF38C7FDF3258C78A80E3BF5764DDCB813DCA69AB07DAF5735B82B776DFF904F".into(),
+                ),
+            ]
+        );
+
+        assert_eq!(
+            SettingsError::Migration(MigrateError::VersionMismatch(7)).startup_diagnostic(),
+            "Migration(version_mismatch=7)"
+        );
+        let path_bearing_io = std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "/secret/home/path/settings.sqlite3",
+        );
+        let diag = SettingsError::StoragePath(path_bearing_io).startup_diagnostic();
+        assert_eq!(diag, "StoragePath(PermissionDenied)");
+        assert!(!diag.contains("/secret"));
+
+        let recent_plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT id, state FROM service_runs ORDER BY started_at DESC, id DESC LIMIT 20",
+        )
+        .fetch_all(&upgraded.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>(3))
+        .collect();
+        assert!(
+            recent_plan
+                .iter()
+                .any(|detail| detail.contains("idx_service_runs_started")),
+            "expected idx_service_runs_started in query plan, got {recent_plan:?}"
+        );
+
+        let active_plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT id, state
+             FROM service_runs
+             WHERE state IN ('starting', 'running', 'stopping')
+             ORDER BY started_at DESC, id DESC",
+        )
+        .fetch_all(&upgraded.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>(3))
+        .collect();
+        assert!(
+            active_plan
+                .iter()
+                .any(|detail| detail.contains("idx_service_runs_active_started")),
+            "expected partial idx_service_runs_active_started in query plan, got {active_plan:?}"
+        );
+
+        upgraded.pool.close().await;
+
+        let reopened = SettingsRepository::open(&app_data).await.unwrap();
+        reopened.pool.close().await;
     });
 }
 

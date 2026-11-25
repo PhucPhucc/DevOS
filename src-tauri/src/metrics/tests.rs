@@ -11,6 +11,7 @@ use std::{
 
 use super::{
     storage::{LinuxStorageProbe, PoolIdentity, ProbedTarget, StorageMountId, StorageProbe},
+    sysfs::{ThermalProbe, ThermalSensor, Thermals},
     *,
 };
 
@@ -889,6 +890,133 @@ fn repro_f03_hung_storage_probe_must_not_lock_metrics_state_or_halt_cpu_ram_upda
 }
 
 #[test]
+fn hung_thermal_probe_isolates_thermals_without_halting_cpu_ram_or_spawning_extra_workers() {
+    struct HangingThermalProbe {
+        calls: Arc<AtomicUsize>,
+        entered_tx: std::sync::mpsc::SyncSender<()>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ThermalProbe for HangingThermalProbe {
+        fn read_thermals(&self) -> Thermals {
+            let call_num = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.entered_tx.try_send(());
+            let (lock, cvar) = &*self.release;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard && call_num > 1 {
+                return Thermals {
+                    status: Status::Ready,
+                    sensors: vec![ThermalSensor {
+                        id: "hwmon0:temp1".into(),
+                        label: "CPU".into(),
+                        celsius: 48.5,
+                        critical_celsius: Some(100.0),
+                    }],
+                    issue: None,
+                };
+            }
+            Thermals::unavailable(IssueCode::ReadFailed)
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+
+    async_runtime::block_on(async {
+        let dir = Arc::new(fixture());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(4);
+        let probe: Arc<dyn ThermalProbe> = Arc::new(HangingThermalProbe {
+            calls: Arc::clone(&calls),
+            entered_tx,
+            release: Arc::clone(&release),
+        });
+        let metrics = Metrics::default();
+
+        let t0 = Instant::now();
+        let first_task = async_runtime::spawn({
+            let metrics = metrics.clone();
+            let dir = Arc::clone(&dir);
+            let probe = Arc::clone(&probe);
+            async move {
+                metrics
+                    .snapshot_procfs(t0, Procfs::fixture(dir.path()).with_thermals(probe))
+                    .await
+            }
+        });
+
+        async_runtime::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("thermal probe should be entered")
+        })
+        .await
+        .unwrap();
+
+        let first = first_task
+            .await
+            .unwrap()
+            .expect("hung thermal probe must not time out get_system_snapshot");
+        assert_eq!(first.cpu.status, Status::Initializing);
+        assert_eq!(first.memory.status, Status::Ready);
+        assert_eq!(first.thermals.status, Status::Unavailable);
+        assert_eq!(
+            first.thermals.issue,
+            Some(DataIssue::new(Source::Thermals, IssueCode::ReadFailed))
+        );
+
+        fs::write(dir.path().join("stat"), SECOND).unwrap();
+        let second_started = Instant::now();
+        let second = metrics
+            .snapshot_procfs(
+                t0 + Duration::from_secs(2),
+                Procfs::fixture(dir.path()).with_thermals(Arc::clone(&probe)),
+            )
+            .await
+            .expect("second snapshot must succeed promptly while thermal worker is wedged");
+        assert!(second_started.elapsed() < THERMALS_PROBE_TIMEOUT);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.cpu.status, Status::Ready);
+        assert_eq!(second.cpu.usage_percent, Some(30.0));
+        assert_eq!(second.memory.status, Status::Ready);
+        assert_eq!(second.thermals.status, Status::Unavailable);
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while metrics.thermals_gate.available_permits() == 0 {
+            assert!(Instant::now() < wait_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let recovered = metrics
+            .snapshot_procfs(
+                t0 + Duration::from_secs(4),
+                Procfs::fixture(dir.path()).with_thermals(probe),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.thermals.status, Status::Ready);
+        assert_eq!(recovered.thermals.sensors[0].celsius, 48.5);
+    });
+}
+
+#[test]
 fn mountinfo_preclassifies_remote_fuse_autofs_escapes_and_overmounts_before_open() {
     let dir = tempfile::tempdir().unwrap();
     let proc_root = dir.path().join("proc");
@@ -1367,4 +1495,220 @@ fn repro_f12_network_filters_down_nics_uses_active_tunnels_propagates_sysfs_deni
             (Status::Unavailable, Some(IssueCode::PermissionDenied)),
         ),
     );
+}
+
+#[test]
+fn transient_disappearing_veth_and_netdev_mid_scan_preserve_active_network_baseline() {
+    let dir = fixture();
+    let sys_net = dir.path().join("sys/class/net");
+    fs::create_dir_all(dir.path().join("net")).unwrap();
+
+    fs::create_dir_all(sys_net.join("wlp0s20f3/device")).unwrap();
+    fs::write(sys_net.join("wlp0s20f3/flags"), "0x1003\n").unwrap();
+    fs::write(sys_net.join("wlp0s20f3/operstate"), "up\n").unwrap();
+
+    fs::write(
+        dir.path().join("net/dev"),
+        "Inter-|\n face |\n    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n\
+         wlp0s20f3: 10000 10 0 0 0 0 0 0 4000 10 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+
+    let source = Procfs::fixture(dir.path());
+    let mut sampler = SamplingState::default();
+    let t0 = Instant::now();
+
+    let s0 = sampler.record(source.read(), t0, String::new());
+    assert_eq!(s0.network.status, Status::Initializing);
+
+    fs::write(
+        dir.path().join("net/dev"),
+        "Inter-|\n face |\n    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n\
+         wlp0s20f3: 14000 20 0 0 0 0 0 0 6000 20 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    let s1 = sampler.record(source.read(), t0 + Duration::from_secs(2), String::new());
+    assert_eq!(s1.network.status, Status::Ready);
+    assert_eq!(s1.network.rx_bytes_per_sec, Some(2_000));
+    assert_eq!(s1.network.tx_bytes_per_sec, Some(1_000));
+
+    // Simulate transient container `veth*`/`docker*` and a vanishing non-prefix `tun_ephemeral`
+    // listed in `/proc/net/dev` whose sysfs leaf attributes (`flags` / `operstate`) disappear (`ENOENT`)
+    // mid-scan after `openat(sys_net_fd, name)` succeeds. `read_network` must NOT abort or wipe `net_baseline`.
+    fs::create_dir_all(sys_net.join("veth_ephemeral")).unwrap();
+    fs::create_dir_all(sys_net.join("docker0")).unwrap();
+    fs::write(sys_net.join("docker0/flags"), "0x1003\n").unwrap();
+    // `docker0/operstate` intentionally absent (`ENOENT`).
+    fs::create_dir_all(sys_net.join("tun_ephemeral")).unwrap();
+    fs::write(sys_net.join("tun_ephemeral/flags"), "0x1091\n").unwrap();
+    // `tun_ephemeral/operstate` intentionally absent (`ENOENT`), and `tun_vanish_flags` lacks `flags`.
+    fs::create_dir_all(sys_net.join("tun_vanish_flags")).unwrap();
+
+    fs::write(
+        dir.path().join("net/dev"),
+        "Inter-|\n face |\n    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n\
+         veth_ephemeral: 99999 5 0 0 0 0 0 0 99999 5 0 0 0 0 0 0\n\
+         docker0: 88888 5 0 0 0 0 0 0 88888 5 0 0 0 0 0 0\n\
+         tun_ephemeral: 77777 5 0 0 0 0 0 0 77777 5 0 0 0 0 0 0\n\
+         tun_vanish_flags: 66666 5 0 0 0 0 0 0 66666 5 0 0 0 0 0 0\n\
+         wlp0s20f3: 22000 30 0 0 0 0 0 0 10000 30 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+
+    let s2 = sampler.record(source.read(), t0 + Duration::from_secs(4), String::new());
+    assert_eq!(s2.network.status, Status::Ready);
+    assert_eq!(s2.network.interface_count, Some(1));
+    assert_eq!(s2.network.rx_bytes_per_sec, Some(4_000));
+    assert_eq!(s2.network.tx_bytes_per_sec, Some(2_000));
+    assert_eq!(s2.network.total_rx_bytes, Some(22_000));
+    assert_eq!(s2.network.total_tx_bytes, Some(10_000));
+    assert_eq!(s2.network.issue, None);
+}
+
+#[test]
+fn hwmon_chip_with_over_64_unsorted_inputs_sorts_before_truncating_and_preserves_temp1() {
+    let dir = fixture();
+    let hwmon_class = dir.path().join("sys/class/hwmon");
+    let devices_root = dir.path().join("sys/devices");
+    fs::create_dir_all(&hwmon_class).unwrap();
+
+    // Create two >64-sensor chips in opposite creation orders (`76 -> 1` and `1 -> 76`) so regardless of
+    // whether the host filesystem `readdir` returns entries in FIFO, LIFO, or hash-tree order, `temp1_input`
+    // lands past position 64 in raw `readdir` order on at least one chip and MUST still be selected.
+    let chip_reverse = devices_root.join("coretemp_rev");
+    fs::create_dir_all(&chip_reverse).unwrap();
+    fs::write(chip_reverse.join("name"), "coretemp\n").unwrap();
+    for idx in (2..=76).rev() {
+        fs::write(chip_reverse.join(format!("temp{idx}_input")), "63000\n").unwrap();
+        fs::write(
+            chip_reverse.join(format!("temp{idx}_label")),
+            format!("Core {idx}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(chip_reverse.join("temp1_input"), "47500\n").unwrap();
+    fs::write(chip_reverse.join("temp1_label"), "Package id 0\n").unwrap();
+    symlink(&chip_reverse, hwmon_class.join("hwmon0")).unwrap();
+
+    let chip_forward = devices_root.join("k10temp_fwd");
+    fs::create_dir_all(&chip_forward).unwrap();
+    fs::write(chip_forward.join("name"), "k10temp\n").unwrap();
+    // Omit `temp1_label` on `chip_forward` so selection relies strictly on `temp_index == 1` priority
+    // surviving `sort_unstable()` before `truncate(MAX_HWMON_INPUTS)`.
+    fs::write(chip_forward.join("temp1_input"), "51250\n").unwrap();
+    for idx in 2..=76 {
+        fs::write(chip_forward.join(format!("temp{idx}_input")), "68000\n").unwrap();
+    }
+    symlink(&chip_forward, hwmon_class.join("hwmon1")).unwrap();
+
+    let source = Procfs::fixture(dir.path());
+    let mut sampler = SamplingState::default();
+    let snap = sampler.record(source.read(), Instant::now(), String::new());
+
+    assert_eq!(snap.thermals.status, Status::Ready);
+    assert_eq!(snap.thermals.sensors.len(), 2);
+    assert_eq!(snap.thermals.sensors[0].id, "hwmon0:temp1");
+    assert_eq!(snap.thermals.sensors[0].label, "CPU 1");
+    assert_eq!(snap.thermals.sensors[0].celsius, 47.5);
+    assert_eq!(snap.thermals.sensors[1].id, "hwmon1:temp1");
+    assert_eq!(snap.thermals.sensors[1].label, "CPU 2");
+    assert_eq!(snap.thermals.sensors[1].celsius, 51.25);
+}
+
+#[test]
+fn u64_and_safe_integer_counter_wrap_and_reset_boundaries_recover_cleanly() {
+    let dir = fixture();
+    let sys_block = dir.path().join("sys/block");
+    let sys_net = dir.path().join("sys/class/net");
+    fs::create_dir_all(sys_block.join("nvme0n1/slaves")).unwrap();
+    fs::create_dir_all(sys_net.join("eth0/device")).unwrap();
+    fs::write(sys_net.join("eth0/flags"), "0x1003\n").unwrap();
+    fs::write(sys_net.join("eth0/operstate"), "up\n").unwrap();
+    fs::create_dir_all(dir.path().join("net")).unwrap();
+
+    let write_sources =
+        |cpu_user: u64, cpu_idle: u64, disk_rd_sec: u64, net_rx: u64, net_tx: u64| {
+            fs::write(
+                dir.path().join("stat"),
+                format!("cpu  {cpu_user} 0 0 {cpu_idle} 0 0 0 0 0 0\ncpu0 1 0 0 1 0 0 0 0 0 0\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("diskstats"),
+                format!(" 259 0 nvme0n1 10 0 {disk_rd_sec} 5 10 0 100 5 0 5 10\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("net/dev"),
+                format!(
+                    "Inter-|\n face |\n    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+                     eth0: {net_rx} 10 0 0 0 0 0 0 {net_tx} 10 0 0 0 0 0 0\n"
+                ),
+            )
+            .unwrap();
+        };
+
+    let source = Procfs::fixture(dir.path());
+    let mut sampler = SamplingState::default();
+    let t0 = Instant::now();
+    let max_safe = procfs::MAX_SAFE_INTEGER;
+
+    // 1. Baseline near `u64::MAX` for CPU & diskstats sectors, and near `MAX_SAFE_INTEGER` for network bytes.
+    write_sources(
+        u64::MAX - 100,
+        u64::MAX - 100,
+        u64::MAX - 200,
+        max_safe - 20_000,
+        u64::from(u32::MAX) - 1_000,
+    );
+    let s0 = sampler.record(source.read(), t0, String::new());
+    assert_eq!(s0.cpu.status, Status::Initializing);
+    assert_eq!(s0.disk_io.status, Status::Initializing);
+    assert_eq!(s0.network.status, Status::Initializing);
+
+    // 2. Advance right up to exact `u64::MAX` / `MAX_SAFE_INTEGER` (and across `u32::MAX` in 64-bit net TX).
+    write_sources(
+        u64::MAX - 40,
+        u64::MAX - 60,
+        u64::MAX,
+        max_safe,
+        u64::from(u32::MAX) + 3_000,
+    );
+    let s1 = sampler.record(source.read(), t0 + Duration::from_secs(2), String::new());
+    assert_eq!(s1.cpu.status, Status::Ready);
+    assert_eq!(s1.cpu.usage_percent, Some(60.0));
+    assert_eq!(s1.disk_io.status, Status::Ready);
+    assert_eq!(s1.disk_io.read_bytes_per_sec, Some(200 * 512 / 2));
+    assert_eq!(s1.network.status, Status::Ready);
+    assert_eq!(s1.network.rx_bytes_per_sec, Some(10_000));
+    assert_eq!(s1.network.tx_bytes_per_sec, Some(2_000));
+    assert_eq!(s1.network.total_rx_bytes, Some(max_safe));
+
+    // 3. Wraparound past `u64::MAX` (or 32-bit driver wrap to small counter) -> `CountersReset` (never bogus delta),
+    // while storing the post-wrap baseline so the very next tick recovers cleanly to `Ready`.
+    write_sources(50, 50, 100, 1_000, 500);
+    let s2 = sampler.record(source.read(), t0 + Duration::from_secs(4), String::new());
+    assert_eq!(s2.cpu.status, Status::Unavailable);
+    assert_eq!(s2.cpu.issue.unwrap().code, IssueCode::CountersReset);
+    assert_eq!(s2.disk_io.status, Status::Unavailable);
+    assert_eq!(s2.disk_io.issue.unwrap().code, IssueCode::CountersReset);
+    assert_eq!(s2.network.status, Status::Unavailable);
+    assert_eq!(s2.network.issue.unwrap().code, IssueCode::CountersReset);
+
+    // 4. Next tick after wraparound recovers to `Ready` using the post-wrap baseline.
+    write_sources(80, 120, 300, 9_000, 2_500);
+    let s3 = sampler.record(source.read(), t0 + Duration::from_secs(6), String::new());
+    assert_eq!(s3.cpu.status, Status::Ready);
+    assert_eq!(s3.cpu.usage_percent, Some(30.0));
+    assert_eq!(s3.disk_io.status, Status::Ready);
+    assert_eq!(s3.disk_io.read_bytes_per_sec, Some(200 * 512 / 2));
+    assert_eq!(s3.network.status, Status::Ready);
+    assert_eq!(s3.network.rx_bytes_per_sec, Some(4_000));
+    assert_eq!(s3.network.tx_bytes_per_sec, Some(1_000));
+
+    // 5. Network byte total above `MAX_SAFE_INTEGER` is rejected as `MalformedData` rather than lossy JS float.
+    write_sources(90, 130, 300, max_safe + 1, 2_500);
+    let s4 = sampler.record(source.read(), t0 + Duration::from_secs(8), String::new());
+    assert_eq!(s4.network.status, Status::Unavailable);
+    assert_eq!(s4.network.issue.unwrap().code, IssueCode::MalformedData);
 }

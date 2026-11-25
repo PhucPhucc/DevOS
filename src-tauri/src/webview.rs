@@ -20,6 +20,64 @@ use crate::{listeners::Listeners, metrics::Metrics, services::ServiceSupervisor}
 pub(crate) const MAIN_WEBVIEW: &str = "main";
 const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
 
+#[derive(Default)]
+pub(crate) struct ProjectDialogs(
+    pub(crate) Arc<async_runtime::Mutex<()>>,
+    async_runtime::Mutex<()>,
+);
+
+impl ProjectDialogs {
+    pub(crate) fn try_lock_modal(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.0.try_lock()
+    }
+
+    pub(crate) fn try_lock_modal_owned(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+        Arc::clone(&self.0).try_lock_owned()
+    }
+
+    pub(crate) fn try_lock_git_status(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.1.try_lock()
+    }
+}
+
+#[derive(Debug)]
+enum CloseGate {
+    AllowClose,
+    PreventClose,
+    RunFlow(Option<tokio::sync::OwnedMutexGuard<()>>),
+}
+
+fn acquire_close_gate(
+    allow_close: &AtomicBool,
+    closing_prompt_open: &AtomicBool,
+    dialogs: Option<&ProjectDialogs>,
+    has_supervisor: bool,
+) -> CloseGate {
+    if allow_close.load(Ordering::SeqCst) {
+        return CloseGate::AllowClose;
+    }
+    let modal_guard = match dialogs {
+        Some(dialogs) => match dialogs.try_lock_modal_owned() {
+            Ok(guard) => Some(guard),
+            Err(_) => return CloseGate::PreventClose,
+        },
+        None => None,
+    };
+    if !has_supervisor {
+        return CloseGate::AllowClose;
+    }
+    if closing_prompt_open.swap(true, Ordering::SeqCst) {
+        return CloseGate::PreventClose;
+    }
+    CloseGate::RunFlow(modal_guard)
+}
+
 pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     let config = app
         .config()
@@ -65,17 +123,26 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             }
         }
         WindowEvent::CloseRequested { api, .. } => {
-            if allow_close.load(Ordering::SeqCst) {
-                return;
-            }
-            let Some(supervisor) = close_window.app_handle().try_state::<ServiceSupervisor>()
-            else {
+            let app_handle = close_window.app_handle();
+            let dialogs = app_handle.try_state::<ProjectDialogs>();
+            let supervisor = app_handle.try_state::<ServiceSupervisor>();
+            let modal_guard = match acquire_close_gate(
+                &allow_close,
+                &closing_prompt_open,
+                dialogs.as_deref(),
+                supervisor.is_some(),
+            ) {
+                CloseGate::AllowClose => return,
+                CloseGate::PreventClose => {
+                    api.prevent_close();
+                    return;
+                }
+                CloseGate::RunFlow(guard) => guard,
+            };
+            let Some(supervisor) = supervisor else {
                 return;
             };
             api.prevent_close();
-            if closing_prompt_open.swap(true, Ordering::SeqCst) {
-                return;
-            }
             let supervisor = supervisor.inner().clone();
             let window_for_prompt = close_window.clone();
             let allow_close = Arc::clone(&allow_close);
@@ -89,6 +156,7 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
                     &supervisor,
                     &allow_close,
                     &closing_prompt_open,
+                    modal_guard,
                     move || win_close.close().is_ok(),
                     async move |active_count| {
                         prompt_close_with_running_services(&win_prompt, active_count).await
@@ -123,19 +191,23 @@ enum ShutdownChoice {
     Cancel,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_close_request_flow(
     supervisor: &ServiceSupervisor,
     allow_close: &AtomicBool,
     closing_prompt_open: &AtomicBool,
+    modal_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     close_window: impl FnOnce() -> bool,
     prompt_choice: impl AsyncFnOnce(usize) -> ShutdownChoice,
     on_stop_failed: impl AsyncFnOnce(),
     on_leave_failed: impl AsyncFnOnce(String),
 ) {
+    let _modal_guard = modal_guard;
     let active_count = supervisor.begin_close_check().await;
     if active_count == 0 {
         allow_close.store(true, Ordering::SeqCst);
         if !close_window() {
+            supervisor.reopen_start_admission();
             allow_close.store(false, Ordering::SeqCst);
             closing_prompt_open.store(false, Ordering::SeqCst);
         }
@@ -146,6 +218,7 @@ async fn run_close_request_flow(
             if supervisor.stop_all_on_shutdown().await {
                 allow_close.store(true, Ordering::SeqCst);
                 if !close_window() {
+                    supervisor.reopen_start_admission();
                     allow_close.store(false, Ordering::SeqCst);
                     closing_prompt_open.store(false, Ordering::SeqCst);
                 }
@@ -159,6 +232,7 @@ async fn run_close_request_flow(
             Ok(()) => {
                 allow_close.store(true, Ordering::SeqCst);
                 if !close_window() {
+                    supervisor.reopen_start_admission();
                     allow_close.store(false, Ordering::SeqCst);
                     closing_prompt_open.store(false, Ordering::SeqCst);
                 }
@@ -399,9 +473,10 @@ mod tests {
                     .unwrap()
                     .success()
             );
+            fs::set_permissions(&stubborn_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
             let clean_bin = bin_dir.join("clean.sh");
-            fs::write(&clean_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+            fs::write(&clean_bin, "#!/bin/sh\nexec sleep 5\n").unwrap();
             fs::set_permissions(&clean_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
             let store = SettingsRepository::open(&app_data).await.unwrap();
@@ -479,7 +554,79 @@ mod tests {
             )
             .await;
 
-            // 1. Zero active runs closes immediately without invoking prompt.
+            // 1a. Zero active runs when close_window() returns false resets flags and reopens start admission.
+            let allow_close_fail = AtomicBool::new(false);
+            let closing_fail = AtomicBool::new(true);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close_fail,
+                &closing_fail,
+                None,
+                || false,
+                async |_| panic!("unexpected prompt on zero active runs"),
+                async || panic!("unexpected stop failed dialog"),
+                async |_| panic!("unexpected leave failed dialog"),
+            )
+            .await;
+            assert!(!allow_close_fail.load(Ordering::SeqCst));
+            assert!(!closing_fail.load(Ordering::SeqCst));
+
+            let probe_run = supervisor
+                .start_service_with_env(clean_id, exec_env.clone())
+                .await
+                .expect("start admission must reopen when close_window() returns false on 0 runs");
+            // 1b. StopAndQuit when close_window() returns false also reopens start admission.
+            let allow_close_stop_fail = AtomicBool::new(false);
+            let closing_stop_fail = AtomicBool::new(true);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close_stop_fail,
+                &closing_stop_fail,
+                None,
+                || false,
+                async |_| ShutdownChoice::StopAndQuit,
+                async || panic!("unexpected stop failed dialog"),
+                async |_| panic!("unexpected leave failed dialog"),
+            )
+            .await;
+            assert!(!allow_close_stop_fail.load(Ordering::SeqCst));
+            assert!(!closing_stop_fail.load(Ordering::SeqCst));
+            let _ = probe_run;
+
+            // 1c. LeaveRunningAndQuit when close_window() returns false also reopens start admission.
+            let leave_fail_run = supervisor
+                .start_service_with_env(clean_id, exec_env.clone())
+                .await
+                .expect(
+                    "start admission must reopen when StopAndQuit close_window() returns false",
+                );
+            let leave_fail_pid_guard = leave_fail_run.run_id.clone();
+            let allow_close_leave_fail = AtomicBool::new(false);
+            let closing_leave_fail = AtomicBool::new(true);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close_leave_fail,
+                &closing_leave_fail,
+                None,
+                || false,
+                async |_| ShutdownChoice::LeaveRunningAndQuit,
+                async || panic!("unexpected stop failed dialog"),
+                async |_| panic!("unexpected leave failed dialog"),
+            )
+            .await;
+            assert!(!allow_close_leave_fail.load(Ordering::SeqCst));
+            assert!(!closing_leave_fail.load(Ordering::SeqCst));
+            let _ = leave_fail_pid_guard;
+            let post_leave_run = supervisor
+                .start_service_with_env(clean_id, exec_env.clone())
+                .await
+                .expect("start admission must reopen when LeaveRunningAndQuit close_window() returns false");
+            supervisor
+                .stop_service(Uuid::parse_str(&post_leave_run.run_id).unwrap())
+                .await
+                .unwrap();
+
+            // 1d. Zero active runs closes immediately without invoking prompt.
             let allow_close = AtomicBool::new(false);
             let closing_prompt_open = AtomicBool::new(true);
             let closed_calls = AtomicUsize::new(0);
@@ -488,6 +635,7 @@ mod tests {
                 &supervisor,
                 &allow_close,
                 &closing_prompt_open,
+                None,
                 || {
                     closed_calls.fetch_add(1, Ordering::SeqCst);
                     true
@@ -530,6 +678,7 @@ mod tests {
                 &supervisor,
                 &allow_close,
                 &closing_prompt_open,
+                None,
                 || {
                     panic!("window must not close when stop_all_on_shutdown returns false");
                 },
@@ -570,6 +719,7 @@ mod tests {
                 &supervisor,
                 &allow_close_leave,
                 &closing_leave,
+                None,
                 || {
                     leave_closed.store(true, Ordering::SeqCst);
                     true
@@ -585,6 +735,202 @@ mod tests {
             unsafe {
                 let _ = libc::kill(-stubborn_pid, libc::SIGKILL);
             }
+        });
+    }
+
+    #[test]
+    fn close_gate_coordinates_modal_lock_and_leave_running_failure_retains_supervision() {
+        use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicUsize};
+        use tempfile::tempdir;
+        use uuid::Uuid;
+
+        use crate::repositories::{
+            projects::Probe,
+            services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+            settings::SettingsRepository,
+        };
+
+        let dialogs = ProjectDialogs::default();
+        let allow_close = AtomicBool::new(false);
+        let closing_prompt_open = AtomicBool::new(false);
+
+        // 1. An active GTK modal blocks CloseRequested (with or without ServiceSupervisor)
+        //    while leaving git_status lock completely unblocked.
+        let held_modal = dialogs.try_lock_modal().unwrap();
+        assert!(dialogs.try_lock_git_status().is_ok());
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::PreventClose
+        ));
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), false),
+            CloseGate::PreventClose
+        ));
+        assert!(!allow_close.load(Ordering::SeqCst));
+        assert!(!closing_prompt_open.load(Ordering::SeqCst));
+        drop(held_modal);
+
+        // 2. While git_status is running, CloseRequested still acquires the modal lock cleanly.
+        let git_guard = dialogs.try_lock_git_status().unwrap();
+        let CloseGate::RunFlow(Some(close_modal_guard)) =
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+        else {
+            panic!("expected RunFlow with modal guard while git_status runs");
+        };
+        assert!(closing_prompt_open.load(Ordering::SeqCst));
+        assert!(dialogs.try_lock_modal().is_err());
+        assert!(dialogs.0.try_lock().is_err());
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::PreventClose
+        ));
+        // Re-entrant close after allow_close = true is permitted even before guard drops.
+        allow_close.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::AllowClose
+        ));
+        allow_close.store(false, Ordering::SeqCst);
+        closing_prompt_open.store(false, Ordering::SeqCst);
+        drop(close_modal_guard);
+        drop(git_guard);
+        assert!(dialogs.try_lock_modal().is_ok());
+
+        // 3. LeaveRunningAndQuit database failure invokes on_leave_failed while holding modal lock,
+        //    retains supervision, reopens admission, and releases modal lock once dismissed.
+        async_runtime::block_on(async {
+            let fixture = tempdir().unwrap();
+            let app_data = fixture.path().join("app-data");
+            let project_dir = fixture.path().join("proj");
+            let bin_dir = fixture.path().join("bin");
+            fs::create_dir(&project_dir).unwrap();
+            fs::create_dir(&bin_dir).unwrap();
+
+            let sleep_bin = bin_dir.join("hold.sh");
+            fs::write(&sleep_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+            fs::set_permissions(&sleep_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let store = SettingsRepository::open(&app_data).await.unwrap();
+            let (_, proj) = store.projects().register(project_dir).await.unwrap();
+            let project_id: Uuid =
+                serde_json::from_value(serde_json::to_value(proj).unwrap()["id"].clone()).unwrap();
+
+            let exec_env = ExecutionEnv {
+                path_os: Some(bin_dir.as_os_str().to_owned()),
+                vars: vec![
+                    (OsString::from("PATH"), bin_dir.as_os_str().to_owned()),
+                    (OsString::from("HOME"), OsString::from("/tmp")),
+                ],
+            };
+
+            let ServiceMutationResult::Saved { definition, .. } = store
+                .services()
+                .create_with_env_and_approval(
+                    ServiceDefinitionInput {
+                        project_id,
+                        name: "Hold".into(),
+                        executable: sleep_bin.to_str().unwrap().to_owned(),
+                        args: Vec::new(),
+                        relative_cwd: String::new(),
+                        health_url: None,
+                        manifest_source: None,
+                        manifest_script_name: None,
+                        converted_from_script: None,
+                    },
+                    exec_env.clone(),
+                    async |_| Ok(true),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected saved service");
+            };
+            let service_id = Uuid::parse_str(&definition.id).unwrap();
+
+            let supervisor = ServiceSupervisor::open_for_test(
+                &app_data,
+                store.pool().clone(),
+                Duration::from_millis(250),
+                Probe::Linux,
+            )
+            .await;
+
+            let started = supervisor
+                .start_service_with_env(service_id, exec_env)
+                .await
+                .unwrap();
+
+            sqlx::query(
+                "CREATE TRIGGER fail_leave_unknown
+                 BEFORE UPDATE ON service_runs
+                 WHEN NEW.state = 'unknown'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated unknown write failure');
+                 END;",
+            )
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+            let CloseGate::RunFlow(modal_guard) =
+                acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+            else {
+                panic!("expected RunFlow");
+            };
+
+            let leave_failed_calls = AtomicUsize::new(0);
+            let modal_locked_in_prompt = AtomicBool::new(false);
+            let modal_locked_in_error_dialog = AtomicBool::new(false);
+            let prompt_open_in_error_dialog = AtomicBool::new(false);
+
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                modal_guard,
+                || panic!("window must not close when leave_running_on_exit fails"),
+                async |active_count| {
+                    assert_eq!(active_count, 1);
+                    modal_locked_in_prompt
+                        .store(dialogs.try_lock_modal().is_err(), Ordering::SeqCst);
+                    ShutdownChoice::LeaveRunningAndQuit
+                },
+                async || panic!("unexpected stop failed dialog"),
+                async |detail| {
+                    assert!(!detail.is_empty());
+                    modal_locked_in_error_dialog
+                        .store(dialogs.try_lock_modal().is_err(), Ordering::SeqCst);
+                    prompt_open_in_error_dialog
+                        .store(closing_prompt_open.load(Ordering::SeqCst), Ordering::SeqCst);
+                    leave_failed_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+            sqlx::query("DROP TRIGGER fail_leave_unknown")
+                .execute(store.pool())
+                .await
+                .unwrap();
+
+            assert_eq!(leave_failed_calls.load(Ordering::SeqCst), 1);
+            assert!(modal_locked_in_prompt.load(Ordering::SeqCst));
+            assert!(modal_locked_in_error_dialog.load(Ordering::SeqCst));
+            assert!(prompt_open_in_error_dialog.load(Ordering::SeqCst));
+            assert!(!allow_close.load(Ordering::SeqCst));
+            assert!(!closing_prompt_open.load(Ordering::SeqCst));
+            assert!(
+                dialogs.try_lock_modal().is_ok(),
+                "modal lock must be released once close error dialog finishes"
+            );
+            assert!(
+                supervisor.has_active_runs(),
+                "supervisor must retain active run ownership when recording unknown fails"
+            );
+
+            supervisor
+                .stop_service(Uuid::parse_str(&started.run_id).unwrap())
+                .await
+                .unwrap();
         });
     }
 }

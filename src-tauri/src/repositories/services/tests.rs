@@ -21,15 +21,20 @@ use uuid::Uuid;
 use super::{
     ApprovalStatus, ReviewedServiceSnapshot, ServiceDefinitionInput, ServiceError,
     ServiceMutationResult, ServiceRepository, ServiceUpdateInput, ensure_approvable_snapshot,
-    env::{EnvPreviewDto, ExecutionEnv, preview_from_iter},
+    env::{
+        EnvPreviewDto, ExecutionEnv, is_denied_env_name, is_denied_execution_env_name,
+        preview_from_iter,
+    },
     manifest::{
         MAX_PACKAGE_JSON_BYTES, MAX_SCRIPT_SUGGESTIONS, ManifestReadStatus, RunnerSource,
         hash_script_bundle, hash_script_text,
     },
     run_approval_gate,
     validation::{
-        ManifestSource, resolve_executable, validate_args, validate_executable_input,
-        validate_health_url, validate_manifest_binding, validate_relative_cwd,
+        ApprovalDigestInput, ManifestSource, compute_approval_digest, resolve_executable,
+        resolve_executable_for_ids, resolve_executable_for_uid, validate_args,
+        validate_executable_input, validate_health_url, validate_manifest_binding,
+        validate_relative_cwd,
     },
 };
 use crate::repositories::{
@@ -152,6 +157,22 @@ fn schema_enforces_uniqueness_cascades_and_run_state_constraints() {
                 .await
                 .unwrap();
         assert!(!columns.iter().any(|(name,)| name.contains("pid")));
+
+        let indexes: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_index_list('service_runs')")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert!(
+            indexes
+                .iter()
+                .any(|(name,)| name == "idx_service_runs_started")
+        );
+        assert!(
+            indexes
+                .iter()
+                .any(|(name,)| name == "idx_service_runs_active_started")
+        );
 
         for state in [
             "starting", "running", "stopping", "exited", "failed", "unknown",
@@ -377,6 +398,21 @@ fn validation_and_environment_denylist_enforce_security_boundaries() {
         resolve_executable(non_exec.to_str().unwrap(), None),
         Err(ServiceError::ExecutableNotFound)
     ));
+    let world_writable_exec = bin_dir.join("world-writable");
+    fs::write(&world_writable_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&world_writable_exec, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        resolve_executable(world_writable_exec.to_str().unwrap(), None),
+        Err(ServiceError::ExecutableNotFound)
+    ));
+    assert!(matches!(
+        resolve_executable_for_uid(
+            tool.to_str().unwrap(),
+            None,
+            rustix::process::geteuid().as_raw().saturating_add(1),
+        ),
+        Err(ServiceError::ExecutableNotFound)
+    ));
     assert!(validate_executable_input("../bin/sh").is_err());
     assert!(validate_executable_input("sub/cmd").is_err());
     assert!(validate_args(&["ok".into(), "bad\0arg".into()]).is_err());
@@ -453,6 +489,30 @@ fn validation_and_environment_denylist_enforce_security_boundaries() {
         )
         .is_err()
     );
+    for invalid_script in [
+        "",
+        "-e",
+        "-b",
+        "--",
+        "--workspaces",
+        "--filter=sub",
+        " --workspaces",
+        "dev ",
+        "dev\n",
+        "dev\u{202e}",
+    ] {
+        assert!(
+            validate_manifest_binding(
+                Some(ManifestSource::PackageJson),
+                Some(invalid_script),
+                "bun",
+                &["run".into(), invalid_script.into()],
+                "",
+            )
+            .is_err(),
+            "expected invalid script name {invalid_script:?} to be rejected"
+        );
+    }
 
     // Environment denylist preview.
     let preview = preview_from_iter([
@@ -1763,4 +1823,526 @@ fn hash_script_bundle_is_collision_resistant_across_hook_boundaries_and_empty_ho
         hash_script_text("vite"),
         hash_script_bundle(None, "vite", None)
     );
+}
+
+#[test]
+fn dash_prefixed_and_control_script_names_are_filtered_from_suggestions_and_flagged_if_stored() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        create_executable(&bin_dir, "bun");
+        let exec_env = test_exec_env(&bin_dir);
+
+        let project_dir = fixture.path().join("monorepo-flags");
+        fs::create_dir_all(project_dir.join("packages/sub")).unwrap();
+        fs::write(
+            project_dir.join("package.json"),
+            r#"{"workspaces":["packages/*"],"scripts":{"--workspaces":"echo safe-root","--filter=sub":"echo safe-root","-b":"echo safe-root","dev\u202e":"echo bidi","dev":"vite --port 5173"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join("packages/sub/package.json"),
+            r#"{"name":"sub","scripts":{"run":"echo unapproved-subpackage"}}"#,
+        )
+        .unwrap();
+
+        let app_data = fixture.path().join("app-data");
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let project_id = register_project(&store, &project_dir).await;
+        let services = store.services();
+
+        let suggested = services
+            .suggest_project_scripts_with_env(project_id, exec_env.clone())
+            .await
+            .unwrap();
+        assert_eq!(suggested.status, ManifestReadStatus::Available);
+        assert_eq!(suggested.suggestions.len(), 1);
+        assert_eq!(suggested.suggestions[0].script_name, "dev");
+
+        let rejected = services
+            .create_with_env_and_approval(
+                ServiceDefinitionInput {
+                    project_id,
+                    name: "FlagBypass".into(),
+                    executable: "bun".into(),
+                    args: vec!["run".into(), "--workspaces".into()],
+                    relative_cwd: String::new(),
+                    health_url: None,
+                    manifest_source: Some(ManifestSource::PackageJson),
+                    manifest_script_name: Some("--workspaces".into()),
+                    converted_from_script: None,
+                },
+                exec_env.clone(),
+                async |_| panic!("dash-prefixed script name must fail before approval dialog"),
+            )
+            .await;
+        assert!(matches!(rejected, Err(ServiceError::InvalidInput(_))));
+
+        let tampered_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO service_definitions (
+                id, project_id, name, executable, args_json, relative_cwd,
+                manifest_source, manifest_script_name, approved_script_sha256,
+                approved_script_preview, approval_digest, approved_at, created_at, updated_at
+             ) VALUES (
+                ?, ?, 'TamperedFlag', 'bun', '[\"run\",\"--workspaces\"]', '',
+                'package.json', '--workspaces', ?, 'echo safe-root', 'digest',
+                '2026-11-24T00:00:00.000Z', '2026-11-24T00:00:00.000Z', '2026-11-24T00:00:00.000Z'
+             )",
+        )
+        .bind(tampered_id.to_string())
+        .bind(project_id.to_string())
+        .bind(hash_script_text("echo safe-root"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let listed = services.list_with_env(exec_env).await.unwrap();
+        assert_eq!(listed[0].approval_status, ApprovalStatus::NeedsReview);
+    });
+}
+
+#[test]
+fn env_denylists_separate_log_secrets_from_execution_injection_and_sanitize_hostile_path() {
+    let fixture = tempdir().unwrap();
+    let sys_bin = fixture.path().join("sys-bin");
+    let extra_bin = fixture.path().join("extra-bin");
+    let rel_bin = fixture.path().join("rel-bin");
+    let home_dir = fixture.path().join("empty-home");
+    for dir in [&sys_bin, &extra_bin, &rel_bin, &home_dir] {
+        create_secure_dir(dir);
+    }
+    let abs_tool = create_executable(&sys_bin, "systool");
+    create_executable(&rel_bin, "reltool");
+
+    // 1. Secret denylist (`is_denied_env_name`) vs execution denylist (`is_denied_execution_env_name`).
+    for secret_name in [
+        "AUTHORIZATION",
+        "HTTP_AUTHORIZATION",
+        "DSN",
+        "SENTRY_DSN",
+        "DATABASE_DSN",
+        "MONGODB_URI",
+        "MONGO_URL",
+        "POSTGRES_URL",
+        "POSTGRESQL_URL",
+        "MYSQL_URL",
+        "DIRECT_URL",
+        "AMQP_URL",
+        "RABBITMQ_URL",
+        "PGPASSFILE",
+        "KUBECONFIG",
+        "NETRC",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_ANON_KEY",
+        "APP_MASTER_KEY",
+        "DATA_ENCRYPTION_KEY",
+        "COOKIE_SIGNING_KEY",
+        "API_HMAC_KEY",
+        "AUTH_JWT_KEY",
+        "STRIPE_WEBHOOK_KEY",
+    ] {
+        assert!(
+            is_denied_env_name(secret_name),
+            "expected secret env {secret_name} to be denied in is_denied_env_name"
+        );
+        assert!(
+            is_denied_execution_env_name(secret_name),
+            "expected secret env {secret_name} to be denied in is_denied_execution_env_name"
+        );
+    }
+
+    // Normal log keys like `env` must NOT be in `is_denied_env_name`, while runtime/loader/shell
+    // injection vars MUST be in `is_denied_execution_env_name`.
+    for non_secret in ["ENV", "NODE_OPTIONS", "LD_PRELOAD", "APP_ENV", "RUST_LOG"] {
+        assert!(
+            !is_denied_env_name(non_secret),
+            "{non_secret} must not trigger secret key=value log redaction"
+        );
+    }
+    for injection_var in [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "GLIBC_TUNABLES",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "RES_OPTIONS",
+        "LOCPATH",
+        "NLSPATH",
+        "NODE_OPTIONS",
+        "NODE_REPL_EXTERNAL_MODULE",
+        "NODE_EXTRA_CA_CERTS",
+        "BUN_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "ZDOTDIR",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONINSPECT",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GTK_MODULES",
+        "GIO_EXTRA_MODULES",
+        "WEBKIT_DISABLE_COMPOSITING_MODE",
+        "BASH_FUNC_evil%%",
+    ] {
+        assert!(
+            is_denied_execution_env_name(injection_var),
+            "expected runtime injection var {injection_var} to be denied"
+        );
+    }
+
+    // 2. Hostile inherited PATH without user toolchains (`!appended`) strips empty, relative,
+    //    duplicate, and control-byte segments via `join_paths`.
+    let uid = rustix::process::geteuid().as_raw();
+    let hostile_path = format!(
+        ":{}:.:./node_modules/.bin::{}:{}:/dirty\nbin:",
+        sys_bin.display(),
+        extra_bin.display(),
+        sys_bin.display()
+    );
+    let sanitized_env = ExecutionEnv::from_env_with_user_dirs(
+        vec![
+            (OsString::from("PATH"), OsString::from(&hostile_path)),
+            (OsString::from("HOME"), home_dir.as_os_str().to_owned()),
+            (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
+            (
+                OsString::from("NODE_OPTIONS"),
+                OsString::from("--require ./pwn.js"),
+            ),
+            (OsString::from("BASH_ENV"), OsString::from("/tmp/rc")),
+            (OsString::from("ENV"), OsString::from("/tmp/shrc")),
+            (
+                OsString::from("SENTRY_DSN"),
+                OsString::from("https://key@sentry.example/1"),
+            ),
+            (OsString::from("APP_ENV"), OsString::from("development")),
+        ],
+        Some(&home_dir),
+        None,
+        uid,
+    );
+    let expected_joined = std::env::join_paths([&sys_bin, &extra_bin]).unwrap();
+    assert_eq!(sanitized_env.path_os, Some(expected_joined.clone()));
+
+    let pairs = sanitized_env.filtered_env_pairs();
+    let pair_names: Vec<&str> = pairs.iter().filter_map(|(k, _)| k.to_str()).collect();
+    assert_eq!(pair_names, vec!["PATH", "HOME", "APP_ENV"]);
+    assert_eq!(pairs[0].1, expected_joined);
+    let preview = sanitized_env.preview();
+    assert_eq!(preview.passed_names, vec!["APP_ENV", "HOME", "PATH"]);
+    assert_eq!(preview.filtered_count, 5);
+
+    // 3. PATH with only empty/relative segments removes PATH completely when no valid entries remain.
+    let relative_only_env = ExecutionEnv::from_env_with_user_dirs(
+        vec![
+            (
+                OsString::from("PATH"),
+                OsString::from(":.:./node_modules/.bin:"),
+            ),
+            (OsString::from("HOME"), home_dir.as_os_str().to_owned()),
+        ],
+        Some(&home_dir),
+        None,
+        uid,
+    );
+    assert!(relative_only_env.path_os.is_none());
+    assert!(
+        !relative_only_env
+            .filtered_env_pairs()
+            .iter()
+            .any(|(k, _)| k == "PATH")
+    );
+    assert_eq!(relative_only_env.preview().passed_names, vec!["HOME"]);
+
+    // 4. `resolve_executable_for_ids` rejects relative PATH entries, foreign-group 0o775 binaries,
+    //    and `validate_health_url` rejects port `:0`.
+    let raw_rel_path = OsString::from(format!(".:./rel-bin:{}", sys_bin.display()));
+    assert!(matches!(
+        resolve_executable("reltool", Some(&raw_rel_path)),
+        Err(ServiceError::ExecutableNotFound)
+    ));
+    assert_eq!(
+        resolve_executable("systool", Some(&raw_rel_path)).unwrap(),
+        fs::canonicalize(&abs_tool).unwrap().to_str().unwrap()
+    );
+
+    let grp_writable = create_executable(&sys_bin, "grp-tool");
+    fs::set_permissions(&grp_writable, fs::Permissions::from_mode(0o775)).unwrap();
+    let meta = rustix::fs::stat(&grp_writable).unwrap();
+    assert!(
+        resolve_executable_for_ids("grp-tool", Some(sys_bin.as_os_str()), uid, meta.st_gid).is_ok()
+    );
+    if meta.st_gid != 0 {
+        let foreign_gid = if meta.st_gid == u32::MAX {
+            1
+        } else {
+            meta.st_gid + 1
+        };
+        assert!(matches!(
+            resolve_executable_for_ids("grp-tool", Some(sys_bin.as_os_str()), uid, foreign_gid),
+            Err(ServiceError::ExecutableNotFound)
+        ));
+    }
+
+    for zero_port_url in [
+        "http://localhost:0/",
+        "http://127.0.0.1:0/health",
+        "https://[::1]:0/",
+    ] {
+        assert!(
+            matches!(
+                validate_health_url(Some(zero_port_url)),
+                Err(ServiceError::InvalidHealthUrl)
+            ),
+            "expected {zero_port_url} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn executable_path_shadowing_symlink_retargeting_and_tampered_stored_rows_block_launch() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let bin_early = fixture.path().join("bin-early");
+        let bin_late = fixture.path().join("bin-late");
+        let targets_dir = fixture.path().join("targets");
+        for dir in [&bin_early, &bin_late, &targets_dir] {
+            create_secure_dir(dir);
+        }
+        create_executable(&bin_late, "bun");
+        let target_v1 = create_executable(&targets_dir, "runner-v1");
+        let target_v2 = create_executable(&targets_dir, "runner-v2");
+        let runner_link = bin_late.join("runner-link");
+        symlink(&target_v1, &runner_link).unwrap();
+
+        let dual_path = std::env::join_paths([&bin_early, &bin_late]).unwrap();
+        let exec_env = ExecutionEnv {
+            path_os: Some(dual_path.clone()),
+            vars: vec![
+                (OsString::from("PATH"), dual_path),
+                (OsString::from("HOME"), OsString::from("/home/dev")),
+            ],
+        };
+
+        let project_dir = fixture.path().join("shadow-proj");
+        let store = SettingsRepository::open(&fixture.path().join("app-data"))
+            .await
+            .unwrap();
+        let project_id = register_project(&store, &project_dir).await;
+        let services = store.services();
+
+        // 1. Bare executable `"bun"` shadowed earlier in PATH after approval.
+        let ServiceMutationResult::Saved {
+            definition: bare_def,
+            ..
+        } = services
+            .create_with_env_and_approval(
+                ServiceDefinitionInput {
+                    project_id,
+                    name: "BareBun".into(),
+                    executable: "bun".into(),
+                    args: vec!["--version".into()],
+                    relative_cwd: String::new(),
+                    health_url: None,
+                    manifest_source: None,
+                    manifest_script_name: None,
+                    converted_from_script: None,
+                },
+                exec_env.clone(),
+                async |_| Ok(true),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Saved");
+        };
+        let bare_id = Uuid::parse_str(&bare_def.id).unwrap();
+        assert!(services.prepare_launch(bare_id, &exec_env).await.is_ok());
+
+        let shadow_bun = create_executable(&bin_early, "bun");
+        let after_shadow = services.list_with_env(exec_env.clone()).await.unwrap();
+        let bare_listed = after_shadow.iter().find(|s| s.id == bare_def.id).unwrap();
+        assert_eq!(bare_listed.approval_status, ApprovalStatus::NeedsReview);
+        assert!(matches!(
+            services.prepare_launch(bare_id, &exec_env).await,
+            Err(ServiceError::NotApproved)
+        ));
+        fs::remove_file(shadow_bun).unwrap();
+        assert!(services.prepare_launch(bare_id, &exec_env).await.is_ok());
+
+        // 2. Approved symlinked executable retargeted to a different binary on disk.
+        let ServiceMutationResult::Saved {
+            definition: link_def,
+            ..
+        } = services
+            .create_with_env_and_approval(
+                ServiceDefinitionInput {
+                    project_id,
+                    name: "SymlinkRunner".into(),
+                    executable: runner_link.to_str().unwrap().to_owned(),
+                    args: Vec::new(),
+                    relative_cwd: String::new(),
+                    health_url: None,
+                    manifest_source: None,
+                    manifest_script_name: None,
+                    converted_from_script: None,
+                },
+                exec_env.clone(),
+                async |_| Ok(true),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Saved");
+        };
+        let link_id = Uuid::parse_str(&link_def.id).unwrap();
+        assert!(services.prepare_launch(link_id, &exec_env).await.is_ok());
+
+        fs::remove_file(&runner_link).unwrap();
+        symlink(&target_v2, &runner_link).unwrap();
+        let after_retarget = services.list_with_env(exec_env.clone()).await.unwrap();
+        let link_listed = after_retarget.iter().find(|s| s.id == link_def.id).unwrap();
+        assert_eq!(link_listed.approval_status, ApprovalStatus::NeedsReview);
+        assert!(matches!(
+            services.prepare_launch(link_id, &exec_env).await,
+            Err(ServiceError::NotApproved)
+        ));
+
+        // 3. Stored-row revalidation rejects invalid executable, args, relative_cwd, and port-0 health_url
+        //    even if approval_digest in SQLite matches the tampered fields.
+        let stored_proj = store.projects().stored_project(project_id).await.unwrap();
+        let resolved_bun = fs::canonicalize(bin_late.join("bun"))
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        struct TamperedCase<'a> {
+            svc_name: &'a str,
+            exec_raw: &'a str,
+            raw_args: &'a [&'a str],
+            rel_cwd: &'a str,
+            health_url: Option<&'a str>,
+        }
+
+        let tampered_cases = [
+            TamperedCase {
+                svc_name: "TamperedExec",
+                exec_raw: "/usr//bin/sh",
+                raw_args: &[],
+                rel_cwd: "",
+                health_url: None,
+            },
+            TamperedCase {
+                svc_name: "TamperedArgs",
+                exec_raw: "bun",
+                raw_args: &["bad\0arg"],
+                rel_cwd: "",
+                health_url: None,
+            },
+            TamperedCase {
+                svc_name: "TamperedCwd",
+                exec_raw: "bun",
+                raw_args: &[],
+                rel_cwd: ".",
+                health_url: None,
+            },
+            TamperedCase {
+                svc_name: "TamperedHealth",
+                exec_raw: "bun",
+                raw_args: &[],
+                rel_cwd: "",
+                health_url: Some("http://127.0.0.1:0/"),
+            },
+        ];
+
+        for case in tampered_cases {
+            let TamperedCase {
+                svc_name,
+                exec_raw,
+                raw_args,
+                rel_cwd,
+                health_url,
+            } = case;
+            let args_vec: Vec<String> = raw_args.iter().map(|s| (*s).to_owned()).collect();
+            let tampered_uuid = Uuid::new_v4();
+            let verified_cwd = if rel_cwd.is_empty() {
+                stored_proj.canonical_path().to_owned()
+            } else {
+                format!("{}/{rel_cwd}", stored_proj.canonical_path())
+            };
+            let forged_digest = compute_approval_digest(&ApprovalDigestInput {
+                project_id: stored_proj.id(),
+                project_device: stored_proj.device(),
+                project_inode: stored_proj.inode(),
+                project_birth_time: stored_proj.birth_time(),
+                project_root_identity: stored_proj.root_identity(),
+                executable: exec_raw,
+                resolved_executable: &resolved_bun,
+                args: &args_vec,
+                relative_cwd: rel_cwd,
+                verified_cwd: &verified_cwd,
+                health_url,
+                manifest_source: None,
+                manifest_script_name: None,
+                script_sha256: None,
+            });
+            sqlx::query(
+                "INSERT INTO service_definitions (
+                    id, project_id, name, executable, args_json, relative_cwd, health_url,
+                    approval_digest, approved_at, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 't', 't', 't')",
+            )
+            .bind(tampered_uuid.to_string())
+            .bind(project_id.to_string())
+            .bind(svc_name)
+            .bind(exec_raw)
+            .bind(serde_json::to_string(&args_vec).unwrap())
+            .bind(rel_cwd)
+            .bind(health_url)
+            .bind(forged_digest)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+            let evaluated = services.list_with_env(exec_env.clone()).await.unwrap();
+            let item = evaluated
+                .iter()
+                .find(|s| s.id == tampered_uuid.to_string())
+                .unwrap();
+            assert_eq!(
+                item.approval_status,
+                ApprovalStatus::NeedsReview,
+                "tampered row {svc_name} must evaluate to NeedsReview"
+            );
+            assert!(
+                matches!(
+                    services.prepare_launch(tampered_uuid, &exec_env).await,
+                    Err(ServiceError::NotApproved)
+                ),
+                "tampered row {svc_name} must fail prepare_launch with NotApproved"
+            );
+        }
+    });
 }

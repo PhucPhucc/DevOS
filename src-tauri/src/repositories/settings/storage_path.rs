@@ -41,7 +41,7 @@ pub(super) fn prepare_database(app_data_dir: &Path) -> io::Result<PathBuf> {
     Ok(database)
 }
 
-pub(crate) fn ensure_storage_dir(app_data_dir: &Path) -> io::Result<PathBuf> {
+pub fn ensure_storage_dir(app_data_dir: &Path) -> io::Result<PathBuf> {
     let parent = app_data_dir
         .parent()
         .filter(|_| app_data_dir.is_absolute())

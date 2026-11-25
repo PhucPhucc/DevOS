@@ -12,10 +12,25 @@ use serde::Serialize;
 const MAX_NVM_NODE_ENTRIES: usize = 64;
 
 const EXACT_DENYLIST: &[&str] = &[
+    "AMQP_URL",
+    "AUTHORIZATION",
     "DATABASE_URL",
+    "DIRECT_URL",
+    "DSN",
+    "GIT_ASKPASS",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GPG_AGENT_INFO",
+    "KUBECONFIG",
+    "MONGODB_URI",
+    "MONGO_URL",
+    "MYSQL_URL",
+    "NETRC",
+    "PGPASSFILE",
+    "POSTGRESQL_URL",
+    "POSTGRES_URL",
+    "RABBITMQ_URL",
     "REDIS_URL",
+    "SSH_ASKPASS",
     "SSH_AUTH_SOCK",
 ];
 
@@ -34,21 +49,73 @@ const PREFIX_DENYLIST: &[&str] = &[
     "STRIPE_",
 ];
 
+const SUFFIX_DENYLIST: &[&str] = &["_AUTHORIZATION", "_DSN"];
+
 const SUBSTRING_DENYLIST: &[&str] = &[
     "ACCESS_KEY",
+    "ANON_KEY",
     "APIKEY",
     "API_KEY",
     "AUTH_KEY",
     "COOKIE",
     "CREDENTIAL",
+    "ENCRYPTION_KEY",
+    "HMAC_KEY",
+    "JWT_KEY",
+    "MASTER_KEY",
     "PASSWD",
     "PASSWORD",
     "PRIVATE_KEY",
+    "ROLE_KEY",
     "SECRET",
     "SESSION_ID",
     "SESSION_KEY",
+    "SIGNING_KEY",
     "TOKEN",
+    "WEBHOOK_KEY",
 ];
+
+const EXECUTION_EXACT_DENYLIST: &[&str] = &[
+    "BASHOPTS",
+    "BASH_ENV",
+    "BUN_OPTIONS",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "ENV",
+    "GCONV_PATH",
+    "GIO_EXTRA_MODULES",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_SSH_COMMAND",
+    "GLIBC_TUNABLES",
+    "GTK_MODULES",
+    "HOSTALIASES",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "NLSPATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_OPTIONS",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PROMPT_COMMAND",
+    "PS4",
+    "PYTHONHOME",
+    "PYTHONINSPECT",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "RES_OPTIONS",
+    "RUBYLIB",
+    "RUBYOPT",
+    "RUSTC_WRAPPER",
+    "SHELLOPTS",
+    "ZDOTDIR",
+    "_JAVA_OPTIONS",
+];
+
+const EXECUTION_PREFIX_DENYLIST: &[&str] = &["BASH_FUNC_", "LD_", "WEBKIT_"];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +138,12 @@ impl ExecutionEnv {
             None,
             rustix::process::geteuid().as_raw(),
         )
+    }
+
+    pub async fn from_process_async() -> Result<Self, super::ServiceError> {
+        tauri::async_runtime::spawn_blocking(Self::from_process)
+            .await
+            .map_err(|_| super::ServiceError::Task)
     }
 
     pub fn from_env_with_user_dirs(
@@ -107,16 +180,25 @@ impl ExecutionEnv {
             expected_uid,
         );
 
-        if let Some(ref resolved_path) = path_os {
-            let mut updated = false;
-            for (key, value) in &mut vars {
-                if key == OsStr::new("PATH") {
-                    *value = resolved_path.clone();
-                    updated = true;
+        match path_os {
+            Some(ref resolved_path) => {
+                let mut updated = false;
+                vars.retain_mut(|(key, value)| {
+                    if key == OsStr::new("PATH") {
+                        if updated {
+                            return false;
+                        }
+                        *value = resolved_path.clone();
+                        updated = true;
+                    }
+                    true
+                });
+                if !updated {
+                    vars.push((OsString::from("PATH"), resolved_path.clone()));
                 }
             }
-            if !updated {
-                vars.push((OsString::from("PATH"), resolved_path.clone()));
+            None => {
+                vars.retain(|(key, _)| key != OsStr::new("PATH"));
             }
         }
 
@@ -124,7 +206,33 @@ impl ExecutionEnv {
     }
 
     pub fn preview(&self) -> EnvPreviewDto {
-        preview_from_iter(self.vars.iter().map(|(key, _)| key.as_os_str()))
+        let mut passed = BTreeSet::new();
+        let mut filtered_names = BTreeSet::new();
+        let mut non_utf8_or_malformed = 0usize;
+
+        for (raw_key, raw_val) in &self.vars {
+            let Some(name) = raw_key.to_str() else {
+                non_utf8_or_malformed += 1;
+                continue;
+            };
+            if !is_valid_env_name(name) || raw_val.as_encoded_bytes().contains(&0) {
+                non_utf8_or_malformed += 1;
+                continue;
+            }
+            if is_denied_execution_env_name(name) {
+                filtered_names.insert(name.to_owned());
+            } else {
+                passed.insert(name.to_owned());
+            }
+        }
+        for denied in &filtered_names {
+            passed.remove(denied);
+        }
+
+        EnvPreviewDto {
+            passed_names: passed.into_iter().collect(),
+            filtered_count: filtered_names.len() + non_utf8_or_malformed,
+        }
     }
 
     pub fn filtered_env_pairs(&self) -> Vec<(OsString, OsString)> {
@@ -132,7 +240,7 @@ impl ExecutionEnv {
             .iter()
             .filter_map(|(raw_key, raw_val)| {
                 let name = raw_key.to_str()?;
-                if !is_valid_env_name(name) || is_denied_env_name(name) {
+                if !is_valid_env_name(name) || is_denied_execution_env_name(name) {
                     return None;
                 }
                 if raw_val.as_encoded_bytes().contains(&0) {
@@ -161,7 +269,7 @@ where
             non_utf8_or_malformed += 1;
             continue;
         }
-        if is_denied_env_name(name) {
+        if is_denied_execution_env_name(name) {
             filtered_names.insert(name.to_owned());
         } else {
             passed.insert(name.to_owned());
@@ -192,9 +300,22 @@ pub fn is_denied_env_name(name: &str) -> bool {
         || PREFIX_DENYLIST
             .iter()
             .any(|prefix| upper.starts_with(prefix))
+        || SUFFIX_DENYLIST.iter().any(|suffix| upper.ends_with(suffix))
         || SUBSTRING_DENYLIST
             .iter()
             .any(|needle| upper.contains(needle))
+}
+
+fn is_runtime_injection_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    EXECUTION_EXACT_DENYLIST.contains(&upper.as_str())
+        || EXECUTION_PREFIX_DENYLIST
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+pub fn is_denied_execution_env_name(name: &str) -> bool {
+    is_denied_env_name(name) || is_runtime_injection_env_name(name)
 }
 
 fn find_absolute_env_path(vars: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
@@ -237,7 +358,7 @@ fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
     (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
 }
 
-fn has_clean_path_bytes(path: &Path) -> bool {
+pub(super) fn has_clean_path_bytes(path: &Path) -> bool {
     let bytes = path.as_os_str().as_bytes();
     if bytes
         .iter()
@@ -379,17 +500,26 @@ fn augment_path_with_user_toolchains(
     let mut seen_raw: HashSet<PathBuf> = HashSet::new();
     let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
     let mut final_dirs: Vec<PathBuf> = Vec::new();
+    let mut sanitized = false;
 
     if let Some(ref current) = existing_path {
-        for dir in std::env::split_paths(current) {
-            if dir.as_os_str().is_empty() {
-                continue;
+        if current.is_empty() {
+            sanitized = true;
+        } else {
+            for dir in std::env::split_paths(current) {
+                if dir.as_os_str().is_empty() || !dir.is_absolute() || !has_clean_path_bytes(&dir) {
+                    sanitized = true;
+                    continue;
+                }
+                if !seen_raw.insert(dir.clone()) {
+                    sanitized = true;
+                    continue;
+                }
+                if let Ok(canonical) = fs::canonicalize(&dir) {
+                    seen_canonical.insert(canonical);
+                }
+                final_dirs.push(dir);
             }
-            seen_raw.insert(dir.clone());
-            if let Ok(canonical) = fs::canonicalize(&dir) {
-                seen_canonical.insert(canonical);
-            }
-            final_dirs.push(dir);
         }
     }
 
@@ -410,8 +540,11 @@ fn augment_path_with_user_toolchains(
         appended = true;
     }
 
-    if !appended {
+    if final_dirs.is_empty() {
+        return None;
+    }
+    if !appended && !sanitized {
         return existing_path;
     }
-    std::env::join_paths(final_dirs).ok().or(existing_path)
+    std::env::join_paths(final_dirs).ok()
 }

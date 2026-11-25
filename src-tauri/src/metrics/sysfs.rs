@@ -26,6 +26,7 @@ const MAX_BLOCK_DEVICES: usize = 64;
 const MAX_NET_INTERFACES: usize = 256;
 const MAX_HWMON_CHIPS: usize = 64;
 const MAX_HWMON_INPUTS: usize = 64;
+const MAX_HWMON_DIR_ENTRIES: usize = 512;
 const MAX_THERMAL_SENSORS: usize = 8;
 
 const MIN_PLAUSIBLE_MILLIDEGREES: i64 = 1;
@@ -84,6 +85,36 @@ pub(super) struct Thermals {
     pub(super) status: Status,
     pub(super) sensors: Vec<ThermalSensor>,
     pub(super) issue: Option<DataIssue>,
+}
+
+impl Thermals {
+    pub(super) fn unavailable(code: IssueCode) -> Self {
+        Self {
+            status: Status::Unavailable,
+            sensors: Vec::new(),
+            issue: Some(DataIssue::new(Source::Thermals, code)),
+        }
+    }
+}
+
+pub(super) trait ThermalProbe: Send + Sync {
+    fn read_thermals(&self) -> Thermals;
+}
+
+pub(super) struct LinuxThermalProbe {
+    sys_root: std::path::PathBuf,
+}
+
+impl LinuxThermalProbe {
+    pub(super) fn new(sys_root: std::path::PathBuf) -> Self {
+        Self { sys_root }
+    }
+}
+
+impl ThermalProbe for LinuxThermalProbe {
+    fn read_thermals(&self) -> Thermals {
+        read_thermals(&self.sys_root)
+    }
 }
 
 pub(super) fn read_disk_io(proc_root: &Path, sys_root: &Path) -> Result<DiskIoSample, IssueCode> {
@@ -190,23 +221,56 @@ fn parse_net_flags(raw: &str) -> Result<u64, IssueCode> {
     }
 }
 
+fn read_net_leaf_attr(dir_fd: impl AsFd, attr_name: &str) -> Result<Option<String>, IssueCode> {
+    let fd = match openat(dir_fd, attr_name, SYSFS_LEAF_FLAGS, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::NODEV) => return Ok(None),
+        Err(err) => return Err(sysfs_errno(err)),
+    };
+    let meta = match fstat(&fd) {
+        Ok(meta) => meta,
+        Err(Errno::NOENT | Errno::NODEV) => return Ok(None),
+        Err(err) => return Err(sysfs_errno(err)),
+    };
+    if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
+        return Err(IssueCode::MalformedData);
+    }
+
+    let mut bytes = Vec::with_capacity(32);
+    if let Err(err) = File::from(fd)
+        .take((ATTR_BYTES_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
+        if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) {
+            return Ok(None);
+        }
+        return Err(source_error(err));
+    }
+    checked_text(&bytes, ATTR_BYTES_LIMIT).map(|s| Some(s.to_owned()))
+}
+
 fn inspect_active_net_iface(sys_net_fd: impl AsFd, name: &str) -> Result<Option<bool>, IssueCode> {
     let iface_fd = match openat(sys_net_fd, name, SYSFS_DIR_FLAGS, Mode::empty()) {
         Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::NOENT | Errno::NODEV) => return Ok(None),
         Err(err) => return Err(sysfs_errno(err)),
     };
-    let flags = parse_net_flags(&read_leaf_attr(&iface_fd, "flags")?)?;
+    let Some(raw_flags) = read_net_leaf_attr(&iface_fd, "flags")? else {
+        return Ok(None);
+    };
+    let flags = parse_net_flags(&raw_flags)?;
     if (flags & IFF_UP) == 0 {
         return Ok(None);
     }
-    let operstate = read_leaf_attr(&iface_fd, "operstate")?;
+    let Some(operstate) = read_net_leaf_attr(&iface_fd, "operstate")? else {
+        return Ok(None);
+    };
     if !matches!(operstate.trim(), "up" | "unknown") {
         return Ok(None);
     }
     let hw_backed = match openat(&iface_fd, "device", SYSFS_DIR_FLAGS, Mode::empty()) {
         Ok(_) => true,
-        Err(Errno::NOENT | Errno::NOTDIR) => false,
+        Err(Errno::NOENT | Errno::NODEV | Errno::NOTDIR) => false,
         Err(err) => return Err(sysfs_errno(err)),
     };
     Ok(Some(hw_backed))
@@ -269,6 +333,12 @@ pub(super) fn read_network(proc_root: &Path, sys_root: &Path) -> Result<NetworkS
         seen_non_loopback += 1;
         if seen_non_loopback > MAX_NET_INTERFACES {
             return Err(IssueCode::LimitReached);
+        }
+        if EXCLUDED_VIRTUAL_NET_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
         }
 
         let Some(hw_backed) = inspect_active_net_iface(&sys_net_fd, name)? else {
@@ -417,6 +487,7 @@ pub(super) fn read_thermals(sys_root: &Path) -> Thermals {
         };
 
         let mut input_indices = Vec::new();
+        let mut scanned_entries = 0usize;
         for entry in chip_dir {
             let Ok(entry) = entry else {
                 continue;
@@ -424,6 +495,13 @@ pub(super) fn read_thermals(sys_root: &Path) -> Thermals {
             let Ok(file_name) = entry.file_name().to_str() else {
                 continue;
             };
+            if file_name == "." || file_name == ".." {
+                continue;
+            }
+            scanned_entries += 1;
+            if scanned_entries > MAX_HWMON_DIR_ENTRIES {
+                break;
+            }
             let Some(temp_index) = file_name
                 .strip_prefix("temp")
                 .and_then(|rest| rest.strip_suffix("_input"))
@@ -432,11 +510,11 @@ pub(super) fn read_thermals(sys_root: &Path) -> Thermals {
             else {
                 continue;
             };
-            if input_indices.len() < MAX_HWMON_INPUTS {
-                input_indices.push(temp_index);
-            }
+            input_indices.push(temp_index);
         }
         input_indices.sort_unstable();
+        input_indices.dedup();
+        input_indices.truncate(MAX_HWMON_INPUTS);
 
         let mut best: Option<(u8, u32, i64, Option<f64>)> = None;
         for temp_index in input_indices {

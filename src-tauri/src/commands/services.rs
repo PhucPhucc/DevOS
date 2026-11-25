@@ -4,13 +4,13 @@ use gtk::{
     prelude::*,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, Runtime, State, Webview, ipc::Request};
+use tauri::{Manager, Runtime, State, Webview, async_runtime::channel, ipc::Request};
 use uuid::Uuid;
 
 use super::{
     EmptyRequest, ErrorCode, IpcError, SettingsError, operation_error, startup_error,
     storage_state,
-    workspace::{ProjectDialogs, dialog_busy, on_main_window, project_error, validate},
+    workspace::{ProjectDialogs, project_error},
 };
 use crate::{
     repositories::services::{
@@ -90,7 +90,7 @@ pub(super) async fn list_service_definitions<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<ServiceDefinitionList, IpcError> {
-    validate::<EmptyRequest, _>(&webview, request)?;
+    validate_services_request::<EmptyRequest, _>(&webview, request)?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
     let services = repository.list().await.map_err(service_error)?;
@@ -102,7 +102,7 @@ pub(super) async fn suggest_project_scripts<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<ProjectScriptsDto, IpcError> {
-    let input = validate::<ProjectIdRequest, _>(&webview, request)?;
+    let input = validate_services_request::<ProjectIdRequest, _>(&webview, request)?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.services();
     repository
@@ -117,8 +117,10 @@ pub(super) async fn create_service_definition<R: Runtime>(
     request: Request<'_>,
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceMutationResult, IpcError> {
-    let input = validate::<CreateServiceRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let input = validate_services_request::<CreateServiceRequest, _>(&webview, request)?;
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
     let state = storage_state(&webview)?;
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
@@ -144,7 +146,7 @@ pub(super) async fn create_service_definition<R: Runtime>(
             },
             async |snapshot| {
                 let snapshot = snapshot.clone();
-                on_main_window(&webview, move |parent| {
+                on_services_main_window(&webview, move |parent| {
                     Ok(show_approval_dialog(
                         parent,
                         "Approve service definition",
@@ -165,8 +167,10 @@ pub(super) async fn update_service_definition<R: Runtime>(
     request: Request<'_>,
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceMutationResult, IpcError> {
-    let input = validate::<UpdateServiceRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let input = validate_services_request::<UpdateServiceRequest, _>(&webview, request)?;
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
     let state = storage_state(&webview)?;
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
@@ -190,7 +194,7 @@ pub(super) async fn update_service_definition<R: Runtime>(
     repository
         .update_with_approval(update_input, async |snapshot| {
             let snapshot = snapshot.clone();
-            on_main_window(&webview, move |parent| {
+            on_services_main_window(&webview, move |parent| {
                 Ok(show_approval_dialog(
                     parent,
                     "Approve updated service definition",
@@ -210,8 +214,10 @@ pub(super) async fn approve_service_definition<R: Runtime>(
     request: Request<'_>,
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceMutationResult, IpcError> {
-    let input = validate::<ServiceIdRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let input = validate_services_request::<ServiceIdRequest, _>(&webview, request)?;
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
     let state = storage_state(&webview)?;
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
@@ -225,7 +231,7 @@ pub(super) async fn approve_service_definition<R: Runtime>(
     repository
         .approve_with_approval(input.service_id, async |snapshot| {
             let snapshot = snapshot.clone();
-            on_main_window(&webview, move |parent| {
+            on_services_main_window(&webview, move |parent| {
                 Ok(show_approval_dialog(
                     parent,
                     "Re-approve service definition",
@@ -245,8 +251,10 @@ pub(super) async fn delete_service_definition<R: Runtime>(
     request: Request<'_>,
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceDeleteResult, IpcError> {
-    let input = validate::<ServiceIdRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let input = validate_services_request::<ServiceIdRequest, _>(&webview, request)?;
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
     let state = storage_state(&webview)?;
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
@@ -262,7 +270,7 @@ pub(super) async fn delete_service_definition<R: Runtime>(
         .await
         .map_err(service_error)?;
     let description = target.confirmation_description();
-    let confirmed = on_main_window(&webview, move |parent| {
+    let confirmed = on_services_main_window(&webview, move |parent| {
         let dialog = MessageDialog::builder()
             .transient_for(parent)
             .modal(true)
@@ -297,7 +305,7 @@ pub(super) async fn start_service<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<ServiceRunDto, IpcError> {
-    let input = validate::<ServiceIdRequest, _>(&webview, request)?;
+    let input = validate_services_request::<ServiceIdRequest, _>(&webview, request)?;
     let _storage = storage_state(&webview)?
         .inner()
         .as_ref()
@@ -316,7 +324,7 @@ pub(super) async fn stop_service<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<ServiceRunDto, IpcError> {
-    let input = validate::<RunIdRequest, _>(&webview, request)?;
+    let input = validate_services_request::<RunIdRequest, _>(&webview, request)?;
     let _storage = storage_state(&webview)?
         .inner()
         .as_ref()
@@ -336,8 +344,10 @@ pub(super) async fn force_stop_service<R: Runtime>(
     request: Request<'_>,
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ForceStopResult, IpcError> {
-    let input = validate::<RunIdRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let input = validate_services_request::<RunIdRequest, _>(&webview, request)?;
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
     let _storage = storage_state(&webview)?
         .inner()
         .as_ref()
@@ -355,7 +365,7 @@ pub(super) async fn force_stop_service<R: Runtime>(
         display_text(&target.project_name),
         display_text(&target.run_id),
     );
-    let confirmed = match on_main_window(&webview, move |parent| {
+    let confirmed = match on_services_main_window(&webview, move |parent| {
         let dialog = MessageDialog::builder()
             .transient_for(parent)
             .modal(true)
@@ -396,7 +406,7 @@ pub(super) async fn list_service_runs<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<ServiceRunList, IpcError> {
-    validate::<EmptyRequest, _>(&webview, request)?;
+    validate_services_request::<EmptyRequest, _>(&webview, request)?;
     let _storage = storage_state(&webview)?
         .inner()
         .as_ref()
@@ -416,7 +426,7 @@ pub(super) async fn get_service_run_logs<R: Runtime>(
     webview: Webview<R>,
     request: Request<'_>,
 ) -> Result<ServiceRunLogsDto, IpcError> {
-    let input = validate::<GetServiceRunLogsRequest, _>(&webview, request)?;
+    let input = validate_services_request::<GetServiceRunLogsRequest, _>(&webview, request)?;
     let cursor = LogQueryCursor::validate(input.after_sequence, input.before_sequence, input.limit)
         .map_err(|message| IpcError::new(ErrorCode::InvalidInput, message, false))?;
     let storage = storage_state(&webview)?
@@ -490,7 +500,7 @@ pub(crate) fn format_approval_dialog_content(
     };
 
     let metadata = format!(
-        "Resolved executable:\n  {}\n\nConfigured executable:\n  {}\n\nArguments (argv):\n{}\n\nVerified working folder (cwd):\n  {}\n\nLoopback health URL:\n  {}\n\nEnvironment variable names passed ({} passed, {} filtered; values never shown, .env files not read):\n  {}",
+        "Resolved executable:\n  {}\n\nConfigured executable:\n  {}\n\nArguments (argv):\n{}\n\nVerified working folder (cwd):\n  {}\n\nLoopback health URL:\n  {}\n\nLive filtered session environment preview ({} passed, {} filtered at launch; previewed from the current session, values never shown, .env files not read):\n  {}",
         display_text(&snapshot.resolved_executable),
         display_text(&snapshot.executable),
         args_lines,
@@ -760,6 +770,11 @@ fn service_error(error: ServiceError) -> IpcError {
             "This service definition must be approved again before starting.",
             false,
         ),
+        ServiceError::Project(crate::repositories::projects::ProjectError::Task) => IpcError::new(
+            ErrorCode::Internal,
+            "The service request did not complete.",
+            false,
+        ),
         ServiceError::Project(project_err) => project_error(project_err),
         ServiceError::Task => IpcError::new(
             ErrorCode::Internal,
@@ -768,6 +783,55 @@ fn service_error(error: ServiceError) -> IpcError {
         ),
         ServiceError::Database(db_err) => operation_error(&SettingsError::Database(db_err)),
     }
+}
+
+fn validate_services_request<T: serde::de::DeserializeOwned, R: Runtime>(
+    webview: &Webview<R>,
+    request: Request<'_>,
+) -> Result<T, IpcError> {
+    super::validate_request(
+        webview,
+        request,
+        "This window cannot access services.",
+        "The service request is invalid.",
+    )
+}
+
+async fn on_services_main_window<T: Send + 'static, R: Runtime>(
+    webview: &Webview<R>,
+    run: impl FnOnce(&gtk::ApplicationWindow) -> Result<T, IpcError> + Send + 'static,
+) -> Result<T, IpcError> {
+    let (sender, mut receiver) = channel(1);
+    let window = webview.window();
+    webview
+        .run_on_main_thread(move || {
+            let result = window
+                .gtk_window()
+                .map_err(|_| services_window_unavailable())
+                .and_then(|parent| run(&parent));
+            let _ = sender.try_send(result);
+        })
+        .map_err(|_| services_window_unavailable())?;
+    receiver
+        .recv()
+        .await
+        .ok_or_else(services_window_unavailable)?
+}
+
+fn service_dialog_busy() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "Wait for the current Services action and try again.",
+        true,
+    )
+}
+
+fn services_window_unavailable() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "The native Services window is unavailable.",
+        false,
+    )
 }
 
 pub(super) fn supervisor_unavailable() -> IpcError {
@@ -878,6 +942,11 @@ mod tests {
         };
 
         let content = format_approval_dialog_content(&snapshot).unwrap();
+        assert!(
+            content
+                .metadata
+                .contains("Live filtered session environment preview (2 passed, 1 filtered at launch; previewed from the current session")
+        );
         assert!(
             content
                 .previous_script_preview

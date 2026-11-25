@@ -86,12 +86,12 @@ export type SystemSnapshot = {
   sampledAt: string;
   cpu: Cpu;
   memory: Memory;
-  swap?: SwapMetric;
-  loadAverage?: LoadAverageMetric;
-  storage?: StorageMetric;
-  diskIo?: DiskIoMetric;
-  network?: NetworkMetric;
-  thermals?: ThermalsMetric;
+  swap: SwapMetric;
+  loadAverage: LoadAverageMetric;
+  storage: StorageMetric;
+  diskIo: DiskIoMetric;
+  network: NetworkMetric;
+  thermals: ThermalsMetric;
 };
 
 export async function getSystemSnapshot(): Promise<SystemSnapshot> {

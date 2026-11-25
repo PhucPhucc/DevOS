@@ -15,6 +15,7 @@ const project: Project = {
   name: 'example',
   createdAt: '2026-11-22T00:00:00.000Z',
   rootState: 'available',
+  canReverify: false,
   manifests: ['Cargo.toml'],
 };
 
@@ -96,6 +97,7 @@ test('Git renders measured zero and unknown divergence distinctly', () => {
   expect(markup).toContain('<dt>Behind</dt><dd>0</dd>');
   expect(markup).toContain('1 tracked environment path excluded');
   expect(markup).toContain(`dateTime="${sampledAt}"`);
+  expect(markup).toContain('2026-11-23 00:00:00 UTC');
 });
 
 test('Git unavailability renders a reason without displaying zero counts', () => {
@@ -103,6 +105,7 @@ test('Git unavailability renders a reason without displaying zero counts', () =>
     state: 'unavailable', reason: 'notRepository', sampledAt: '2026-11-23T00:00:00Z',
   }} />);
   expect(markup).toContain('This folder is not a Git repository.');
+  expect(markup).toContain('2026-11-23 00:00:00 UTC');
   expect(markup).not.toContain('<dt>');
 });
 
@@ -173,20 +176,18 @@ test('unavailable root state renders warning label and disables editor and git a
 });
 
 test('changed project without reverify eligibility hides Reverify folder and shows replacement guidance', () => {
-  for (const canReverify of [false, undefined] as const) {
-    const client = new QueryClient();
-    const replacedProject: Project = { ...project, rootState: 'changed', canReverify };
-    client.setQueryData(workspaceProjects.queryKey, { projects: [replacedProject] });
+  const client = new QueryClient();
+  const replacedProject: Project = { ...project, rootState: 'changed', canReverify: false };
+  client.setQueryData(workspaceProjects.queryKey, { projects: [replacedProject] });
 
-    const markup = renderWorkspace(client, replacedProject.id);
-    expect(markup).toContain('Folder changed');
-    expect(markup).toContain('Folder identity changed');
-    expect(markup).toContain('replaced, moved, or uses a symbolic link');
-    expect(markup).not.toContain('Reverify folder');
-    expect(markup).not.toContain('Remove and register again');
-    expect(markup).not.toContain('delete');
-    expect(markup).toContain('aria-label="Open in editor" disabled=""');
-  }
+  const markup = renderWorkspace(client, replacedProject.id);
+  expect(markup).toContain('Folder changed');
+  expect(markup).toContain('Folder identity changed');
+  expect(markup).toContain('replaced, moved, or uses a symbolic link');
+  expect(markup).not.toContain('Reverify folder');
+  expect(markup).not.toContain('Remove and register again');
+  expect(markup).not.toContain('delete');
+  expect(markup).toContain('aria-label="Open in editor" disabled=""');
 });
 
 test('eligible legacy Btrfs changed project shows Reverify folder and handles pending, cancelled, error, and reverified states', async () => {

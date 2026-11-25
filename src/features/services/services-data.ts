@@ -187,11 +187,34 @@ export const manifestStatusText: Record<ManifestReadStatus, string> = {
 
 const packageRunners = new Set(['bun', 'pnpm', 'yarn', 'npm']);
 
+function isValidTrackedScriptName(name: string): boolean {
+  if (!name || name.length > 256 || name.trim() !== name || name.startsWith('-')) {
+    return false;
+  }
+  for (const ch of name) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x061c ||
+      (code >= 0x200e && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x206f)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function matchesTrackedScriptCommand(
   executable: string,
   args: readonly string[],
   scriptName: string,
 ): boolean {
+  if (!isValidTrackedScriptName(scriptName)) {
+    return false;
+  }
   const trimmedExec = executable.trim();
   const slashIndex = trimmedExec.lastIndexOf('/');
   const basename = slashIndex >= 0 ? trimmedExec.slice(slashIndex + 1) : trimmedExec;
@@ -278,7 +301,7 @@ export function formatRunStateBadge(run?: ServiceRun): {
 } {
   if (!run) return { label: 'Stopped', tone: 'neutral' };
   if (run.state === 'exited') {
-    if (run.outcomeReason === 'stopped' && (run.signal === 'SIGTERM' || run.signal === 15)) {
+    if (run.outcomeReason === 'stopped' && run.signal === 'SIGTERM') {
       return { label: 'Stopped (SIGTERM)', tone: 'neutral' };
     }
     if (run.exitCode !== null) {
@@ -509,6 +532,22 @@ export function groupRunsByService(
   return grouped;
 }
 
+export function upsertServiceDefinition(client: QueryClient, definition: ServiceDefinition) {
+  client.setQueryData<{ services: ServiceDefinition[] }>(
+    serviceDefinitionsQuery.queryKey,
+    (previous) => {
+      const services = previous?.services ?? [];
+      const index = services.findIndex((entry) => entry.id === definition.id);
+      if (index === -1) {
+        return { services: [...services, definition] };
+      }
+      const next = [...services];
+      next[index] = definition;
+      return { services: next };
+    },
+  );
+}
+
 export function upsertServiceRun(client: QueryClient, run: ServiceRun) {
   client.setQueryData<ServiceRunList>(serviceRunsKey, (previous) => {
     const runs = previous?.runs ?? [];
@@ -645,17 +684,48 @@ function sortUniqueEntries(entries: readonly ServiceLogEntry[]): ServiceLogEntry
   return [...bySeq.values()].sort((left, right) => left.sequence - right.sequence);
 }
 
+export type MergeServiceRunLogsOptions = {
+  paused?: boolean;
+  reset?: boolean;
+};
+
+export function hasSkippedTailEntries(logs: ServiceRunLogs | undefined): boolean {
+  if (!logs || logs.status !== 'available') return false;
+  if (logs.entries.length === 0) {
+    return logs.lastSequence > 0 && logs.firstRetainedSequence !== null;
+  }
+  const lastCachedSeq = logs.entries[logs.entries.length - 1].sequence;
+  const firstCachedSeq = logs.entries[0].sequence;
+  return (
+    logs.lastSequence > lastCachedSeq ||
+    (logs.firstRetainedSequence !== null && firstCachedSeq < logs.firstRetainedSequence)
+  );
+}
+
+function computeHasMoreBefore(
+  minRetained: number | null,
+  entries: readonly ServiceLogEntry[],
+): boolean {
+  return minRetained !== null && entries.length > 0 && entries[0].sequence > minRetained;
+}
+
 export function mergeServiceRunLogs(
   previous: ServiceRunLogs | undefined,
   incoming: ServiceRunLogs,
   mode: 'tail' | 'before' = 'tail',
+  options?: MergeServiceRunLogsOptions,
 ): ServiceRunLogs {
   if (incoming.status === 'unavailable') {
     return { ...incoming, entries: [] };
   }
 
   const minRetained = incoming.firstRetainedSequence;
-  if (!previous || previous.status !== 'available' || previous.runId !== incoming.runId) {
+  if (
+    options?.reset ||
+    !previous ||
+    previous.status !== 'available' ||
+    previous.runId !== incoming.runId
+  ) {
     const sorted = sortUniqueEntries(incoming.entries).filter(
       (entry) => minRetained === null || entry.sequence >= minRetained,
     );
@@ -663,11 +733,56 @@ export function mergeServiceRunLogs(
       sorted.length > MAX_CLIENT_LOG_ENTRIES
         ? sorted.slice(-MAX_CLIENT_LOG_ENTRIES)
         : sorted;
-    const hasMoreBefore = Boolean(
-      incoming.hasMoreBefore ||
-        (minRetained !== null && bounded.length > 0 && bounded[0].sequence > minRetained),
-    );
-    return { ...incoming, entries: bounded, hasMoreBefore };
+    return {
+      ...incoming,
+      entries: bounded,
+      hasMoreBefore: computeHasMoreBefore(minRetained, bounded),
+    };
+  }
+
+  if (mode === 'tail' && options?.paused) {
+    const previousLastCachedSeq =
+      previous.entries.length > 0 ? previous.entries[previous.entries.length - 1].sequence : 0;
+    const previousSkippedTail =
+      previous.entries.length > 0 && previous.lastSequence > previousLastCachedSeq;
+    const nextLastSequence = Math.max(previous.lastSequence, incoming.lastSequence);
+
+    if (
+      previousSkippedTail ||
+      previous.entries.length >= MAX_CLIENT_LOG_ENTRIES ||
+      (incoming.gapBeforeCursor && previous.entries.length > 0)
+    ) {
+      return {
+        ...incoming,
+        entries: previous.entries,
+        lastSequence: nextLastSequence,
+        hasMoreBefore: computeHasMoreBefore(minRetained, previous.entries),
+        gapBeforeCursor: previous.gapBeforeCursor || incoming.gapBeforeCursor,
+      };
+    }
+
+    if (incoming.entries.length === 0 && !incoming.gapBeforeCursor) {
+      return {
+        ...incoming,
+        entries: previous.entries,
+        lastSequence: nextLastSequence,
+        hasMoreBefore: computeHasMoreBefore(minRetained, previous.entries),
+        gapBeforeCursor: previous.gapBeforeCursor,
+      };
+    }
+
+    const combinedPaused = sortUniqueEntries([...previous.entries, ...incoming.entries]);
+    const boundedPaused =
+      combinedPaused.length > MAX_CLIENT_LOG_ENTRIES
+        ? combinedPaused.slice(0, MAX_CLIENT_LOG_ENTRIES)
+        : combinedPaused;
+    return {
+      ...incoming,
+      entries: boundedPaused,
+      lastSequence: nextLastSequence,
+      hasMoreBefore: computeHasMoreBefore(minRetained, boundedPaused),
+      gapBeforeCursor: previous.gapBeforeCursor || incoming.gapBeforeCursor,
+    };
   }
 
   if (
@@ -679,12 +794,7 @@ export function mergeServiceRunLogs(
     return {
       ...incoming,
       entries: previous.entries,
-      hasMoreBefore: Boolean(
-        previous.hasMoreBefore ||
-          (minRetained !== null &&
-            previous.entries.length > 0 &&
-            previous.entries[0].sequence > minRetained),
-      ),
+      hasMoreBefore: computeHasMoreBefore(minRetained, previous.entries),
       gapBeforeCursor: previous.gapBeforeCursor,
     };
   }
@@ -702,21 +812,14 @@ export function mergeServiceRunLogs(
 
   const bounded =
     combined.length > MAX_CLIENT_LOG_ENTRIES
-      ? mode === 'before'
-        ? combined.slice(0, MAX_CLIENT_LOG_ENTRIES)
-        : combined.slice(-MAX_CLIENT_LOG_ENTRIES)
+      ? combined.slice(-MAX_CLIENT_LOG_ENTRIES)
       : combined;
-
-  const hasMoreBefore = Boolean(
-    (mode === 'before' ? incoming.hasMoreBefore : previous.hasMoreBefore || incoming.hasMoreBefore) ||
-      (minRetained !== null && bounded.length > 0 && bounded[0].sequence > minRetained),
-  );
 
   return {
     ...incoming,
     entries: bounded,
     lastSequence: mode === 'before' ? previous.lastSequence : incoming.lastSequence,
-    hasMoreBefore,
+    hasMoreBefore: computeHasMoreBefore(minRetained, bounded),
     gapBeforeCursor: mode === 'tail' ? incoming.gapBeforeCursor : previous.gapBeforeCursor,
   };
 }
@@ -725,10 +828,11 @@ export function upsertServiceRunLogs(
   client: QueryClient,
   incoming: ServiceRunLogs,
   mode: 'tail' | 'before' = 'tail',
+  options?: MergeServiceRunLogsOptions,
 ): ServiceRunLogs {
   const key = serviceRunLogsKey(incoming.runId);
   const previous = client.getQueryData<ServiceRunLogs>(key);
-  const merged = mergeServiceRunLogs(previous, incoming, mode);
+  const merged = mergeServiceRunLogs(previous, incoming, mode, options);
   client.setQueryData<ServiceRunLogs>(key, merged);
 
   const currentLru = client.getQueryData<string[]>(serviceLogsLruKey) ?? [];
@@ -741,6 +845,52 @@ export function upsertServiceRunLogs(
   }
   client.setQueryData<string[]>(serviceLogsLruKey, nextLru);
   return merged;
+}
+
+export function sliceRenderedLogWindow(
+  filtered: readonly ServiceLogEntry[],
+  options: {
+    renderLimit: number;
+    follow: boolean;
+    pausedEndSeq?: number;
+    seenSeq?: number;
+    latestAvailableSequence: number;
+    latestServerSequence?: number;
+    maxCachedSequence?: number;
+  },
+): {
+  shown: readonly ServiceLogEntry[];
+  hiddenEarlierCount: number;
+  unreadBelow: number;
+} {
+  const boundedLimit = Math.min(
+    MAX_CLIENT_LOG_ENTRIES,
+    Math.max(DEFAULT_RENDERED_LOG_LINES, options.renderLimit),
+  );
+  const pausedEndSeq = !options.follow ? options.pausedEndSeq : undefined;
+  const candidatePool =
+    pausedEndSeq !== undefined
+      ? filtered.filter((entry) => entry.sequence <= pausedEndSeq)
+      : filtered;
+  const visiblePool =
+    candidatePool.length > 0 || pausedEndSeq === undefined ? candidatePool : filtered;
+  const shown =
+    visiblePool.length > boundedLimit ? visiblePool.slice(-boundedLimit) : visiblePool;
+  const hiddenEarlierCount = Math.max(0, visiblePool.length - shown.length);
+  const effectiveSeenSeq =
+    options.seenSeq ?? (pausedEndSeq ?? (options.follow ? options.latestAvailableSequence : 0));
+  const unreadInCache = filtered.reduce(
+    (count, entry) => (entry.sequence > effectiveSeenSeq ? count + 1 : count),
+    0,
+  );
+  const serverHead = options.latestServerSequence ?? options.latestAvailableSequence;
+  const cachedHead = options.maxCachedSequence ?? options.latestAvailableSequence;
+  const skippedBelow =
+    serverHead > cachedHead
+      ? Math.max(0, serverHead - Math.max(effectiveSeenSeq, cachedHead))
+      : 0;
+  const unreadBelow = options.follow ? 0 : unreadInCache + skippedBelow;
+  return { shown, hiddenEarlierCount, unreadBelow };
 }
 
 export function purgeAllServiceLogs(client: QueryClient) {
@@ -780,6 +930,7 @@ export function purgeServiceLogsForService(
 export type ServiceLogWatchTarget = {
   runId: string;
   active: boolean;
+  paused?: boolean;
 };
 
 export class ServiceRunLogsMonitor {
@@ -824,7 +975,13 @@ export class ServiceRunLogsMonitor {
 
   setTarget = (next: ServiceLogWatchTarget | null) => {
     const prev = this.target;
-    if (prev?.runId === next?.runId && prev?.active === next?.active) {
+    const prevPaused = Boolean(prev?.paused);
+    const nextPaused = Boolean(next?.paused);
+    if (
+      prev?.runId === next?.runId &&
+      prev?.active === next?.active &&
+      prevPaused === nextPaused
+    ) {
       return;
     }
 
@@ -832,9 +989,20 @@ export class ServiceRunLogsMonitor {
       Boolean(prev && next && prev.runId === next.runId && prev.active && !next.active);
     const sameRunReactivated =
       Boolean(prev && next && prev.runId === next.runId && !prev.active && next.active);
+    const resumedFromPause =
+      Boolean(prev && next && prev.runId === next.runId && prevPaused && !nextPaused);
 
     if (sameRunReactivated && next) {
       this.drainedTerminalRuns.delete(next.runId);
+    }
+
+    let needsResumeResync = false;
+    if (resumedFromPause && next) {
+      const cached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(next.runId));
+      if (hasSkippedTailEntries(cached)) {
+        needsResumeResync = true;
+        this.drainedTerminalRuns.delete(next.runId);
+      }
     }
 
     const runChanged = prev?.runId !== next?.runId;
@@ -854,7 +1022,7 @@ export class ServiceRunLogsMonitor {
 
     this.syncPoll();
 
-    if (sameRunBecameTerminal && this.attention !== 'hidden') {
+    if ((sameRunBecameTerminal || needsResumeResync) && this.attention !== 'hidden') {
       void this.poll.refresh();
     }
   };
@@ -875,7 +1043,9 @@ export class ServiceRunLogsMonitor {
     const cached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(current.runId));
     const firstSeq = cached?.entries[0]?.sequence;
     if (!cached || cached.status !== 'available' || firstSeq === undefined) return false;
-    if (cached.entries.length >= MAX_CLIENT_LOG_ENTRIES) return false;
+    const remainingCapacity = MAX_CLIENT_LOG_ENTRIES - cached.entries.length;
+    const clampedLimit = Math.min(limit, remainingCapacity);
+    if (clampedLimit <= 0) return false;
 
     const revision = this.targetRevision;
     const runId = current.runId;
@@ -884,7 +1054,7 @@ export class ServiceRunLogsMonitor {
       const snapshot = await this.read({
         runId,
         beforeSequence: firstSeq,
-        limit,
+        limit: clampedLimit,
       });
       if (this.targetRevision !== revision || this.target?.runId !== runId) return false;
       upsertServiceRunLogs(this.client, snapshot, 'before');
@@ -916,10 +1086,14 @@ export class ServiceRunLogsMonitor {
     if (!startedTarget) return false;
     const revision = this.targetRevision;
     const { runId, active: startedWhileActive } = startedTarget;
+    const startedWhilePaused = Boolean(startedTarget.paused);
 
     const readTail = async () => {
       const cached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(runId));
-      const afterSequence = cached?.status === 'available' ? cached.lastSequence : undefined;
+      const pausedOnStart = Boolean(this.target?.runId === runId && this.target?.paused);
+      const resyncTail = !pausedOnStart && hasSkippedTailEntries(cached);
+      const afterSequence =
+        !resyncTail && cached?.status === 'available' ? cached.lastSequence : undefined;
       const result = await this.read({
         runId,
         ...(afterSequence !== undefined ? { afterSequence } : {}),
@@ -928,7 +1102,13 @@ export class ServiceRunLogsMonitor {
       if (!isCurrent() || this.targetRevision !== revision || this.target?.runId !== runId) {
         return false;
       }
-      upsertServiceRunLogs(this.client, result, 'tail');
+      const currentCached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(runId));
+      const pausedNow = Boolean(this.target?.paused);
+      const preserveSkippedGap = afterSequence !== undefined && hasSkippedTailEntries(currentCached);
+      upsertServiceRunLogs(this.client, result, 'tail', {
+        paused: pausedNow || preserveSkippedGap,
+        reset: resyncTail && !pausedNow,
+      });
       this.updateStatus((status) => ({
         ...status,
         runId,
@@ -941,7 +1121,13 @@ export class ServiceRunLogsMonitor {
     try {
       if (!(await readTail())) return false;
 
-      if (startedWhileActive && this.target && !this.target.active) {
+      const postTailCached = this.client.getQueryData<ServiceRunLogs>(serviceRunLogsKey(runId));
+      const resumedDuringSample =
+        startedWhilePaused &&
+        Boolean(this.target && !this.target.paused) &&
+        hasSkippedTailEntries(postTailCached);
+
+      if ((startedWhileActive && this.target && !this.target.active) || resumedDuringSample) {
         this.updateStatus((status) => ({ ...status, fetching: true }));
         if (!(await readTail())) return false;
       }

@@ -1,9 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::CStr,
     fs::File,
     io::{self, Read},
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     time::{Duration, Instant},
 };
@@ -24,6 +24,7 @@ const PIN_DIRECTORY: OFlags = OFlags::PATH
     .union(OFlags::NOFOLLOW);
 const MAX_STAT_BYTES: u64 = 4_096;
 const MAX_PROC_PIDS: usize = 65_536;
+pub const MAX_OBSERVED_GROUP_PIDS: usize = 4_096;
 
 pub struct PidFd(OwnedFd);
 
@@ -52,6 +53,10 @@ impl PidFd {
         }
         // SAFETY: `raw` is a newly created valid file descriptor owned by this wrapper.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(raw as RawFd) }))
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -91,6 +96,12 @@ impl PidFd {
     }
 }
 
+impl AsFd for PidFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcStat {
     pub pid: u32,
@@ -110,8 +121,18 @@ pub enum GroupLiveness {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GroupInspection {
     pub liveness: GroupLiveness,
+    pub live_member: Option<(u32, u64)>,
     pub escaped_descendants: Vec<u32>,
     pub dead_group_members: usize,
+}
+
+pub fn insert_observed_group_pid(known_group_pids: &mut HashSet<(u32, u64)>, entry: (u32, u64)) {
+    if known_group_pids.contains(&entry) {
+        return;
+    }
+    if known_group_pids.len() < MAX_OBSERVED_GROUP_PIDS {
+        known_group_pids.insert(entry);
+    }
 }
 
 enum StatRead {
@@ -131,16 +152,31 @@ pub fn read_leader_stat(proc_root: &Path, pid: u32) -> io::Result<Option<ProcSta
     }
 }
 
-pub fn read_exact_with_timeout(fd: RawFd, buf: &mut [u8], timeout: Duration) -> io::Result<()> {
+pub fn read_exact_with_timeout(
+    fd: BorrowedFd<'_>,
+    buf: &mut [u8],
+    timeout: Duration,
+) -> io::Result<()> {
     read_exact_with_deadline(fd, buf, Instant::now() + timeout)
 }
 
-pub fn read_exact_with_deadline(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+pub fn read_exact_with_deadline(
+    fd: BorrowedFd<'_>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let raw_fd = fd.as_raw_fd();
     let mut offset = 0usize;
     while offset < buf.len() {
         let _ = poll_fd_until_deadline(fd, libc::POLLIN, deadline)?;
-        // SAFETY: `buf[offset..]` is valid writable memory owned by the caller.
-        let n = unsafe { libc::read(fd, buf[offset..].as_mut_ptr().cast(), buf.len() - offset) };
+        // SAFETY: `fd` is borrowed open for this call and `buf[offset..]` is valid writable memory.
+        let n = unsafe {
+            libc::read(
+                raw_fd,
+                buf[offset..].as_mut_ptr().cast(),
+                buf.len() - offset,
+            )
+        };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -159,17 +195,22 @@ pub fn read_exact_with_deadline(fd: RawFd, buf: &mut [u8], deadline: Instant) ->
     Ok(())
 }
 
-pub fn write_all_with_deadline(fd: RawFd, buf: &[u8], deadline: Instant) -> io::Result<()> {
+pub fn write_all_with_deadline(
+    fd: BorrowedFd<'_>,
+    buf: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
-    // SAFETY: `fd` is a valid caller-owned pipe write end. Setting `O_NONBLOCK` on this write
+    let raw_fd = fd.as_raw_fd();
+    // SAFETY: `fd` is a valid borrowed pipe write end. Setting `O_NONBLOCK` on this write
     // file description ensures writes larger than `PIPE_BUF` never block past `deadline`.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
 
@@ -181,8 +222,8 @@ pub fn write_all_with_deadline(fd: RawFd, buf: &[u8], deadline: Instant) -> io::
                 "pipe handshake timed out",
             ));
         }
-        // SAFETY: `buf[offset..]` is valid readable memory owned by the caller.
-        let n = unsafe { libc::write(fd, buf[offset..].as_ptr().cast(), buf.len() - offset) };
+        // SAFETY: `fd` is borrowed open for this call and `buf[offset..]` is valid readable memory.
+        let n = unsafe { libc::write(raw_fd, buf[offset..].as_ptr().cast(), buf.len() - offset) };
         if n > 0 {
             offset += n as usize;
             continue;
@@ -213,10 +254,11 @@ pub fn write_all_with_deadline(fd: RawFd, buf: &[u8], deadline: Instant) -> io::
 }
 
 fn poll_fd_until_deadline(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     events: libc::c_short,
     deadline: Instant,
 ) -> io::Result<libc::c_short> {
+    let raw_fd = fd.as_raw_fd();
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -229,11 +271,11 @@ fn poll_fd_until_deadline(
             .as_millis()
             .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
         let mut pfd = libc::pollfd {
-            fd,
+            fd: raw_fd,
             events,
             revents: 0,
         };
-        // SAFETY: `pfd` points to one valid `pollfd` for caller-owned `fd`.
+        // SAFETY: `pfd` points to one valid `pollfd` for borrowed open `fd`.
         let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -257,7 +299,7 @@ pub fn check_process_group_liveness(
     proc_root: &Path,
     leader_pid: u32,
     leader_starttime: u64,
-    known_group_pids: &mut HashSet<u32>,
+    known_group_pids: &mut HashSet<(u32, u64)>,
 ) -> GroupInspection {
     match pidfd.send_signal_process_group(0) {
         Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
@@ -266,6 +308,7 @@ pub fn check_process_group_liveness(
             if !pidfd.has_exited().unwrap_or(false) {
                 return GroupInspection {
                     liveness: GroupLiveness::Uncertain,
+                    live_member: None,
                     escaped_descendants: Vec::new(),
                     dead_group_members: 0,
                 };
@@ -283,12 +326,14 @@ pub fn check_process_group_liveness(
             .unwrap_or_default();
             GroupInspection {
                 liveness: GroupLiveness::VerifiedEmpty,
+                live_member: None,
                 escaped_descendants,
                 dead_group_members: 0,
             }
         }
         Err(_) => GroupInspection {
             liveness: GroupLiveness::Uncertain,
+            live_member: None,
             escaped_descendants: Vec::new(),
             dead_group_members: 0,
         },
@@ -302,6 +347,7 @@ pub fn check_process_group_liveness(
             ) else {
                 return GroupInspection {
                     liveness: GroupLiveness::Uncertain,
+                    live_member: None,
                     escaped_descendants: Vec::new(),
                     dead_group_members: 0,
                 };
@@ -312,6 +358,7 @@ pub fn check_process_group_liveness(
             // liveness remains `Uncertain` until kernel `ESRCH` confirms the group is empty.
             if inspection.liveness != GroupLiveness::HasLiveMembers {
                 inspection.liveness = GroupLiveness::Uncertain;
+                inspection.live_member = None;
             }
             inspection
         }
@@ -323,7 +370,7 @@ pub fn group_has_live_members(
     leader_pid: u32,
     leader_starttime: u64,
 ) -> io::Result<GroupLiveness> {
-    let mut known = HashSet::from([leader_pid]);
+    let mut known = HashSet::from([(leader_pid, leader_starttime)]);
     Ok(scan_proc_group(proc_root, leader_pid, leader_starttime, &mut known)?.liveness)
 }
 
@@ -331,7 +378,7 @@ pub fn detect_escaped_descendants(
     proc_root: &Path,
     leader_pid: u32,
     leader_starttime: u64,
-    known_group_pids: &mut HashSet<u32>,
+    known_group_pids: &mut HashSet<(u32, u64)>,
 ) -> io::Result<Vec<u32>> {
     Ok(
         scan_proc_group(proc_root, leader_pid, leader_starttime, known_group_pids)?
@@ -343,7 +390,7 @@ pub fn scan_proc_group(
     proc_root: &Path,
     leader_pid: u32,
     leader_starttime: u64,
-    known_group_pids: &mut HashSet<u32>,
+    known_group_pids: &mut HashSet<(u32, u64)>,
 ) -> io::Result<GroupInspection> {
     scan_proc_group_with_limit(
         proc_root,
@@ -358,13 +405,14 @@ pub(crate) fn scan_proc_group_with_limit(
     proc_root: &Path,
     leader_pid: u32,
     leader_starttime: u64,
-    known_group_pids: &mut HashSet<u32>,
+    known_group_pids: &mut HashSet<(u32, u64)>,
     max_pids: usize,
 ) -> io::Result<GroupInspection> {
     let proc_dir = open(proc_root, PROC_DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
     let entries = Dir::read_from(&proc_dir).map_err(io::Error::from)?;
     let euid = geteuid().as_raw();
 
+    let mut seen_starttimes: HashMap<u32, u64> = HashMap::new();
     let mut live_candidates = Vec::new();
     let mut dead_group_members = 0usize;
     let mut scanned = 0usize;
@@ -386,13 +434,16 @@ pub(crate) fn scan_proc_group_with_limit(
         }
         match read_pid_stat(&proc_dir, entry.file_name(), pid, euid) {
             Ok(StatRead::Parsed(stat)) => {
+                // Record `starttime` before the `leader_starttime` filter so the per-run subreaper
+                // shim (which spawns slightly before `leader_pid`) is always identity-verified.
+                seen_starttimes.insert(stat.pid, stat.starttime);
                 if stat.starttime < leader_starttime {
                     continue;
                 }
                 if matches!(stat.state, 'Z' | 'X' | 'x') {
                     if stat.pgrp == leader_pid {
                         dead_group_members += 1;
-                        known_group_pids.insert(stat.pid);
+                        insert_observed_group_pid(known_group_pids, (stat.pid, stat.starttime));
                     }
                     continue;
                 }
@@ -405,11 +456,15 @@ pub(crate) fn scan_proc_group_with_limit(
         }
     }
 
-    let mut has_live_members = false;
+    let mut live_member: Option<(u32, u64)> = None;
     for stat in &live_candidates {
         if stat.pgrp == leader_pid {
-            has_live_members = true;
-            known_group_pids.insert(stat.pid);
+            if live_member.is_none()
+                || live_member.is_some_and(|(p, _)| p == leader_pid && stat.pid != leader_pid)
+            {
+                live_member = Some((stat.pid, stat.starttime));
+            }
+            insert_observed_group_pid(known_group_pids, (stat.pid, stat.starttime));
         }
     }
 
@@ -418,10 +473,24 @@ pub(crate) fn scan_proc_group_with_limit(
     while changed {
         changed = false;
         for stat in &live_candidates {
-            if stat.pgrp != leader_pid
-                && !escaped_set.contains(&stat.pid)
-                && (known_group_pids.contains(&stat.ppid) || escaped_set.contains(&stat.ppid))
-            {
+            if stat.pgrp == leader_pid || escaped_set.contains(&stat.pid) {
+                continue;
+            }
+            let parent_is_escaped = escaped_set.contains(&stat.ppid);
+            let parent_matches_known = if let Some(&parent_st) = seen_starttimes.get(&stat.ppid) {
+                known_group_pids.contains(&(stat.ppid, parent_st))
+            } else if known_group_pids.iter().any(|&(kpid, _)| kpid == stat.ppid) {
+                has_verified_known_parent(
+                    &proc_dir,
+                    stat.pid,
+                    euid,
+                    &mut seen_starttimes,
+                    known_group_pids,
+                )
+            } else {
+                false
+            };
+            if parent_is_escaped || parent_matches_known {
                 escaped_set.insert(stat.pid);
                 changed = true;
             }
@@ -431,7 +500,7 @@ pub(crate) fn scan_proc_group_with_limit(
     let mut escaped_descendants: Vec<u32> = escaped_set.into_iter().collect();
     escaped_descendants.sort_unstable();
 
-    let liveness = if has_live_members {
+    let liveness = if live_member.is_some() {
         GroupLiveness::HasLiveMembers
     } else if incomplete {
         GroupLiveness::Uncertain
@@ -441,20 +510,53 @@ pub(crate) fn scan_proc_group_with_limit(
 
     Ok(GroupInspection {
         liveness,
+        live_member,
         escaped_descendants,
         dead_group_members,
     })
 }
 
-pub fn poll_pidfd_until_exit_or_cancel(pidfd: RawFd, cancel_fd: RawFd) -> bool {
+fn has_verified_known_parent(
+    proc_dir: impl AsFd,
+    child_pid: u32,
+    euid: u32,
+    seen_starttimes: &mut HashMap<u32, u64>,
+    known_group_pids: &HashSet<(u32, u64)>,
+) -> bool {
+    let Ok(child_name) = std::ffi::CString::new(child_pid.to_string()) else {
+        return false;
+    };
+    let Ok(StatRead::Parsed(refreshed_child)) =
+        read_pid_stat(&proc_dir, &child_name, child_pid, euid)
+    else {
+        return false;
+    };
+    let ppid = refreshed_child.ppid;
+    let parent_st = if let Some(&st) = seen_starttimes.get(&ppid) {
+        st
+    } else {
+        let Ok(parent_name) = std::ffi::CString::new(ppid.to_string()) else {
+            return false;
+        };
+        let Ok(StatRead::Parsed(parent_stat)) = read_pid_stat(&proc_dir, &parent_name, ppid, euid)
+        else {
+            return false;
+        };
+        seen_starttimes.insert(ppid, parent_stat.starttime);
+        parent_stat.starttime
+    };
+    known_group_pids.contains(&(ppid, parent_st))
+}
+
+pub fn poll_pidfd_until_exit_or_cancel(pidfd: BorrowedFd<'_>, cancel_fd: BorrowedFd<'_>) -> bool {
     let mut fds = [
         libc::pollfd {
-            fd: pidfd,
+            fd: pidfd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
         libc::pollfd {
-            fd: cancel_fd,
+            fd: cancel_fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -462,7 +564,7 @@ pub fn poll_pidfd_until_exit_or_cancel(pidfd: RawFd, cancel_fd: RawFd) -> bool {
     loop {
         fds[0].revents = 0;
         fds[1].revents = 0;
-        // SAFETY: `fds` points to 2 valid `pollfd` entries with open descriptors owned by the caller.
+        // SAFETY: `fds` points to 2 valid `pollfd` entries with borrowed open descriptors.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let err = io::Error::last_os_error();

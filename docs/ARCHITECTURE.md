@@ -23,7 +23,7 @@ src-tauri/
     services/          # ServiceSupervisor, per-run subreaper shim, bounded logs, loopback health probes
     webview.rs         # navigation policy, hidden-start reveal, and close-confirmation flow
   capabilities/        # explicit 27-command allowlist for the local main webview
-  migrations/          # embedded SQLx migration files (0001..0006)
+  migrations/          # embedded SQLx migration files (0001..0007)
   tests/               # IPC capability, Landlock Git worker, and real service-shim integration tests
 tests/                 # Bun scaffold policy, IPC normalization, and workbench UI tests
 docs/

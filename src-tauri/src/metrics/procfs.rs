@@ -8,7 +8,10 @@ use std::{
 use super::{
     IssueCode,
     storage::{LinuxStorageProbe, Storage, StorageProbe},
-    sysfs::{DiskIoSample, NetworkSample, Thermals, read_disk_io, read_network, read_thermals},
+    sysfs::{
+        DiskIoSample, LinuxThermalProbe, NetworkSample, ThermalProbe, Thermals, read_disk_io,
+        read_network,
+    },
 };
 
 const STAT_LIMIT: usize = 64 * 1_024;
@@ -21,13 +24,16 @@ pub(super) struct Procfs {
     proc_root: PathBuf,
     sys_root: PathBuf,
     storage_probe: Arc<dyn StorageProbe>,
+    thermal_probe: Arc<dyn ThermalProbe>,
 }
 
 impl Default for Procfs {
     fn default() -> Self {
         let proc_root = PathBuf::from("/proc");
+        let sys_root = PathBuf::from("/sys");
         Self {
-            sys_root: PathBuf::from("/sys"),
+            thermal_probe: Arc::new(LinuxThermalProbe::new(sys_root.clone())),
+            sys_root,
             storage_probe: Arc::new(LinuxStorageProbe::new(proc_root.clone())),
             proc_root,
         }
@@ -46,7 +52,6 @@ impl ProcfsFastReader {
         let load_average = read_loadavg(&self.proc_root.join("loadavg"), stat_logical_cores);
         let disk_io = read_disk_io(&self.proc_root, &self.sys_root);
         let network = read_network(&self.proc_root, &self.sys_root);
-        let thermals = read_thermals(&self.sys_root);
 
         ProcfsFastSample {
             cpu,
@@ -55,19 +60,25 @@ impl ProcfsFastReader {
             load_average,
             disk_io,
             network,
-            thermals,
         }
     }
 }
 
 impl Procfs {
-    pub(super) fn into_parts(self) -> (ProcfsFastReader, Arc<dyn StorageProbe>) {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        ProcfsFastReader,
+        Arc<dyn StorageProbe>,
+        Arc<dyn ThermalProbe>,
+    ) {
         (
             ProcfsFastReader {
                 proc_root: self.proc_root,
                 sys_root: self.sys_root,
             },
             self.storage_probe,
+            self.thermal_probe,
         )
     }
 
@@ -79,14 +90,17 @@ impl Procfs {
         }
         .read();
         let storage = self.storage_probe.read_storage();
-        fast.into_sample(storage)
+        let thermals = self.thermal_probe.read_thermals();
+        fast.into_sample(storage, thermals)
     }
 
     #[cfg(test)]
     pub(super) fn fixture(root: &Path) -> Self {
+        let sys_root = root.join("sys");
         Self {
             proc_root: root.to_path_buf(),
-            sys_root: root.join("sys"),
+            thermal_probe: Arc::new(LinuxThermalProbe::new(sys_root.clone())),
+            sys_root,
             storage_probe: Arc::new(super::storage::MissingStorageProbe),
         }
     }
@@ -94,6 +108,12 @@ impl Procfs {
     #[cfg(test)]
     pub(super) fn with_storage(mut self, probe: Arc<dyn StorageProbe>) -> Self {
         self.storage_probe = probe;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_thermals(mut self, probe: Arc<dyn ThermalProbe>) -> Self {
+        self.thermal_probe = probe;
         self
     }
 }
@@ -105,11 +125,10 @@ pub(super) struct ProcfsFastSample {
     pub(super) load_average: Result<LoadAverageSample, IssueCode>,
     pub(super) disk_io: Result<DiskIoSample, IssueCode>,
     pub(super) network: Result<NetworkSample, IssueCode>,
-    pub(super) thermals: Thermals,
 }
 
 impl ProcfsFastSample {
-    pub(super) fn into_sample(self, storage: Storage) -> ProcfsSample {
+    pub(super) fn into_sample(self, storage: Storage, thermals: Thermals) -> ProcfsSample {
         ProcfsSample {
             cpu: self.cpu,
             memory: self.memory,
@@ -118,7 +137,7 @@ impl ProcfsFastSample {
             storage,
             disk_io: self.disk_io,
             network: self.network,
-            thermals: self.thermals,
+            thermals,
         }
     }
 }

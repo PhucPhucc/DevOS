@@ -588,32 +588,35 @@ fn service_commands_validate_payloads_reject_extra_fields_and_report_missing_tar
             json!({"serviceId": uuid::Uuid::nil(), "confirmed": true}),
         ),
     ] {
+        let err = invoke(&main, cmd, APP_ORIGIN, body).unwrap_err();
         assert_eq!(
-            invoke(&main, cmd, APP_ORIGIN, body).unwrap_err()["code"],
-            "INVALID_INPUT",
+            err["code"], "INVALID_INPUT",
             "{cmd} accepted invalid/extra field"
         );
+        assert_eq!(err["message"], "The service request is invalid.");
     }
 
-    // Reject non-loopback health URL without opening a dialog.
-    let bad_url = invoke(
-        &main,
-        "create_service_definition",
-        APP_ORIGIN,
-        json!({
-            "projectId": project_id,
-            "name": "Dev",
-            "executable": "/bin/sh",
-            "args": [],
-            "relativeCwd": "",
-            "healthUrl": "http://example.com/health",
-            "manifestSource": null,
-            "manifestScriptName": null,
-            "convertedFromScript": null
-        }),
-    )
-    .unwrap_err();
-    assert_eq!(bad_url["code"], "INVALID_HEALTH_URL");
+    // Reject non-loopback or port-0 health URL without opening a dialog.
+    for invalid_url in ["http://example.com/health", "http://127.0.0.1:0/health"] {
+        let bad_url = invoke(
+            &main,
+            "create_service_definition",
+            APP_ORIGIN,
+            json!({
+                "projectId": project_id,
+                "name": "Dev",
+                "executable": "/bin/sh",
+                "args": [],
+                "relativeCwd": "",
+                "healthUrl": invalid_url,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_url["code"], "INVALID_HEALTH_URL", "{invalid_url}");
+    }
 
     // Missing project or service returns typed not-found codes.
     let missing_scripts = invoke(
@@ -833,10 +836,18 @@ fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
             json!({"runId": uuid::Uuid::nil(), "afterSequence": 1, "beforeSequence": 5}),
         ),
     ] {
+        let err = invoke(&main, cmd, APP_ORIGIN, body).unwrap_err();
         assert_eq!(
-            invoke(&main, cmd, APP_ORIGIN, body).unwrap_err()["code"],
-            "INVALID_INPUT",
+            err["code"], "INVALID_INPUT",
             "{cmd} accepted invalid payload"
+        );
+        assert!(
+            !err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains("workspace"),
+            "{cmd} leaked workspace error message: {err}"
         );
     }
 
@@ -1048,6 +1059,12 @@ fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
         json!({"serviceId": service_id}),
     );
     std::fs::set_permissions(&sleep_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let remove_project_while_running = invoke(
+        &main,
+        "remove_project",
+        APP_ORIGIN,
+        json!({"projectId": project_id}),
+    );
 
     // Always stop the active run before asserting so no child process is left behind on test failure.
     let stopped = invoke(&main, "stop_service", APP_ORIGIN, json!({"runId": run_id})).unwrap();
@@ -1139,6 +1156,10 @@ fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
         .as_ref()
         .err()
         .and_then(|e| e["code"].as_str());
+    let remove_project_code = remove_project_while_running
+        .as_ref()
+        .err()
+        .and_then(|e| e["code"].as_str());
     let second_reverify_code = second_reverify
         .as_ref()
         .err()
@@ -1148,6 +1169,7 @@ fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
         (
             rename_code,
             approve_code,
+            remove_project_code,
             second_reverify_code,
             rename_after_unlock.0,
             reverify_after_unlock.0,
@@ -1155,11 +1177,19 @@ fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
         (
             Some("SERVICE_RUNNING"),
             Some("SERVICE_RUNNING"),
+            Some("SERVICE_RUNNING"),
             Some("UNAVAILABLE"),
             false,
             false,
         ),
-        "rename_while_running={rename_while_running:?}, approve_while_running={approve_while_running:?}, second_reverify={second_reverify:?}"
+        "rename_while_running={rename_while_running:?}, approve_while_running={approve_while_running:?}, remove_project_while_running={remove_project_while_running:?}, second_reverify={second_reverify:?}"
+    );
+    assert_eq!(
+        invoke(&main, "list_projects", APP_ORIGIN, json!({})).unwrap()["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
     assert_eq!(rename_after_unlock.1.unwrap()["outcome"], "saved");
     assert_eq!(

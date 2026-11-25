@@ -1,13 +1,63 @@
 import { expect, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import {
+  getListenerCounts,
+  getListenerProcesses,
+  listListeners,
+  type ListenerCounts,
+  type ListenerSnapshot,
+  type ProcessSnapshot,
+} from '../src/ipc/listeners';
+import {
+  approveServiceDefinition,
+  createServiceDefinition,
+  deleteServiceDefinition,
+  forceStopService,
   getServiceRunLogs,
+  listServiceDefinitions,
   listServiceRuns,
+  startService,
+  stopService,
+  suggestProjectScripts,
+  updateServiceDefinition,
+  type CreateServiceInput,
+  type ForceStopResult,
+  type ProjectScripts,
+  type ServiceDefinition,
+  type ServiceDeleteResult,
+  type ServiceMutationResult,
+  type ServiceRun,
   type ServiceRunList,
   type ServiceRunLogs,
+  type UpdateServiceInput,
 } from '../src/ipc/services';
-import { normalizeIpcError, type IpcError } from '../src/ipc/settings';
+import {
+  getCapabilities,
+  getSettings,
+  normalizeIpcError,
+  updateSettings,
+  type IpcError,
+  type Settings,
+  type SettingsCapability,
+} from '../src/ipc/settings';
 import { getSystemSnapshot, type SystemSnapshot } from '../src/ipc/system';
+import {
+  getGitStatus,
+  listEditorApps,
+  listProjects,
+  openEditor,
+  openSavedEditor,
+  registerProject,
+  removeProject,
+  reverifyProject,
+  type EditorApps,
+  type GitStatus,
+  type OpenEditorResult,
+  type Project,
+  type RegisterResult,
+  type RemoveResult,
+  type ReverifyResult,
+} from '../src/ipc/workspace';
 import fixture from './fixtures/ipc/settings.json';
 
 test('known native errors retain their typed code and safe message', () => {
@@ -98,7 +148,7 @@ test('getServiceRunLogs passes top-level cursor arguments and normalizes IPC err
 
     await expect(getServiceRunLogs({ runId: 'crash' })).rejects.toEqual({
       code: 'INTERNAL',
-      message: 'DevOS could not complete the service definition request.',
+      message: 'DevOS could not complete the service request.',
       retryable: false,
     });
   } finally {
@@ -125,6 +175,7 @@ test('listServiceRuns preserves canonical ServiceRunHealth wire fields', async (
         signal: null,
         outcomeReason: null,
         forceStopAvailable: false,
+        stopRetryAvailable: false,
         escapedDescendantsWarning: false,
         health: {
           status: 'healthy',
@@ -261,5 +312,489 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
     else Reflect.deleteProperty(globalThis, 'window');
     if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
     else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('normalizeIpcError preserves all 25 declared ErrorCode variants and rejects malformed envelopes', () => {
+  const allCodes: IpcError['code'][] = [
+    'INVALID_INPUT',
+    'PERMISSION_DENIED',
+    'TIMEOUT',
+    'UNAVAILABLE',
+    'INTERNAL',
+    'PROJECT_NOT_FOUND',
+    'PROJECT_ROOT_MISSING',
+    'PROJECT_ROOT_CHANGED',
+    'UNSUPPORTED_PATH',
+    'EDITOR_APP_UNAVAILABLE',
+    'EDITOR_LAUNCH_FAILED',
+    'SERVICE_NOT_FOUND',
+    'SERVICE_NAME_CONFLICT',
+    'EXECUTABLE_NOT_FOUND',
+    'CWD_UNAVAILABLE',
+    'INVALID_HEALTH_URL',
+    'MANIFEST_UNAVAILABLE',
+    'SERVICE_NOT_APPROVED',
+    'SERVICE_ALREADY_RUNNING',
+    'SERVICE_NOT_RUNNING',
+    'SERVICE_RUN_NOT_FOUND',
+    'SERVICE_RUNNING',
+    'SERVICE_SPAWN_FAILED',
+    'SERVICE_STOP_FAILED',
+    'FORCE_STOP_NOT_READY',
+  ];
+
+  for (const code of allCodes) {
+    expect(normalizeIpcError({ code, message: `Safe ${code}`, retryable: true })).toEqual({
+      code,
+      message: `Safe ${code}`,
+      retryable: true,
+    });
+  }
+
+  for (const malformed of [
+    null,
+    undefined,
+    new Error('fs path /home/user/.ssh/id_ed25519'),
+    { code: 'UNKNOWN_CODE', message: 'nope', retryable: false },
+    { code: 'INVALID_INPUT', message: 123, retryable: false },
+    { code: 'INVALID_INPUT', message: 'missing retryable' },
+    { code: 'INVALID_INPUT', message: 'bad retryable', retryable: 'yes' },
+  ]) {
+    expect(normalizeIpcError(malformed, 'Custom safe fallback.')).toEqual({
+      code: 'INTERNAL',
+      message: 'Custom safe fallback.',
+      retryable: false,
+    });
+  }
+});
+
+test('settings IPC wrappers pass expected arguments and normalize errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const calls: { cmd: string; payload: unknown }[] = [];
+  const sampleCapabilities: [SettingsCapability] = [
+    { id: 'settingsStorage', status: 'available', reason: null },
+  ];
+  const sampleSettings: Settings = {
+    motionPreference: 'reduced',
+    updatedAt: '2026-11-25T04:00:00.000Z',
+  };
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      if (cmd === 'get_capabilities') return sampleCapabilities;
+      if (cmd === 'get_settings') return sampleSettings;
+      if (cmd === 'update_settings') return sampleSettings;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    expect(await getCapabilities()).toEqual(sampleCapabilities);
+    expect(await getSettings()).toEqual(sampleSettings);
+    expect(await updateSettings('reduced')).toEqual(sampleSettings);
+    expect(calls).toEqual([
+      { cmd: 'get_capabilities', payload: {} },
+      { cmd: 'get_settings', payload: {} },
+      { cmd: 'update_settings', payload: { motionPreference: 'reduced' } },
+    ]);
+
+    mockIPC((cmd) => {
+      if (cmd === 'get_settings') {
+        return Promise.reject({
+          code: 'PERMISSION_DENIED',
+          message: 'Settings storage is read-only.',
+          retryable: false,
+        });
+      }
+      return Promise.reject('unexpected transport panic /run/user/1000');
+    });
+
+    await expect(getSettings()).rejects.toEqual({
+      code: 'PERMISSION_DENIED',
+      message: 'Settings storage is read-only.',
+      retryable: false,
+    });
+    await expect(getCapabilities()).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not complete the settings request.',
+      retryable: false,
+    });
+    await expect(updateSettings('system')).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not complete the settings request.',
+      retryable: false,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('workspace and editor IPC wrappers cover all 9 commands and normalize errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const calls: { cmd: string; payload: unknown }[] = [];
+
+  const sampleProject: Project = {
+    id: 'p1',
+    canonicalPath: '/tmp/project',
+    name: 'project',
+    createdAt: '2026-11-25T00:00:00.000Z',
+    rootState: 'available',
+    canReverify: false,
+    manifests: ['Cargo.toml'],
+  };
+  const registerResult: RegisterResult = { outcome: 'registered', project: sampleProject };
+  const removeResult: RemoveResult = { outcome: 'removed' };
+  const reverifyResult: ReverifyResult = { outcome: 'reverified', project: sampleProject };
+  const gitResult: GitStatus = {
+    sampledAt: '2026-11-25T05:00:00.000Z',
+    state: 'available',
+    branch: 'main',
+    detached: false,
+    unborn: false,
+    ahead: 0,
+    behind: 0,
+    staged: 1,
+    unstaged: 0,
+    untracked: 0,
+    conflicted: 0,
+    excludedPaths: 0,
+  };
+  const editorApps: EditorApps = {
+    apps: [{ id: 'code.desktop', name: 'VS Code', group: 'editors' }],
+    savedAppId: 'code.desktop',
+  };
+  const openResult: OpenEditorResult = { outcome: 'requested' };
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      switch (cmd) {
+        case 'list_projects':
+          return { projects: [sampleProject] };
+        case 'register_project':
+          return registerResult;
+        case 'remove_project':
+          return removeResult;
+        case 'reverify_project':
+          return reverifyResult;
+        case 'get_git_status':
+          return gitResult;
+        case 'list_editor_apps':
+          return editorApps;
+        case 'open_editor_once':
+        case 'open_editor_and_remember':
+        case 'open_saved_editor':
+          return openResult;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    expect(await listProjects()).toEqual({ projects: [sampleProject] });
+    expect(await registerProject()).toEqual(registerResult);
+    expect(await removeProject('p1')).toEqual(removeResult);
+    expect(await reverifyProject('p1')).toEqual(reverifyResult);
+    expect(await getGitStatus('p1')).toEqual(gitResult);
+    expect(await listEditorApps('p1')).toEqual(editorApps);
+    expect(await openEditor('p1', 'code.desktop', false)).toEqual(openResult);
+    expect(await openEditor('p1', 'code.desktop', true)).toEqual(openResult);
+    expect(await openSavedEditor('p1')).toEqual(openResult);
+
+    expect(calls).toEqual([
+      { cmd: 'list_projects', payload: {} },
+      { cmd: 'register_project', payload: {} },
+      { cmd: 'remove_project', payload: { projectId: 'p1' } },
+      { cmd: 'reverify_project', payload: { projectId: 'p1' } },
+      { cmd: 'get_git_status', payload: { projectId: 'p1' } },
+      { cmd: 'list_editor_apps', payload: { projectId: 'p1' } },
+      { cmd: 'open_editor_once', payload: { projectId: 'p1', appId: 'code.desktop' } },
+      { cmd: 'open_editor_and_remember', payload: { projectId: 'p1', appId: 'code.desktop' } },
+      { cmd: 'open_saved_editor', payload: { projectId: 'p1' } },
+    ]);
+
+    mockIPC((cmd) => {
+      if (cmd === 'remove_project') {
+        return Promise.reject({
+          code: 'SERVICE_RUNNING',
+          message: 'Stop active project services before removing this project.',
+          retryable: false,
+        });
+      }
+      return Promise.reject('raw ipc failure /home/user/secret');
+    });
+
+    await expect(removeProject('p1')).rejects.toEqual({
+      code: 'SERVICE_RUNNING',
+      message: 'Stop active project services before removing this project.',
+      retryable: false,
+    });
+    await expect(getGitStatus('p1')).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not complete the workspace request.',
+      retryable: false,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('listeners IPC wrappers cover all 3 commands and normalize errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const calls: { cmd: string; payload: unknown }[] = [];
+
+  const counts: ListenerCounts = {
+    sampledAt: '2026-11-25T05:00:00.000Z',
+    tables: [{ source: 'tcp4', status: 'complete', observedCount: 1 }],
+    issues: [],
+  };
+  const snapshot: ListenerSnapshot = {
+    ...counts,
+    listeners: [
+      {
+        id: 'tcp4:10:127.0.0.1:5173',
+        inode: '10',
+        protocol: 'tcp',
+        addressFamily: 'ipv4',
+        localAddress: '127.0.0.1',
+        localPort: 5173,
+        isWildcard: false,
+        ownerUid: 1000,
+        ownerScope: 'mine',
+        ownerIssue: null,
+        socketIdentityIssue: null,
+      },
+    ],
+  };
+  const processes: ProcessSnapshot = {
+    sampledAt: '2026-11-25T05:00:01.000Z',
+    processes: [
+      {
+        id: 'tcp4:10:127.0.0.1:5173',
+        pid: 4242,
+        processName: 'vite',
+        issue: null,
+        projectId: 'p1',
+        projectMatchReason: null,
+      },
+    ],
+    issues: [],
+  };
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      if (cmd === 'list_listeners') return snapshot;
+      if (cmd === 'get_listener_counts') return counts;
+      if (cmd === 'get_listener_processes') return processes;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    expect(await listListeners()).toEqual(snapshot);
+    expect(await getListenerCounts()).toEqual(counts);
+    expect(await getListenerProcesses()).toEqual(processes);
+    expect(calls).toEqual([
+      { cmd: 'list_listeners', payload: {} },
+      { cmd: 'get_listener_counts', payload: {} },
+      { cmd: 'get_listener_processes', payload: {} },
+    ]);
+
+    mockIPC((cmd) => {
+      if (cmd === 'get_listener_processes') {
+        return Promise.reject({
+          code: 'TIMEOUT',
+          message: 'Process scan timed out.',
+          retryable: true,
+        });
+      }
+      return Promise.reject('procfs internal details');
+    });
+
+    await expect(getListenerProcesses()).rejects.toEqual({
+      code: 'TIMEOUT',
+      message: 'Process scan timed out.',
+      retryable: true,
+    });
+    await expect(listListeners()).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not complete the listening ports read.',
+      retryable: false,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('services IPC wrappers cover all remaining definition and lifecycle commands and normalize errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const calls: { cmd: string; payload: unknown }[] = [];
+
+  const definition: ServiceDefinition = {
+    id: 's1',
+    projectId: 'p1',
+    projectName: 'project',
+    name: 'Dev server',
+    executable: 'bun',
+    resolvedExecutable: '/usr/bin/bun',
+    args: ['run', 'dev'],
+    relativeCwd: '',
+    verifiedCwd: '/tmp/project',
+    healthUrl: 'http://127.0.0.1:5173',
+    manifestSource: 'package.json',
+    manifestScriptName: 'dev',
+    approvedScriptPreview: 'vite',
+    approvalStatus: 'approved',
+    approvedAt: '2026-11-25T00:00:00.000Z',
+    createdAt: '2026-11-25T00:00:00.000Z',
+    updatedAt: '2026-11-25T00:00:00.000Z',
+    scriptDrift: null,
+    envPreview: { passedNames: ['HOME', 'PATH'], filteredCount: 2 },
+  };
+  const scripts: ProjectScripts = {
+    projectId: 'p1',
+    status: 'available',
+    runner: 'bun',
+    runnerSource: 'lockfile',
+    truncated: false,
+    suggestions: [],
+  };
+  const createInput: CreateServiceInput = {
+    projectId: 'p1',
+    name: 'Dev server',
+    executable: 'bun',
+    args: ['run', 'dev'],
+    relativeCwd: '',
+    healthUrl: 'http://127.0.0.1:5173',
+    manifestSource: 'package.json',
+    manifestScriptName: 'dev',
+    convertedFromScript: null,
+  };
+  const updateInput: UpdateServiceInput = {
+    serviceId: 's1',
+    name: 'Web server',
+    executable: 'bun',
+    args: ['run', 'dev'],
+    relativeCwd: '',
+    healthUrl: 'http://127.0.0.1:5173',
+    manifestSource: 'package.json',
+    manifestScriptName: 'dev',
+  };
+  const mutationResult: ServiceMutationResult = {
+    outcome: 'saved',
+    definition,
+    approvalGranted: true,
+  };
+  const deleteResult: ServiceDeleteResult = { outcome: 'deleted' };
+  const sampleRun: ServiceRun = {
+    runId: '11111111-2222-4333-8444-555555555555',
+    serviceId: 's1',
+    state: 'running',
+    startedAt: '2026-11-25T05:00:00.000Z',
+    endedAt: null,
+    exitCode: null,
+    signal: null,
+    outcomeReason: null,
+    forceStopAvailable: false,
+    stopRetryAvailable: false,
+    escapedDescendantsWarning: false,
+    health: null,
+  };
+  const forceResult: ForceStopResult = {
+    outcome: 'forced',
+    run: { ...sampleRun, state: 'failed', signal: 'SIGKILL', outcomeReason: 'force_stopped' },
+  };
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      switch (cmd) {
+        case 'list_service_definitions':
+          return { services: [definition] };
+        case 'suggest_project_scripts':
+          return scripts;
+        case 'create_service_definition':
+        case 'update_service_definition':
+        case 'approve_service_definition':
+          return mutationResult;
+        case 'delete_service_definition':
+          return deleteResult;
+        case 'start_service':
+        case 'stop_service':
+          return sampleRun;
+        case 'force_stop_service':
+          return forceResult;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    expect(await listServiceDefinitions()).toEqual({ services: [definition] });
+    expect(await suggestProjectScripts('p1')).toEqual(scripts);
+    expect(await createServiceDefinition(createInput)).toEqual(mutationResult);
+    expect(await updateServiceDefinition(updateInput)).toEqual(mutationResult);
+    expect(await approveServiceDefinition('s1')).toEqual(mutationResult);
+    expect(await deleteServiceDefinition('s1')).toEqual(deleteResult);
+    expect(await startService('s1')).toEqual(sampleRun);
+    expect(await stopService(sampleRun.runId)).toEqual(sampleRun);
+    expect(await forceStopService(sampleRun.runId)).toEqual(forceResult);
+
+    expect(calls).toEqual([
+      { cmd: 'list_service_definitions', payload: {} },
+      { cmd: 'suggest_project_scripts', payload: { projectId: 'p1' } },
+      { cmd: 'create_service_definition', payload: createInput },
+      { cmd: 'update_service_definition', payload: updateInput },
+      { cmd: 'approve_service_definition', payload: { serviceId: 's1' } },
+      { cmd: 'delete_service_definition', payload: { serviceId: 's1' } },
+      { cmd: 'start_service', payload: { serviceId: 's1' } },
+      { cmd: 'stop_service', payload: { runId: sampleRun.runId } },
+      { cmd: 'force_stop_service', payload: { runId: sampleRun.runId } },
+    ]);
+
+    mockIPC((cmd) => {
+      if (cmd === 'start_service') {
+        return Promise.reject({
+          code: 'SERVICE_NOT_APPROVED',
+          message: 'Review and approve this service before starting.',
+          retryable: false,
+        });
+      }
+      if (cmd === 'force_stop_service') {
+        return Promise.reject({
+          code: 'FORCE_STOP_NOT_READY',
+          message: 'Wait 5 seconds after Stop before sending SIGKILL.',
+          retryable: true,
+        });
+      }
+      return Promise.reject('raw tauri error');
+    });
+
+    await expect(startService('s1')).rejects.toEqual({
+      code: 'SERVICE_NOT_APPROVED',
+      message: 'Review and approve this service before starting.',
+      retryable: false,
+    });
+    await expect(forceStopService(sampleRun.runId)).rejects.toEqual({
+      code: 'FORCE_STOP_NOT_READY',
+      message: 'Wait 5 seconds after Stop before sending SIGKILL.',
+      retryable: true,
+    });
+    await expect(stopService(sampleRun.runId)).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not complete the service request.',
+      retryable: false,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });

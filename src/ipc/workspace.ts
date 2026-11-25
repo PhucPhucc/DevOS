@@ -7,7 +7,7 @@ export type Project = {
   name: string;
   createdAt: string;
   rootState: 'available' | 'missing' | 'changed' | 'denied' | 'unavailable';
-  canReverify?: boolean;
+  canReverify: boolean;
   manifests: Array<'Cargo.toml' | 'package.json' | 'pyproject.toml' | 'go.mod'> | null;
 };
 

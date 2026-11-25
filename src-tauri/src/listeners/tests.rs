@@ -555,7 +555,7 @@ fn cwd_disappearance_and_chdir_between_reads_do_not_assign_a_project() {
 fn reference_machine_project_attribution_cost() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = std::env::current_dir().unwrap();
-    let storage = project_registry(dir.path(), &workspace);
+    let storage = project_registry(&dir.path().join("registry"), &workspace);
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = Path::new("/proc");

@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -43,8 +43,8 @@ use uuid::Uuid;
 use self::{
     pidfd::{
         GroupInspection, GroupLiveness, PidFd, check_process_group_liveness,
-        poll_pidfd_until_exit_or_cancel, read_exact_with_deadline, read_exact_with_timeout,
-        read_leader_stat, scan_proc_group, write_all_with_deadline,
+        insert_observed_group_pid, poll_pidfd_until_exit_or_cancel, read_exact_with_deadline,
+        read_exact_with_timeout, read_leader_stat, scan_proc_group, write_all_with_deadline,
     },
     shim::{
         SHIM_ARGUMENT, SHIM_CWD_FD, SHIM_ENV_FD, SHIM_FIRST_CLOSED_FD, SHIM_GATE_FD, SHIM_PID_FD,
@@ -64,7 +64,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LEADER_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCE_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const PENDING_RECONCILIATION_WAIT: Duration = Duration::from_millis(150);
-const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const GROUP_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const RECENT_RUNS_LIMIT: i64 = 50;
 const TERMINAL_WRITE_RETRIES: usize = 3;
 const TERMINAL_WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -330,6 +330,12 @@ pub struct ServiceSupervisor {
     inner: Arc<SupervisorInner>,
 }
 
+#[derive(Clone)]
+struct ActiveRunEntry {
+    service_id: String,
+    record: Arc<AsyncMutex<RunRecord>>,
+}
+
 struct SupervisorInner {
     pool: SqlitePool,
     available: bool,
@@ -339,7 +345,7 @@ struct SupervisorInner {
     probe: Probe,
     project_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     service_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    runs: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<RunRecord>>>>>,
+    runs: Arc<AsyncMutex<HashMap<String, ActiveRunEntry>>>,
     logs: logs::LogRetentionStore,
     observer_lease: Arc<health::ObserverLease>,
     health_prober: StdMutex<Arc<dyn health::HealthProber>>,
@@ -376,6 +382,8 @@ struct SupervisorInner {
     test_sigterm_sends: AtomicUsize,
     #[cfg(test)]
     test_sigkill_sends: AtomicUsize,
+    #[cfg(test)]
+    test_proc_group_scans: AtomicUsize,
 }
 
 impl SupervisorInner {
@@ -409,7 +417,7 @@ struct RunRecord {
     leader_pid: Option<u32>,
     leader_starttime: Option<u64>,
     pidfd: Option<Arc<PidFd>>,
-    observed_group_pids: HashSet<u32>,
+    observed_group_pids: HashSet<(u32, u64)>,
     cancel_monitor_write: Option<OwnedFd>,
     cancel_log_readers_tx: Option<watch::Sender<bool>>,
     health: Option<Arc<StdMutex<health::RunHealthState>>>,
@@ -459,7 +467,7 @@ impl RunRecord {
         ) {
             self.health
                 .as_ref()
-                .map(|state| state.lock().unwrap().to_dto())
+                .map(|state| state.lock().unwrap_or_else(|e| e.into_inner()).to_dto())
         } else {
             None
         };
@@ -497,6 +505,7 @@ enum HandshakeOutcome {
         leader_pid: u32,
         pidfd: Arc<PidFd>,
         leader_starttime: u64,
+        shim_starttime: Option<u64>,
         status_read: OwnedFd,
     },
     FailedBeforeExec,
@@ -504,8 +513,17 @@ enum HandshakeOutcome {
         leader_pid: u32,
         pidfd: Arc<PidFd>,
         leader_starttime: u64,
+        shim_starttime: Option<u64>,
         status_read: Option<OwnedFd>,
     },
+}
+
+struct PostReleaseInit {
+    leader_pid: u32,
+    leader_starttime: u64,
+    shim_pid: u32,
+    shim_starttime: Option<u64>,
+    cancel_write: OwnedFd,
 }
 
 enum LeaderExit {
@@ -533,7 +551,48 @@ enum LockOutcome {
     Failed,
 }
 
+pub struct ProfileLock(LockOutcome);
+
+impl ProfileLock {
+    pub fn is_acquired(&self) -> bool {
+        matches!(self.0, LockOutcome::Acquired(_))
+    }
+
+    pub fn is_held_by_other(&self) -> bool {
+        matches!(self.0, LockOutcome::HeldByOther)
+    }
+}
+
+enum GracefulStopStart {
+    AlreadyTerminal(ServiceRunDto),
+    Active {
+        deadline: Option<tokio::time::Instant>,
+        pending_reconciliation: bool,
+        sigterm_rx: watch::Receiver<u64>,
+        done_rx: watch::Receiver<bool>,
+    },
+}
+
 impl ServiceSupervisor {
+    pub async fn acquire_profile_lock(app_data_dir: &Path) -> ProfileLock {
+        let dir = app_data_dir.to_owned();
+        let outcome = tauri::async_runtime::spawn_blocking(move || acquire_profile_lock(&dir))
+            .await
+            .unwrap_or(LockOutcome::Failed);
+        ProfileLock(outcome)
+    }
+
+    pub async fn open_with_profile_lock(lock: ProfileLock, pool: SqlitePool) -> Self {
+        Self::open_with_lock_and_options(
+            lock,
+            pool,
+            DEFAULT_STOP_GRACE_TIMEOUT,
+            Probe::Linux,
+            default_shim_executable(),
+        )
+        .await
+    }
+
     pub async fn open(app_data_dir: &Path, pool: SqlitePool) -> Self {
         Self::open_with_options(
             app_data_dir,
@@ -585,29 +644,37 @@ impl ServiceSupervisor {
         probe: Probe,
         shim_executable: PathBuf,
     ) -> Self {
-        let dir = app_data_dir.to_owned();
-        let lock_result = tauri::async_runtime::spawn_blocking(move || acquire_profile_lock(&dir))
+        let lock = Self::acquire_profile_lock(app_data_dir).await;
+        Self::open_with_lock_and_options(lock, pool, stop_grace_timeout, probe, shim_executable)
             .await
-            .unwrap_or(LockOutcome::Failed);
+    }
 
-        let (available, issue, profile_lock) = match lock_result {
+    async fn open_with_lock_and_options(
+        lock: ProfileLock,
+        pool: SqlitePool,
+        stop_grace_timeout: Duration,
+        probe: Probe,
+        shim_executable: PathBuf,
+    ) -> Self {
+        let (available, issue, profile_lock) = match lock.0 {
             LockOutcome::Acquired(fd) => {
                 match sqlx::query(
                     "UPDATE service_runs
                      SET state = 'unknown',
                          ended_at = COALESCE(ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                         outcome_reason = COALESCE(outcome_reason, 'app_restarted')
+                         outcome_reason = 'app_restarted'
                      WHERE state IN ('starting', 'running', 'stopping')",
                 )
                 .execute(&pool)
                 .await
                 {
                     Ok(_) => (true, None, Some(fd)),
-                    Err(err) => (
+                    Err(_) => (
                         false,
-                        Some(format!(
-                            "DevOS could not reconcile previous service runs in storage ({err})."
-                        )),
+                        Some(
+                            "DevOS could not reconcile previous service runs in storage."
+                                .to_owned(),
+                        ),
                         None,
                     ),
                 }
@@ -674,6 +741,8 @@ impl ServiceSupervisor {
             test_sigterm_sends: AtomicUsize::new(0),
             #[cfg(test)]
             test_sigkill_sends: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_proc_group_scans: AtomicUsize::new(0),
         });
 
         Self { inner }
@@ -807,6 +876,11 @@ impl ServiceSupervisor {
     }
 
     #[cfg(test)]
+    pub(crate) fn proc_group_scans_for_test(&self) -> usize {
+        self.inner.test_proc_group_scans.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_shim_executable_for_test(&self, path: PathBuf) {
         *self.inner.shim_executable.lock().unwrap() = path;
     }
@@ -871,8 +945,8 @@ impl ServiceSupervisor {
     }
 
     pub async fn start_service(&self, service_id: Uuid) -> Result<ServiceRunDto, SupervisorError> {
-        self.start_service_with_env(service_id, ExecutionEnv::from_process())
-            .await
+        let exec_env = ExecutionEnv::from_process_async().await?;
+        self.start_service_with_env(service_id, exec_env).await
     }
 
     pub async fn start_service_with_env(
@@ -1005,7 +1079,13 @@ impl ServiceSupervisor {
 
         {
             let mut runs = self.inner.runs.lock().await;
-            runs.insert(run_id.clone(), Arc::clone(&run_record));
+            runs.insert(
+                run_id.clone(),
+                ActiveRunEntry {
+                    service_id: service_id_str.clone(),
+                    record: Arc::clone(&run_record),
+                },
+            );
             self.inner.active_run_count.fetch_add(1, Ordering::SeqCst);
         }
 
@@ -1181,8 +1261,7 @@ impl ServiceSupervisor {
                 }
             };
 
-            if write_all_with_deadline(env_write.as_raw_fd(), &env_payload, handshake_deadline)
-                .is_err()
+            if write_all_with_deadline(env_write.as_fd(), &env_payload, handshake_deadline).is_err()
             {
                 drop(env_write);
                 abort_gate(gate_write);
@@ -1191,12 +1270,8 @@ impl ServiceSupervisor {
             drop(env_write);
 
             let mut handshake_bytes = [0u8; 8];
-            if read_exact_with_deadline(
-                pid_read.as_raw_fd(),
-                &mut handshake_bytes,
-                handshake_deadline,
-            )
-            .is_err()
+            if read_exact_with_deadline(pid_read.as_fd(), &mut handshake_bytes, handshake_deadline)
+                .is_err()
             {
                 abort_gate(gate_write);
                 return HandshakeOutcome::FailedBeforeExec;
@@ -1240,6 +1315,10 @@ impl ServiceSupervisor {
                 abort_gate(gate_write);
                 return HandshakeOutcome::FailedBeforeExec;
             }
+            let shim_starttime = read_leader_stat(Path::new("/proc"), shim_pid)
+                .ok()
+                .flatten()
+                .map(|s| s.starttime);
 
             let mut gate_file = File::from(gate_write);
             if gate_file.write_all(b"1").is_err() {
@@ -1253,22 +1332,20 @@ impl ServiceSupervisor {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    shim_starttime,
                     status_read: Some(status_read),
                 };
             }
 
             let mut exec_frame = [0u8; STATUS_FRAME_LEN];
-            if read_exact_with_deadline(
-                status_read.as_raw_fd(),
-                &mut exec_frame,
-                handshake_deadline,
-            )
-            .is_err()
+            if read_exact_with_deadline(status_read.as_fd(), &mut exec_frame, handshake_deadline)
+                .is_err()
             {
                 return HandshakeOutcome::FailedAfterRelease {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    shim_starttime,
                     status_read: Some(status_read),
                 };
             }
@@ -1278,6 +1355,7 @@ impl ServiceSupervisor {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    shim_starttime,
                     status_read,
                 }
             } else if tag == TAG_EXEC_ERR {
@@ -1287,6 +1365,7 @@ impl ServiceSupervisor {
                     leader_pid,
                     pidfd,
                     leader_starttime: stat.starttime,
+                    shim_starttime,
                     status_read: Some(status_read),
                 }
             }
@@ -1294,76 +1373,91 @@ impl ServiceSupervisor {
         .await
         .unwrap_or(HandshakeOutcome::FailedBeforeExec);
 
-        let (leader_pid, pidfd, leader_starttime, status_read) = match handshake_outcome {
-            HandshakeOutcome::ExecOk {
-                leader_pid,
-                pidfd,
-                leader_starttime,
-                status_read,
-            } => (leader_pid, pidfd, leader_starttime, status_read),
-            HandshakeOutcome::FailedBeforeExec => {
-                let _ = shim_child.kill().await;
-                let _ = shim_child.wait().await;
-                self.record_spawn_failure(&run_id, &run_record).await;
-                return Err(SupervisorError::SpawnFailed);
-            }
-            HandshakeOutcome::FailedAfterRelease {
-                leader_pid,
-                pidfd,
-                leader_starttime,
-                status_read,
-            } => {
-                // Keep the per-run subreaper alive so it continues reaping adopted/detached
-                // descendants even when `TAG_EXEC_OK` was lost after releasing the pre-exec gate.
-                tauri::async_runtime::spawn(async move {
+        let (leader_pid, pidfd, leader_starttime, shim_starttime, status_read) =
+            match handshake_outcome {
+                HandshakeOutcome::ExecOk {
+                    leader_pid,
+                    pidfd,
+                    leader_starttime,
+                    shim_starttime,
+                    status_read,
+                } => (
+                    leader_pid,
+                    pidfd,
+                    leader_starttime,
+                    shim_starttime,
+                    status_read,
+                ),
+                HandshakeOutcome::FailedBeforeExec => {
+                    let _ = shim_child.kill().await;
                     let _ = shim_child.wait().await;
-                });
-                let stdout_reader_handle = tokio::spawn(logs::read_stream_loop(
-                    stdout_receiver,
-                    logs::LogStream::Stdout,
-                    Arc::clone(&log_buffer),
-                    cancel_log_readers_rx.clone(),
-                ));
-                let stderr_reader_handle = tokio::spawn(logs::read_stream_loop(
-                    stderr_receiver,
-                    logs::LogStream::Stderr,
-                    Arc::clone(&log_buffer),
-                    cancel_log_readers_rx,
-                ));
-                let mut done_rx = self
-                    .apply_post_release_sigkill(
-                        &run_id,
-                        &run_record,
-                        &pidfd,
-                        Some((leader_pid, leader_starttime, shim_pid, cancel_write)),
-                        "stop_signal_failed",
+                    self.record_spawn_failure(&run_id, &run_record).await;
+                    return Err(SupervisorError::SpawnFailed);
+                }
+                HandshakeOutcome::FailedAfterRelease {
+                    leader_pid,
+                    pidfd,
+                    leader_starttime,
+                    shim_starttime,
+                    status_read,
+                } => {
+                    // Keep the per-run subreaper alive so it continues reaping adopted/detached
+                    // descendants even when `TAG_EXEC_OK` was lost after releasing the pre-exec gate.
+                    tauri::async_runtime::spawn(async move {
+                        let _ = shim_child.wait().await;
+                    });
+                    let stdout_reader_handle = tokio::spawn(logs::read_stream_loop(
+                        stdout_receiver,
+                        logs::LogStream::Stdout,
+                        Arc::clone(&log_buffer),
+                        cancel_log_readers_rx.clone(),
+                    ));
+                    let stderr_reader_handle = tokio::spawn(logs::read_stream_loop(
+                        stderr_receiver,
+                        logs::LogStream::Stderr,
+                        Arc::clone(&log_buffer),
+                        cancel_log_readers_rx,
+                    ));
+                    let mut done_rx = self
+                        .apply_post_release_sigkill(
+                            &run_id,
+                            &run_record,
+                            &pidfd,
+                            Some(PostReleaseInit {
+                                leader_pid,
+                                leader_starttime,
+                                shim_pid,
+                                shim_starttime,
+                                cancel_write,
+                            }),
+                            "stop_signal_failed",
+                        )
+                        .await;
+                    let inner = Arc::clone(&self.inner);
+                    tokio::spawn(monitor_run(
+                        inner,
+                        Arc::clone(&run_record),
+                        MonitorTarget {
+                            status_read,
+                            expect_leader_status: false,
+                            pidfd,
+                            cancel_read,
+                            leader_pid,
+                            leader_starttime,
+                            cancel_log_readers_tx,
+                            cancel_health_probe_tx,
+                            stdout_reader_handle,
+                            stderr_reader_handle,
+                        },
+                    ));
+                    let _ = tokio::time::timeout(
+                        PENDING_RECONCILIATION_WAIT,
+                        done_rx.wait_for(|&done| done),
                     )
                     .await;
-                let inner = Arc::clone(&self.inner);
-                tokio::spawn(monitor_run(
-                    inner,
-                    Arc::clone(&run_record),
-                    MonitorTarget {
-                        status_read,
-                        expect_leader_status: false,
-                        pidfd,
-                        cancel_read,
-                        leader_pid,
-                        leader_starttime,
-                        cancel_log_readers_tx,
-                        cancel_health_probe_tx,
-                        stdout_reader_handle,
-                        stderr_reader_handle,
-                    },
-                ));
-                let _ = tokio::time::timeout(
-                    PENDING_RECONCILIATION_WAIT,
-                    done_rx.wait_for(|&done| done),
-                )
-                .await;
-                return Err(SupervisorError::SpawnFailed);
-            }
-        };
+                    return Err(SupervisorError::SpawnFailed);
+                }
+            };
 
         // Reap the per-run shim independently once all of its direct and adopted children exit,
         // holding zero references to `SupervisorInner` or `supervisor.lock`.
@@ -1389,7 +1483,13 @@ impl ServiceSupervisor {
             record.leader_pid = Some(leader_pid);
             record.leader_starttime = Some(leader_starttime);
             record.pidfd = Some(Arc::clone(&pidfd));
-            record.observed_group_pids.extend([leader_pid, shim_pid]);
+            insert_observed_group_pid(
+                &mut record.observed_group_pids,
+                (leader_pid, leader_starttime),
+            );
+            if let Some(shim_st) = shim_starttime {
+                insert_observed_group_pid(&mut record.observed_group_pids, (shim_pid, shim_st));
+            }
             record.cancel_monitor_write = Some(cancel_write);
             if record.pending_stop {
                 record.cancel_health_probe();
@@ -1483,15 +1583,27 @@ impl ServiceSupervisor {
             return Err(SupervisorError::Database(err));
         }
 
-        let dto = {
+        let need_pending_stop_scan = {
             let mut record = run_record.lock().await;
             if record.pending_stop && record.state.is_active() {
                 record.state = ServiceRunState::Stopping;
                 record.cancel_health_probe();
-                refresh_escaped_warning(&mut record, &self.inner.proc_root());
+                true
+            } else {
+                if record.state == ServiceRunState::Starting {
+                    record.state = ServiceRunState::Running;
+                }
+                false
+            }
+        };
+        if need_pending_stop_scan {
+            refresh_escaped_warning_unlocked(&run_record, self.inner.proc_root()).await;
+        }
+        let dto = {
+            let mut record = run_record.lock().await;
+            if record.pending_stop && record.state.is_active() {
+                record.pending_stop = false;
                 let _ = self.apply_sigterm_attempt(&mut record, &pidfd);
-            } else if record.state == ServiceRunState::Starting {
-                record.state = ServiceRunState::Running;
             }
             record.to_dto()
         };
@@ -1519,7 +1631,7 @@ impl ServiceSupervisor {
         let (sigterm_tx, sigterm_rx) = watch::channel(0u64);
         let record = Arc::new(AsyncMutex::new(RunRecord {
             run_id: run_id.clone(),
-            service_id: service_id_str,
+            service_id: service_id_str.clone(),
             service_name: "Test".into(),
             project_name: "Proj".into(),
             state: ServiceRunState::Starting,
@@ -1549,7 +1661,13 @@ impl ServiceSupervisor {
             done_rx,
         }));
         let dto = record.lock().await.to_dto();
-        self.inner.runs.lock().await.insert(run_id, record);
+        self.inner.runs.lock().await.insert(
+            run_id,
+            ActiveRunEntry {
+                service_id: service_id_str,
+                record,
+            },
+        );
         self.inner.active_run_count.fetch_add(1, Ordering::SeqCst);
         dto
     }
@@ -1559,19 +1677,16 @@ impl ServiceSupervisor {
         let run_id_str = run_id.to_string();
         let run_lock = self.lookup_active_or_classify(&run_id_str).await?;
 
-        let (mut deadline, mut pending_reconciliation, mut sigterm_rx, mut done_rx) = {
-            let mut record = run_lock.lock().await;
-            if !record.state.is_active() {
-                return Err(SupervisorError::ServiceNotRunning);
-            }
-            self.begin_graceful_stop(&mut record).await?;
-            (
-                record.graceful_stop_deadline,
-                record.exited_pending_reconciliation,
-                record.sigterm_rx.clone(),
-                record.done_rx.clone(),
-            )
-        };
+        let (mut deadline, mut pending_reconciliation, mut sigterm_rx, mut done_rx) =
+            match self.begin_graceful_stop(&run_lock).await? {
+                GracefulStopStart::AlreadyTerminal(dto) => return Ok(dto),
+                GracefulStopStart::Active {
+                    deadline,
+                    pending_reconciliation,
+                    sigterm_rx,
+                    done_rx,
+                } => (deadline, pending_reconciliation, sigterm_rx, done_rx),
+            };
 
         if deadline.is_none() && !pending_reconciliation {
             let wait_limit = tokio::time::Instant::now() + self.inner.stop_grace_timeout;
@@ -1618,10 +1733,8 @@ impl ServiceSupervisor {
                     .await;
         }
 
-        let mut record = run_lock.lock().await;
-        if record.state.is_active() {
-            refresh_escaped_warning(&mut record, &self.inner.proc_root());
-        }
+        refresh_escaped_warning_unlocked(&run_lock, self.inner.proc_root()).await;
+        let record = run_lock.lock().await;
         Ok(record.to_dto())
     }
 
@@ -1669,7 +1782,13 @@ impl ServiceSupervisor {
             .unwrap()
             .contains_pair(&target.run_id, &target.service_id);
 
-        let maybe_run_lock = self.inner.runs.lock().await.get(&target.run_id).cloned();
+        let maybe_run_lock = self
+            .inner
+            .runs
+            .lock()
+            .await
+            .get(&target.run_id)
+            .map(|entry| Arc::clone(&entry.record));
         if let Some(run_lock) = maybe_run_lock {
             let (mut done_rx, sigkill_sent) = {
                 let mut record = run_lock.lock().await;
@@ -1712,12 +1831,6 @@ impl ServiceSupervisor {
                             .lock()
                             .unwrap()
                             .remove_pair(&target.run_id, &target.service_id);
-                        let _ =
-                            sqlx::query("UPDATE service_runs SET outcome_reason = ? WHERE id = ?")
-                                .bind("sigkill_sent_cleanup_pending")
-                                .bind(&record.run_id)
-                                .execute(&self.inner.pool)
-                                .await;
                         (record.done_rx.clone(), true)
                     }
                     Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
@@ -1737,13 +1850,22 @@ impl ServiceSupervisor {
                 }
             };
 
+            if sigkill_sent {
+                let _ = sqlx::query(
+                    "UPDATE service_runs
+                     SET outcome_reason = ?
+                     WHERE id = ? AND state = 'stopping'",
+                )
+                .bind("sigkill_sent_cleanup_pending")
+                .bind(&target.run_id)
+                .execute(&self.inner.pool)
+                .await;
+            }
+
             let _ =
                 tokio::time::timeout(FORCE_STOP_WAIT_TIMEOUT, done_rx.wait_for(|&done| done)).await;
-            let mut record = run_lock.lock().await;
-            if record.state.is_active() {
-                refresh_escaped_warning(&mut record, &self.inner.proc_root());
-            }
-            let dto = record.to_dto();
+            refresh_escaped_warning_unlocked(&run_lock, self.inner.proc_root()).await;
+            let dto = run_lock.lock().await.to_dto();
             return if sigkill_sent {
                 if dto.state.is_active() {
                     Ok(ForceStopResult::SignalSent { run: dto })
@@ -1867,7 +1989,7 @@ impl ServiceSupervisor {
             let runs = self.inner.runs.lock().await;
             let locks: Vec<(String, Arc<AsyncMutex<RunRecord>>)> = runs
                 .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .map(|(k, v)| (k.clone(), Arc::clone(&v.record)))
                 .collect();
             drop(runs);
             let mut map = HashMap::with_capacity(locks.len());
@@ -1934,30 +2056,25 @@ impl ServiceSupervisor {
     pub async fn stop_all_on_shutdown(&self) -> bool {
         let active_locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
             let runs = self.inner.runs.lock().await;
-            runs.values().cloned().collect()
+            runs.values()
+                .map(|entry| Arc::clone(&entry.record))
+                .collect()
         };
         if active_locks.is_empty() {
-            self.inner.logs.clear_all();
+            self.flush_terminal_runs().await;
+            self.clear_ephemeral_shutdown_state();
             return true;
         }
 
         let mut waiters = Vec::with_capacity(active_locks.len());
         let mut max_deadline: Option<tokio::time::Instant> = None;
-        let mut all_signaled = true;
         for run_lock in &active_locks {
-            let mut record = run_lock.lock().await;
-            if record.state.is_active() {
-                if self
-                    .begin_graceful_stop_for_shutdown(&mut record)
-                    .await
-                    .is_err()
-                {
-                    all_signaled = false;
-                }
-                if let Some(deadline) = record.graceful_stop_deadline {
+            if let Some((deadline, done_rx)) = self.begin_graceful_stop_for_shutdown(run_lock).await
+            {
+                if let Some(deadline) = deadline {
                     max_deadline = Some(max_deadline.map_or(deadline, |cur| cur.max(deadline)));
                 }
-                waiters.push(record.done_rx.clone());
+                waiters.push(done_rx);
             }
         }
 
@@ -1977,38 +2094,38 @@ impl ServiceSupervisor {
             }
         }
 
-        let mut all_finished = all_signaled;
+        let mut all_finished = true;
         for run_lock in active_locks {
-            let mut record = run_lock.lock().await;
+            refresh_escaped_warning_unlocked(&run_lock, self.inner.proc_root()).await;
+            let record = run_lock.lock().await;
             if record.state.is_active() {
-                refresh_escaped_warning(&mut record, &self.inner.proc_root());
                 all_finished = false;
             }
         }
         if self.has_active_runs() {
             all_finished = false;
         }
+        self.flush_terminal_runs().await;
         if all_finished {
-            self.inner.logs.clear_all();
+            self.clear_ephemeral_shutdown_state();
         }
         all_finished
     }
 
     pub async fn leave_running_on_exit(&self) -> Result<(), SupervisorError> {
         let mut runs = self.inner.runs.lock().await;
-        let entries: Vec<(String, Arc<AsyncMutex<RunRecord>>)> = runs
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(v)))
-            .collect();
-        if entries.is_empty() {
-            self.inner.logs.clear_all();
+        let run_ids: Vec<String> = runs.keys().cloned().collect();
+        if run_ids.is_empty() {
+            drop(runs);
+            self.flush_terminal_runs().await;
+            self.clear_ephemeral_shutdown_state();
             return Ok(());
         }
 
         let mut tx = self.inner.pool.begin().await?;
         let mut ended_timestamps: HashMap<String, Option<String>> =
-            HashMap::with_capacity(entries.len());
-        for (run_id, _) in &entries {
+            HashMap::with_capacity(run_ids.len());
+        for run_id in &run_ids {
             let ended_at: Option<String> = sqlx::query_scalar(
                 "UPDATE service_runs
                  SET state = 'unknown',
@@ -2025,32 +2142,49 @@ impl ServiceSupervisor {
         tx.commit().await?;
 
         // Only relinquish in-memory ownership and close pidfds after SQLite commits `unknown`.
-        let drained: Vec<_> = runs.drain().collect();
+        let drained: Vec<(String, ActiveRunEntry)> = runs.drain().collect();
         self.inner.active_run_count.store(0, Ordering::SeqCst);
         drop(runs);
 
-        for (run_id, run_lock) in drained {
-            let mut record = run_lock.lock().await;
+        for (run_id, entry) in drained {
+            let mut record = entry.record.lock().await;
             if !record.state.is_active() {
                 continue;
             }
-            record.state = ServiceRunState::Unknown;
-            record.outcome_reason = Some("left_running_on_exit".to_owned());
+            if let Some(Some(ended_at)) = ended_timestamps.remove(&run_id) {
+                record.state = ServiceRunState::Unknown;
+                record.outcome_reason = Some("left_running_on_exit".to_owned());
+                record.ended_at = Some(ended_at);
+            }
             record.graceful_stop_deadline = None;
             record.cancel_health_probe();
             if let Some(cancel_logs) = record.cancel_log_readers_tx.take() {
                 let _ = cancel_logs.send(true);
             }
             record.cancel_monitor_write.take();
-            if let Some(Some(ended_at)) = ended_timestamps.remove(&run_id) {
-                record.ended_at = Some(ended_at);
-            }
             record.notify_sigterm_progress();
             let _ = record.done_tx.send(true);
         }
-        self.inner.eligible_force_stop_runs.lock().unwrap().clear();
-        self.inner.logs.clear_all();
+        self.flush_terminal_runs().await;
+        self.clear_ephemeral_shutdown_state();
         Ok(())
+    }
+
+    fn clear_ephemeral_shutdown_state(&self) {
+        self.inner.unflushed_terminal_runs.lock().unwrap().clear();
+        self.inner.eligible_force_stop_runs.lock().unwrap().clear();
+        self.inner.escaped_warnings.lock().unwrap().clear();
+        self.inner.logs.clear_all();
+        self.inner
+            .service_locks
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+        self.inner
+            .project_locks
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 
     fn purge_services_internal(&self, service_ids: &HashSet<String>) {
@@ -2194,7 +2328,7 @@ impl ServiceSupervisor {
         run_id: &str,
         run_record: &Arc<AsyncMutex<RunRecord>>,
         pidfd: &Arc<PidFd>,
-        after_release_init: Option<(u32, u64, u32, OwnedFd)>,
+        after_release_init: Option<PostReleaseInit>,
         failure_outcome_reason: &str,
     ) -> watch::Receiver<bool> {
         enum RollbackDbUpdate {
@@ -2203,25 +2337,49 @@ impl ServiceSupervisor {
             None,
         }
 
+        let early_done_rx = {
+            let mut record = run_record.lock().await;
+            if let Some(init) = after_release_init {
+                record.leader_pid = Some(init.leader_pid);
+                record.leader_starttime = Some(init.leader_starttime);
+                record.pidfd = Some(Arc::clone(pidfd));
+                insert_observed_group_pid(
+                    &mut record.observed_group_pids,
+                    (init.leader_pid, init.leader_starttime),
+                );
+                if let Some(shim_st) = init.shim_starttime {
+                    insert_observed_group_pid(
+                        &mut record.observed_group_pids,
+                        (init.shim_pid, shim_st),
+                    );
+                }
+                record.cancel_monitor_write = Some(init.cancel_write);
+            }
+            if !record.state.is_active()
+                || record.force_stopped
+                || record.exited_pending_reconciliation
+            {
+                Some(record.done_rx.clone())
+            } else {
+                record.state = ServiceRunState::Stopping;
+                record.cancel_health_probe();
+                None
+            }
+        };
+        if let Some(done_rx) = early_done_rx {
+            return done_rx;
+        }
+
+        refresh_escaped_warning_unlocked(run_record, self.inner.proc_root()).await;
+
         let (db_update, done_rx) = {
             let mut record = run_record.lock().await;
-            if let Some((leader_pid, leader_starttime, shim_pid, cancel_write)) = after_release_init
-            {
-                record.leader_pid = Some(leader_pid);
-                record.leader_starttime = Some(leader_starttime);
-                record.pidfd = Some(Arc::clone(pidfd));
-                record.observed_group_pids.extend([leader_pid, shim_pid]);
-                record.cancel_monitor_write = Some(cancel_write);
-            }
             if !record.state.is_active()
                 || record.force_stopped
                 || record.exited_pending_reconciliation
             {
                 (RollbackDbUpdate::None, record.done_rx.clone())
             } else {
-                record.state = ServiceRunState::Stopping;
-                record.cancel_health_probe();
-                refresh_escaped_warning(&mut record, &self.inner.proc_root());
                 let sigkill_result = self.send_group_signal(pidfd, libc::SIGKILL);
                 let db_update = match sigkill_result {
                     Ok(()) => {
@@ -2345,65 +2503,117 @@ impl ServiceSupervisor {
         }
     }
 
-    async fn begin_graceful_stop(&self, record: &mut RunRecord) -> Result<(), SupervisorError> {
-        if record.state != ServiceRunState::Stopping {
+    async fn begin_graceful_stop(
+        &self,
+        run_lock: &Arc<AsyncMutex<RunRecord>>,
+    ) -> Result<GracefulStopStart, SupervisorError> {
+        let (run_id, need_db_stopping, has_pidfd) = {
+            let record = run_lock.lock().await;
+            if !record.state.is_active() {
+                return Err(SupervisorError::ServiceNotRunning);
+            }
+            (
+                record.run_id.clone(),
+                record.state != ServiceRunState::Stopping,
+                record.pidfd.is_some(),
+            )
+        };
+
+        if need_db_stopping {
             sqlx::query(
                 "UPDATE service_runs SET state = 'stopping' WHERE id = ? AND state IN ('starting', 'running')",
             )
-            .bind(&record.run_id)
+            .bind(&run_id)
             .execute(&self.inner.pool)
             .await?;
-            record.state = ServiceRunState::Stopping;
         }
-        record.cancel_health_probe();
-        refresh_escaped_warning(record, &self.inner.proc_root());
+        if has_pidfd {
+            refresh_escaped_warning_unlocked(run_lock, self.inner.proc_root()).await;
+        }
 
+        let mut record = run_lock.lock().await;
+        if !record.state.is_active() {
+            if matches!(
+                record.state,
+                ServiceRunState::Exited | ServiceRunState::Failed
+            ) {
+                return Ok(GracefulStopStart::AlreadyTerminal(record.to_dto()));
+            }
+            return Err(SupervisorError::ServiceNotRunning);
+        }
+        record.state = ServiceRunState::Stopping;
+        record.cancel_health_probe();
         if let Some(pidfd) = record.pidfd.clone() {
-            self.apply_sigterm_attempt(record, &pidfd)?;
+            record.pending_stop = false;
+            self.apply_sigterm_attempt(&mut record, &pidfd)?;
         } else {
             record.pending_stop = true;
             record.stop_signal_failed = false;
         }
-        Ok(())
+        Ok(GracefulStopStart::Active {
+            deadline: record.graceful_stop_deadline,
+            pending_reconciliation: record.exited_pending_reconciliation,
+            sigterm_rx: record.sigterm_rx.clone(),
+            done_rx: record.done_rx.clone(),
+        })
     }
 
     async fn begin_graceful_stop_for_shutdown(
         &self,
-        record: &mut RunRecord,
-    ) -> Result<(), SupervisorError> {
-        let mut db_error = None;
-        if record.state != ServiceRunState::Stopping {
-            if let Err(err) = sqlx::query(
+        run_lock: &Arc<AsyncMutex<RunRecord>>,
+    ) -> Option<(Option<tokio::time::Instant>, watch::Receiver<bool>)> {
+        let (run_id, need_db_stopping, has_pidfd) = {
+            let record = run_lock.lock().await;
+            if !record.state.is_active() {
+                return None;
+            }
+            (
+                record.run_id.clone(),
+                record.state != ServiceRunState::Stopping,
+                record.pidfd.is_some(),
+            )
+        };
+
+        if need_db_stopping {
+            let _ = sqlx::query(
                 "UPDATE service_runs SET state = 'stopping' WHERE id = ? AND state IN ('starting', 'running')",
             )
-            .bind(&record.run_id)
+            .bind(&run_id)
             .execute(&self.inner.pool)
-            .await
-            {
-                db_error = Some(SupervisorError::Database(err));
-            }
-            record.state = ServiceRunState::Stopping;
+            .await;
         }
-        record.cancel_health_probe();
-        refresh_escaped_warning(record, &self.inner.proc_root());
+        if has_pidfd {
+            refresh_escaped_warning_unlocked(run_lock, self.inner.proc_root()).await;
+        }
 
+        let mut record = run_lock.lock().await;
+        if !record.state.is_active() {
+            return None;
+        }
+        record.state = ServiceRunState::Stopping;
+        record.cancel_health_probe();
         if let Some(pidfd) = record.pidfd.clone() {
-            self.apply_sigterm_attempt(record, &pidfd)?;
+            record.pending_stop = false;
+            let _ = self.apply_sigterm_attempt(&mut record, &pidfd);
         } else {
             record.pending_stop = true;
             record.stop_signal_failed = false;
         }
-        if let Some(err) = db_error {
-            return Err(err);
-        }
-        Ok(())
+        Some((record.graceful_stop_deadline, record.done_rx.clone()))
     }
 
     async fn lookup_active_or_classify(
         &self,
         run_id: &str,
     ) -> Result<Arc<AsyncMutex<RunRecord>>, SupervisorError> {
-        if let Some(lock) = self.inner.runs.lock().await.get(run_id).cloned() {
+        if let Some(lock) = self
+            .inner
+            .runs
+            .lock()
+            .await
+            .get(run_id)
+            .map(|entry| Arc::clone(&entry.record))
+        {
             return Ok(lock);
         }
         let exists: Option<String> =
@@ -2421,7 +2631,10 @@ impl ServiceSupervisor {
     async fn has_active_run_for_service(&self, service_id: &str) -> bool {
         let locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
             let runs = self.inner.runs.lock().await;
-            runs.values().cloned().collect()
+            runs.values()
+                .filter(|entry| entry.service_id == service_id)
+                .map(|entry| Arc::clone(&entry.record))
+                .collect()
         };
         for lock in locks {
             let record = lock.lock().await;
@@ -2473,7 +2686,7 @@ impl ServiceSupervisor {
                      exit_code = ?,
                      signal = ?,
                      outcome_reason = ?
-                 WHERE id = ?
+                 WHERE id = ? AND state IN ('starting', 'running', 'stopping')
                  RETURNING ended_at",
             )
             .bind(dto.state.as_str())
@@ -2500,7 +2713,7 @@ impl ServiceSupervisor {
              SET state = 'failed',
                  ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  outcome_reason = 'spawn_failed'
-             WHERE id = ?
+             WHERE id = ? AND state IN ('starting', 'running', 'stopping')
              RETURNING ended_at",
         )
         .bind(run_id)
@@ -2578,10 +2791,11 @@ async fn monitor_run(
             let _ = tx.send(true);
         }
     };
-    let pidfd_raw = pidfd.as_raw_fd();
+    let cancel_read = Arc::new(cancel_read);
+    let pidfd_for_poll = Arc::clone(&pidfd);
+    let cancel_for_poll = Arc::clone(&cancel_read);
     let exited = tokio::task::spawn_blocking(move || {
-        let _keep_read = &cancel_read;
-        poll_pidfd_until_exit_or_cancel(pidfd_raw, cancel_read.as_raw_fd())
+        poll_pidfd_until_exit_or_cancel(pidfd_for_poll.as_fd(), cancel_for_poll.as_fd())
     })
     .await
     .unwrap_or(false);
@@ -2593,18 +2807,18 @@ async fn monitor_run(
         return;
     }
 
-    // Scan `/proc` as soon as the leader exits so any `setsid()` descendants parented to
-    // the leader or per-run shim are captured before exiting.
+    // Scan `/proc` off-thread as soon as the leader exits so any `setsid()` descendants parented to
+    // the leader or per-run shim are captured before exiting without blocking Tokio async workers.
     {
-        let mut record = run_record.lock().await;
+        let record = run_record.lock().await;
         if record.state == ServiceRunState::Unknown {
             stop_health_probe();
             let _ = cancel_log_readers_tx.send(true);
             drop(status_read);
             return;
         }
-        refresh_escaped_warning(&mut record, &inner.proc_root());
     }
+    refresh_escaped_warning_unlocked(&run_record, inner.proc_root()).await;
 
     // Retain `held_status_read` until group liveness is verified empty AND bounded post-exit
     // log draining completes so the shim never sees `POLLERR` while outliving group children log.
@@ -2612,7 +2826,7 @@ async fn monitor_run(
         (Some(status_read), true) => tokio::task::spawn_blocking(move || {
             let mut frame = [0u8; STATUS_FRAME_LEN];
             if read_exact_with_timeout(
-                status_read.as_raw_fd(),
+                status_read.as_fd(),
                 &mut frame,
                 DEFAULT_LEADER_STATUS_TIMEOUT,
             )
@@ -2634,7 +2848,63 @@ async fn monitor_run(
     };
 
     loop {
-        let liveness = {
+        let mut observed_snapshot = {
+            let record = run_record.lock().await;
+            if record.state == ServiceRunState::Unknown || record.cancel_monitor_write.is_none() {
+                stop_health_probe();
+                let _ = cancel_log_readers_tx.send(true);
+                drop(held_status_read);
+                return;
+            }
+            record.observed_group_pids.clone()
+        };
+
+        #[cfg(test)]
+        let override_liveness = *inner.test_liveness_override.lock().unwrap();
+        #[cfg(not(test))]
+        let override_liveness: Option<GroupLiveness> = None;
+
+        let (inspection, next_observed) = if let Some(liveness) = override_liveness {
+            (
+                GroupInspection {
+                    liveness,
+                    live_member: None,
+                    escaped_descendants: Vec::new(),
+                    dead_group_members: 0,
+                },
+                observed_snapshot,
+            )
+        } else {
+            #[cfg(test)]
+            inner.test_proc_group_scans.fetch_add(1, Ordering::SeqCst);
+            let proc_root = inner.proc_root();
+            let pidfd_for_scan = Arc::clone(&pidfd);
+            match tokio::task::spawn_blocking(move || {
+                let inspection = check_process_group_liveness(
+                    &pidfd_for_scan,
+                    &proc_root,
+                    leader_pid,
+                    leader_starttime,
+                    &mut observed_snapshot,
+                );
+                (inspection, observed_snapshot)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => (
+                    GroupInspection {
+                        liveness: GroupLiveness::Uncertain,
+                        live_member: None,
+                        escaped_descendants: Vec::new(),
+                        dead_group_members: 0,
+                    },
+                    HashSet::new(),
+                ),
+            }
+        };
+
+        let (liveness, live_member) = {
             let mut record = run_record.lock().await;
             if record.state == ServiceRunState::Unknown || record.cancel_monitor_write.is_none() {
                 stop_health_probe();
@@ -2642,28 +2912,9 @@ async fn monitor_run(
                 drop(held_status_read);
                 return;
             }
-            #[cfg(test)]
-            let override_liveness = *inner.test_liveness_override.lock().unwrap();
-            #[cfg(not(test))]
-            let override_liveness: Option<GroupLiveness> = None;
-
-            let proc_root = inner.proc_root();
-            let inspection = if let Some(liveness) = override_liveness {
-                GroupInspection {
-                    liveness,
-                    escaped_descendants: Vec::new(),
-                    dead_group_members: 0,
-                }
-            } else {
-                check_process_group_liveness(
-                    &pidfd,
-                    &proc_root,
-                    leader_pid,
-                    leader_starttime,
-                    &mut record.observed_group_pids,
-                )
-            };
-
+            for entry in next_observed {
+                insert_observed_group_pid(&mut record.observed_group_pids, entry);
+            }
             if !inspection.escaped_descendants.is_empty() {
                 record.escaped_descendants_warning = true;
             }
@@ -2674,12 +2925,64 @@ async fn monitor_run(
             {
                 record.outcome_reason = Some("liveness_uncertain".to_owned());
             }
-            inspection.liveness
+            (inspection.liveness, inspection.live_member)
         };
         if liveness == GroupLiveness::VerifiedEmpty {
             break;
         }
-        tokio::time::sleep(GROUP_POLL_INTERVAL).await;
+
+        if liveness == GroupLiveness::HasLiveMembers
+            && let Some((member_pid, member_starttime)) = live_member
+        {
+            enum MemberWait {
+                Exited,
+                Cancelled,
+                RescanNow,
+                FallbackSleep,
+            }
+            let proc_root = inner.proc_root();
+            let cancel_for_member = Arc::clone(&cancel_read);
+            let group_pidfd = Arc::clone(&pidfd);
+            let wait_res = tokio::task::spawn_blocking(move || {
+                if let Ok(member_pidfd) = PidFd::open(member_pid)
+                    && let Ok(Some(stat)) = read_leader_stat(&proc_root, member_pid)
+                    && stat.pgrp == leader_pid
+                    && stat.starttime == member_starttime
+                {
+                    return if poll_pidfd_until_exit_or_cancel(
+                        member_pidfd.as_fd(),
+                        cancel_for_member.as_fd(),
+                    ) {
+                        MemberWait::Exited
+                    } else {
+                        MemberWait::Cancelled
+                    };
+                }
+                if group_pidfd
+                    .send_signal_process_group(0)
+                    .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+                {
+                    MemberWait::RescanNow
+                } else {
+                    MemberWait::FallbackSleep
+                }
+            })
+            .await
+            .unwrap_or(MemberWait::FallbackSleep);
+
+            match wait_res {
+                MemberWait::Exited | MemberWait::RescanNow => continue,
+                MemberWait::Cancelled => {
+                    stop_health_probe();
+                    let _ = cancel_log_readers_tx.send(true);
+                    drop(held_status_read);
+                    return;
+                }
+                MemberWait::FallbackSleep => {}
+            }
+        }
+
+        tokio::time::sleep(GROUP_FALLBACK_POLL_INTERVAL).await;
     }
 
     stop_health_probe();
@@ -2698,67 +3001,76 @@ async fn monitor_run(
     };
     let signal_name = raw_signal.map(format_signal_name);
 
-    let (run_id, done_tx) = {
+    let Some((run_id, final_state, outcome_reason)) = ({
+        let record = run_record.lock().await;
+        if record.state == ServiceRunState::Unknown {
+            None
+        } else {
+            let was_forced = record.force_stopped;
+            let was_gracefully_signaled = record.sigterm_sent;
+            let (final_state, reason) = if matches!(leader_exit, LeaderExit::Missing) {
+                (ServiceRunState::Unknown, "exit_status_unavailable")
+            } else if was_forced {
+                (ServiceRunState::Failed, "force_stopped")
+            } else if was_gracefully_signaled {
+                if exit_code == Some(0) || raw_signal == Some(libc::SIGTERM) {
+                    (ServiceRunState::Exited, "stopped")
+                } else if signal_name.is_some() {
+                    (ServiceRunState::Failed, "unexpected_signal")
+                } else {
+                    (ServiceRunState::Failed, "non_zero_exit")
+                }
+            } else if exit_code == Some(0) {
+                (ServiceRunState::Exited, "exited")
+            } else if signal_name.is_some() {
+                (ServiceRunState::Failed, "signaled")
+            } else {
+                (ServiceRunState::Failed, "non_zero_exit")
+            };
+            Some((record.run_id.clone(), final_state, reason.to_owned()))
+        }
+    }) else {
+        return;
+    };
+
+    let mut persisted_ended_at = None;
+    let mut persisted = false;
+    for attempt in 0..TERMINAL_WRITE_RETRIES {
+        match sqlx::query_scalar(
+            "UPDATE service_runs
+             SET state = ?,
+                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 exit_code = ?,
+                 signal = ?,
+                 outcome_reason = ?
+             WHERE id = ? AND state IN ('starting', 'running', 'stopping')
+             RETURNING ended_at",
+        )
+        .bind(final_state.as_str())
+        .bind(exit_code.map(i64::from))
+        .bind(&signal_name)
+        .bind(&outcome_reason)
+        .bind(&run_id)
+        .fetch_optional(&inner.pool)
+        .await
+        {
+            Ok(ended_at) => {
+                persisted_ended_at = ended_at;
+                persisted = true;
+                break;
+            }
+            Err(_) if attempt + 1 < TERMINAL_WRITE_RETRIES => {
+                tokio::time::sleep(TERMINAL_WRITE_RETRY_DELAY).await;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let done_tx = {
         let mut record = run_record.lock().await;
         if record.state == ServiceRunState::Unknown {
             return;
         }
-        let was_forced = record.force_stopped;
-        let was_gracefully_signaled = record.sigterm_sent;
-        let (final_state, outcome_reason) = if matches!(leader_exit, LeaderExit::Missing) {
-            (ServiceRunState::Unknown, "exit_status_unavailable")
-        } else if was_forced {
-            (ServiceRunState::Failed, "force_stopped")
-        } else if was_gracefully_signaled {
-            if exit_code == Some(0) || raw_signal == Some(libc::SIGTERM) {
-                (ServiceRunState::Exited, "stopped")
-            } else if signal_name.is_some() {
-                (ServiceRunState::Failed, "unexpected_signal")
-            } else {
-                (ServiceRunState::Failed, "non_zero_exit")
-            }
-        } else if exit_code == Some(0) {
-            (ServiceRunState::Exited, "exited")
-        } else if signal_name.is_some() {
-            (ServiceRunState::Failed, "signaled")
-        } else {
-            (ServiceRunState::Failed, "non_zero_exit")
-        };
-        let outcome_reason = outcome_reason.to_owned();
-
-        let mut persisted_ended_at = None;
-        let mut persisted = false;
-        for attempt in 0..TERMINAL_WRITE_RETRIES {
-            match sqlx::query_scalar(
-                "UPDATE service_runs
-                 SET state = ?,
-                     ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                     exit_code = ?,
-                     signal = ?,
-                     outcome_reason = ?
-                 WHERE id = ?
-                 RETURNING ended_at",
-            )
-            .bind(final_state.as_str())
-            .bind(exit_code.map(i64::from))
-            .bind(&signal_name)
-            .bind(&outcome_reason)
-            .bind(&record.run_id)
-            .fetch_optional(&inner.pool)
-            .await
-            {
-                Ok(ended_at) => {
-                    persisted_ended_at = ended_at;
-                    persisted = true;
-                    break;
-                }
-                Err(_) if attempt + 1 < TERMINAL_WRITE_RETRIES => {
-                    tokio::time::sleep(TERMINAL_WRITE_RETRY_DELAY).await;
-                }
-                Err(_) => break,
-            }
-        }
-
         record.state = final_state;
         record.ended_at = Some(persisted_ended_at.unwrap_or_else(utc_now_rfc3339));
         record.exit_code = exit_code;
@@ -2787,7 +3099,7 @@ async fn monitor_run(
         }
         inner.logs.mark_terminal(&record.run_id);
         record.notify_sigterm_progress();
-        (record.run_id.clone(), record.done_tx.clone())
+        record.done_tx.clone()
     };
 
     #[cfg(test)]
@@ -2826,9 +3138,12 @@ fn default_shim_executable() -> PathBuf {
             let source = format!(
                 "#[allow(dead_code)]\n#[path = {:?}]\nmod shim;\n\
                  fn main() -> std::process::ExitCode {{\n\
-                     if let Some(req) = shim::parse_shim_request(std::env::args_os()) {{\n\
-                         let closed = shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD);\n\
-                         return shim::run_shim(req, closed);\n\
+                     if shim::is_shim_request(std::env::args_os()) {{\n\
+                         let Some(req) = shim::parse_shim_request(std::env::args_os()) else {{\n\
+                             return std::process::ExitCode::FAILURE;\n\
+                         }};\n\
+                         let closed = unsafe {{ shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD) }};\n\
+                         return unsafe {{ shim::run_shim(req, closed) }};\n\
                      }}\n\
                      std::process::ExitCode::FAILURE\n\
                  }}\n",
@@ -2851,18 +3166,37 @@ fn default_shim_executable() -> PathBuf {
         .clone()
 }
 
-fn refresh_escaped_warning(record: &mut RunRecord, proc_root: &Path) {
-    let (Some(leader_pid), Some(leader_starttime)) = (record.leader_pid, record.leader_starttime)
+async fn refresh_escaped_warning_unlocked(
+    run_record: &Arc<AsyncMutex<RunRecord>>,
+    proc_root: PathBuf,
+) {
+    let snapshot = {
+        let record = run_record.lock().await;
+        if !record.state.is_active() {
+            return;
+        }
+        match (record.leader_pid, record.leader_starttime) {
+            (Some(pid), Some(st)) => Some((pid, st, record.observed_group_pids.clone())),
+            _ => None,
+        }
+    };
+    let Some((leader_pid, leader_starttime, mut observed)) = snapshot else {
+        return;
+    };
+    let Ok((next_observed, has_escaped)) = tokio::task::spawn_blocking(move || {
+        let has_escaped = scan_proc_group(&proc_root, leader_pid, leader_starttime, &mut observed)
+            .is_ok_and(|inspection| !inspection.escaped_descendants.is_empty());
+        (observed, has_escaped)
+    })
+    .await
     else {
         return;
     };
-    if let Ok(inspection) = scan_proc_group(
-        proc_root,
-        leader_pid,
-        leader_starttime,
-        &mut record.observed_group_pids,
-    ) && !inspection.escaped_descendants.is_empty()
-    {
+    let mut record = run_record.lock().await;
+    for entry in next_observed {
+        insert_observed_group_pid(&mut record.observed_group_pids, entry);
+    }
+    if has_escaped {
         record.escaped_descendants_warning = true;
     }
 }
@@ -2901,12 +3235,14 @@ fn acquire_profile_lock(app_data_dir: &Path) -> LockOutcome {
         Ok(fd) => fd,
         Err(_) => return LockOutcome::Failed,
     };
-    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+    let file = std::fs::File::from(fd);
+    let Ok(meta) = file.metadata() else {
         return LockOutcome::Failed;
     };
     if validate_file(&meta).is_err() {
         return LockOutcome::Failed;
     }
+    let fd = OwnedFd::from(file);
     match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => LockOutcome::Acquired(fd),
         Err(Errno::WOULDBLOCK) => LockOutcome::HeldByOther,

@@ -19,13 +19,19 @@ use super::{
     LogUnavailableReason, MAX_RUN_LOG_BYTES, ServiceRunState, ServiceSupervisor, SupervisorError,
     TestHold,
     pidfd::{
-        GroupLiveness, PidFd, check_process_group_liveness, group_has_live_members,
-        parse_proc_stat, read_leader_stat, scan_proc_group_with_limit,
+        GroupLiveness, MAX_OBSERVED_GROUP_PIDS, PidFd, check_process_group_liveness,
+        group_has_live_members, insert_observed_group_pid, parse_proc_stat,
+        poll_pidfd_until_exit_or_cancel, read_exact_with_timeout, read_leader_stat,
+        scan_proc_group_with_limit, write_all_with_deadline,
     },
     shim::{
-        CLOSE_RANGE_CLOEXEC_FLAG, MAX_ENV_BYTES, MAX_ENV_VARS, O_CLOEXEC_FLAG, O_NONBLOCK_FLAG,
-        SHIM_FIRST_CLOSED_FD, SHIM_STATUS_FD, SHIM_STDERR_DRAIN_FD, SHIM_STDERR_FD,
-        SHIM_STDOUT_DRAIN_FD, SHIM_STDOUT_FD, decode_env_payload, encode_env_payload,
+        CLOSE_RANGE_CLOEXEC_FLAG, EAGAIN_ERRNO, EINTR_ERRNO, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+        FD_CLOEXEC, MAX_ENV_BYTES, MAX_ENV_VARS, O_CLOEXEC_FLAG, O_NONBLOCK_FLAG, POLLERR_EVENTS,
+        POLLHUP_EVENTS, POLLIN_EVENTS, POLLNVAL_EVENTS, PR_SET_CHILD_SUBREAPER, RawPollFd,
+        RawSigSet, SHIM_FIRST_CLOSED_FD, SHIM_STATUS_FD, SHIM_STDERR_DRAIN_FD, SHIM_STDERR_FD,
+        SHIM_STDOUT_DRAIN_FD, SHIM_STDOUT_FD, SIG_BLOCK_HOW, SIG_SETMASK_HOW, SIGCHLD_NUM,
+        SIGPIPE_NUM, WNOHANG_FLAG, decode_env_payload, encode_env_payload, is_shim_request,
+        parse_shim_request,
     },
 };
 use crate::repositories::{
@@ -362,6 +368,7 @@ fn fixture_binary() -> &'static PathBuf {
             "rustc failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
         bin_path
     })
 }
@@ -1174,9 +1181,10 @@ fn proc_stat_handles_non_utf8_comm_and_incomplete_scans_return_uncertain() {
     let mut member_stat = b"500 (bad".to_vec();
     member_stat.extend_from_slice(b"\xffname) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 1 1");
     fs::write(pid_dir.join("stat"), &member_stat).unwrap();
-    let mut known = HashSet::from([500u32]);
+    let mut known = HashSet::from([(500u32, 100u64)]);
     let found = scan_proc_group_with_limit(proc_dir.path(), 500, 10, &mut known, 64).unwrap();
     assert_eq!(found.liveness, GroupLiveness::HasLiveMembers);
+    assert_eq!(found.live_member, Some((500, 100)));
 
     // Unparseable stat owned by current user -> Uncertain (not VerifiedEmpty).
     fs::write(pid_dir.join("stat"), b"500 (broken").unwrap();
@@ -1687,13 +1695,9 @@ fn sqlite_failures_disable_supervisor_on_startup_and_keep_ownership_on_exit() {
         )
         .await;
         assert!(!ro_supervisor.is_available());
-        assert!(
-            ro_supervisor
-                .issue()
-                .unwrap_or_default()
-                .contains("reconcile previous service runs"),
-            "unexpected issue: {:?}",
-            ro_supervisor.issue()
+        assert_eq!(
+            ro_supervisor.issue(),
+            Some("DevOS could not reconcile previous service runs in storage.")
         );
 
         // 2. Write failure during leave_running_on_exit keeps active run ownership and pidfd alive.
@@ -1929,7 +1933,7 @@ fn pidfd_and_proc_disagreement_is_treated_as_uncertain_and_retains_ownership() {
             .starttime;
         assert!(pidfd.send_signal_process_group(0).is_ok());
 
-        let mut known = HashSet::from([live_pid]);
+        let mut known = HashSet::from([(live_pid, starttime)]);
         let empty_inspection =
             check_process_group_liveness(&pidfd, &empty_proc, live_pid, starttime, &mut known);
         assert_eq!(empty_inspection.liveness, GroupLiveness::Uncertain);
@@ -2487,7 +2491,10 @@ fn zombie_sibling_in_proc_does_not_drop_ownership_of_live_group_child() {
         )
         .unwrap();
 
-        let mut known = HashSet::from([leader_pid, zombie_pid]);
+        let mut known = HashSet::from([
+            (leader_pid, starttime),
+            (zombie_pid, starttime.saturating_add(1)),
+        ]);
         let inspection =
             check_process_group_liveness(&pidfd, &zombie_proc, leader_pid, starttime, &mut known);
         assert_eq!(inspection.liveness, GroupLiveness::Uncertain);
@@ -3458,6 +3465,55 @@ fn shim_and_target_enforce_strict_fd_isolation_and_exclude_lock_and_sqlite_fds()
     );
     assert_eq!(O_CLOEXEC_FLAG, libc::O_CLOEXEC);
     assert_eq!(O_NONBLOCK_FLAG, libc::O_NONBLOCK);
+    assert_eq!(PR_SET_CHILD_SUBREAPER, libc::PR_SET_CHILD_SUBREAPER);
+    assert_eq!(F_GETFD, libc::F_GETFD);
+    assert_eq!(F_SETFD, libc::F_SETFD);
+    assert_eq!(F_GETFL, libc::F_GETFL);
+    assert_eq!(F_SETFL, libc::F_SETFL);
+    assert_eq!(FD_CLOEXEC, libc::FD_CLOEXEC);
+    assert_eq!(SIGPIPE_NUM, libc::SIGPIPE);
+    assert_eq!(SIGCHLD_NUM, libc::SIGCHLD);
+    assert_eq!(SIG_BLOCK_HOW, libc::SIG_BLOCK);
+    assert_eq!(SIG_SETMASK_HOW, libc::SIG_SETMASK);
+    assert_eq!(EINTR_ERRNO, libc::EINTR);
+    assert_eq!(EAGAIN_ERRNO, libc::EAGAIN);
+    assert_eq!(WNOHANG_FLAG, libc::WNOHANG);
+    assert_eq!(POLLIN_EVENTS, libc::POLLIN);
+    assert_eq!(POLLERR_EVENTS, libc::POLLERR);
+    assert_eq!(POLLHUP_EVENTS, libc::POLLHUP);
+    assert_eq!(POLLNVAL_EVENTS, libc::POLLNVAL);
+    const {
+        assert!(std::mem::size_of::<RawSigSet>() <= std::mem::size_of::<libc::sigset_t>());
+        assert!(std::mem::size_of::<RawSigSet>() >= 8);
+    };
+    assert_eq!(
+        std::mem::size_of::<RawSigSet>(),
+        std::mem::size_of::<libc::sigset_t>()
+    );
+    assert_eq!(
+        std::mem::align_of::<RawSigSet>(),
+        std::mem::align_of::<libc::sigset_t>()
+    );
+    assert_eq!(
+        std::mem::size_of::<RawPollFd>(),
+        std::mem::size_of::<libc::pollfd>()
+    );
+    assert_eq!(
+        std::mem::align_of::<RawPollFd>(),
+        std::mem::align_of::<libc::pollfd>()
+    );
+    assert_eq!(
+        std::mem::offset_of!(RawPollFd, fd),
+        std::mem::offset_of!(libc::pollfd, fd)
+    );
+    assert_eq!(
+        std::mem::offset_of!(RawPollFd, events),
+        std::mem::offset_of!(libc::pollfd, events)
+    );
+    assert_eq!(
+        std::mem::offset_of!(RawPollFd, revents),
+        std::mem::offset_of!(libc::pollfd, revents)
+    );
     assert_eq!(SHIM_STDOUT_FD, 8);
     assert_eq!(SHIM_STDERR_FD, 9);
     assert_eq!(SHIM_STDOUT_DRAIN_FD, 10);
@@ -3938,6 +3994,7 @@ fn main() -> ExitCode {
             "rustc failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
         bin_path
     })
 }
@@ -4247,6 +4304,18 @@ fn shim_isolates_startup_environ_and_cwd_from_poison_vars_while_forwarding_allow
                 OsString::from("/nonexistent/poison_locpath"),
             ),
             (
+                OsString::from("NODE_OPTIONS"),
+                OsString::from("--require /nonexistent/poison.js"),
+            ),
+            (
+                OsString::from("BASH_ENV"),
+                OsString::from("/nonexistent/poison_bash_env"),
+            ),
+            (
+                OsString::from("ENV"),
+                OsString::from("/nonexistent/poison_sh_env"),
+            ),
+            (
                 OsString::from("LARGE_ALLOWED_VAR"),
                 OsString::from(large_value),
             ),
@@ -4314,21 +4383,34 @@ fn shim_isolates_startup_environ_and_cwd_from_poison_vars_while_forwarding_allow
         let report = fs::read_to_string(&inspect_out).unwrap();
         assert!(report.contains(&format!("cwd={}", sub_dir.display())));
         assert!(report.contains("extra_fds=1") || report.contains("extra_fds=0"));
-        for expected_var in [
-            "APP_MODE",
-            "GCONV_PATH",
-            "GLIBC_TUNABLES",
-            "HOME",
-            "LARGE_ALLOWED_VAR",
-            "LD_AUDIT",
-            "LD_LIBRARY_PATH",
+        let env_line = report
+            .lines()
+            .find_map(|line| line.strip_prefix("env="))
+            .expect("inspect-env must emit env= line");
+        let passed_vars: HashSet<&str> = env_line.split(',').filter(|s| !s.is_empty()).collect();
+        for expected_var in ["APP_MODE", "HOME", "LARGE_ALLOWED_VAR", "PATH"] {
+            assert!(
+                passed_vars.contains(expected_var),
+                "expected allowed variable {expected_var} in target report: {report}"
+            );
+        }
+        for blocked_var in [
             "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "GLIBC_TUNABLES",
+            "GCONV_PATH",
             "LOCPATH",
-            "PATH",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "DATABASE_URL",
+            "GITHUB_TOKEN",
+            "DEVOS_SECRET",
         ] {
             assert!(
-                report.contains(expected_var),
-                "expected allowed variable {expected_var} in target report: {report}"
+                !passed_vars.contains(blocked_var),
+                "blocked variable {blocked_var} leaked into target report: {report}"
             );
         }
 
@@ -5905,6 +5987,87 @@ fn repro_f02_adding_predev_after_approval_must_block_start_service() {
 }
 
 #[test]
+fn stored_dash_prefixed_manifest_script_is_blocked_at_start_service_without_spawning_runner() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+
+        let marker = fixture.path().join("runner-executed.txt");
+        let bun_path = bin_dir.join("bun");
+        fs::write(
+            &bun_path,
+            format!(
+                "#!/bin/sh\nprintf 'ran:%s:%s' \"$1\" \"$2\" > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bun_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let project_dir = fixture.path().join("monorepo-f01");
+        fs::create_dir_all(project_dir.join("packages/sub")).unwrap();
+        fs::write(
+            project_dir.join("package.json"),
+            r#"{"workspaces":["packages/*"],"scripts":{"--workspaces":"echo safe-root"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join("packages/sub/package.json"),
+            r#"{"name":"sub","scripts":{"run":"echo subpkg"}}"#,
+        )
+        .unwrap();
+
+        let (_, proj) = store
+            .projects()
+            .register(project_dir.clone())
+            .await
+            .unwrap();
+        let proj_id: Uuid =
+            serde_json::from_value(serde_json::to_value(proj).unwrap()["id"].clone()).unwrap();
+
+        let svc_id = Uuid::new_v4();
+        let sha = crate::repositories::services::manifest::hash_script_text("echo safe-root");
+        sqlx::query(
+            "INSERT INTO service_definitions (
+                id, project_id, name, executable, args_json, relative_cwd,
+                manifest_source, manifest_script_name, approved_script_sha256,
+                approved_script_preview, approval_digest, approved_at, created_at, updated_at
+             ) VALUES (
+                ?, ?, 'TamperedWorkspaces', 'bun', '[\"run\",\"--workspaces\"]', '',
+                'package.json', '--workspaces', ?, 'echo safe-root', 'forged',
+                '2026-11-24T00:00:00.000Z', '2026-11-24T00:00:00.000Z', '2026-11-24T00:00:00.000Z'
+             )",
+        )
+        .bind(svc_id.to_string())
+        .bind(proj_id.to_string())
+        .bind(sha)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+
+        let res = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await;
+        assert!(matches!(
+            res,
+            Err(SupervisorError::Service(ServiceError::NotApproved))
+        ));
+        assert!(!marker.exists());
+    });
+}
+
+#[test]
 fn repro_f09_close_check_never_prompts_with_zero_active_runs() {
     block_on(async {
         let fixture = tempdir().unwrap();
@@ -6134,6 +6297,498 @@ fn repro_f10_terminal_db_failure_ended_at_and_purge_side_maps() {
             (true, true, false, false, false, false),
             "terminal.ended_at={:?}, logs_after_delete={logs_after_delete:?}",
             terminal.ended_at
+        );
+    });
+}
+
+#[test]
+fn crash_recovery_overwrites_transient_stopping_reasons_with_app_restarted_and_secondary_skips_ddl()
+{
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+        let (_, service_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("proj-crash-reasons"),
+            &bin_dir,
+            "CrashReasonsSvc",
+            &bin,
+            vec!["exit-0".into()],
+            "",
+        )
+        .await;
+
+        let mut crashed_ids = Vec::new();
+        for (state, reason) in [
+            ("stopping", Some("sigkill_sent_cleanup_pending")),
+            ("stopping", Some("stop_signal_failed")),
+            ("stopping", Some("exited_pending_reconciliation")),
+            ("stopping", Some("post_exec_db_and_signal_failed")),
+            ("running", Some("liveness_uncertain")),
+            ("starting", None),
+        ] {
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO service_runs (id, service_id, state, started_at, outcome_reason)
+                 VALUES (?, ?, ?, '2026-11-24T00:00:00.000Z', ?)",
+            )
+            .bind(&id)
+            .bind(service_id.to_string())
+            .bind(state)
+            .bind(reason)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            crashed_ids.push(id);
+        }
+
+        let left_running_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO service_runs (id, service_id, state, started_at, ended_at, outcome_reason)
+             VALUES (?, ?, 'unknown', '2026-11-24T00:00:00.000Z', '2026-11-24T00:01:00.000Z', 'left_running_on_exit')",
+        )
+        .bind(&left_running_id)
+        .bind(service_id.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let owner_lock = ServiceSupervisor::acquire_profile_lock(&app_data).await;
+        assert!(owner_lock.is_acquired());
+        assert!(!owner_lock.is_held_by_other());
+        let owner =
+            ServiceSupervisor::open_with_profile_lock(owner_lock, store.pool().clone()).await;
+        assert!(owner.is_available());
+
+        let runs = owner.list_runs().await.unwrap().runs;
+        for id in &crashed_ids {
+            let row = runs.iter().find(|r| &r.run_id == id).unwrap();
+            assert_eq!(row.state, ServiceRunState::Unknown);
+            assert_eq!(
+                row.outcome_reason.as_deref(),
+                Some("app_restarted"),
+                "crashed row {id} retained stale transient outcome_reason"
+            );
+            assert!(row.ended_at.is_some());
+        }
+        let left_row = runs.iter().find(|r| r.run_id == left_running_id).unwrap();
+        assert_eq!(left_row.state, ServiceRunState::Unknown);
+        assert_eq!(
+            left_row.outcome_reason.as_deref(),
+            Some("left_running_on_exit")
+        );
+
+        // Secondary instance startup flow: sees HeldByOther, opens secondary pool without DDL, and lists degraded state.
+        let secondary_lock = ServiceSupervisor::acquire_profile_lock(&app_data).await;
+        assert!(!secondary_lock.is_acquired());
+        assert!(secondary_lock.is_held_by_other());
+        let secondary_repo = SettingsRepository::open_secondary(&app_data).await.unwrap();
+        let secondary_sup = ServiceSupervisor::open_with_profile_lock(
+            secondary_lock,
+            secondary_repo.pool().clone(),
+        )
+        .await;
+        assert!(!secondary_sup.is_available());
+        let secondary_list = secondary_sup.list_runs().await.unwrap();
+        assert!(!secondary_list.supervisor_available);
+        assert_eq!(
+            secondary_list.supervisor_issue.as_deref(),
+            Some("Another DevOS instance owns this profile.")
+        );
+        assert_eq!(secondary_list.runs.len(), runs.len());
+    });
+}
+
+#[test]
+fn stop_all_on_shutdown_returns_true_under_transient_stopping_db_error_and_purges_side_maps() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let (_, clean_svc) = setup_project_and_service(
+            &store,
+            &fixture.path().join("proj-shutdown-db-err"),
+            &bin_dir,
+            "CleanShutdownDbErr",
+            &bin,
+            vec!["sleep".into(), "5000".into()],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(300),
+            Probe::Linux,
+        )
+        .await;
+
+        let run = supervisor
+            .start_service_with_env(clean_svc, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let run_uuid = Uuid::parse_str(&run.run_id).unwrap();
+
+        supervisor
+            .inner
+            .escaped_warnings
+            .lock()
+            .unwrap()
+            .insert("stale-run".into(), clean_svc.to_string());
+        supervisor
+            .inner
+            .eligible_force_stop_runs
+            .lock()
+            .unwrap()
+            .insert("stale-run".into(), clean_svc.to_string());
+
+        sqlx::query(
+            "CREATE TRIGGER test_fail_shutdown_stopping
+             BEFORE UPDATE ON service_runs
+             WHEN NEW.state = 'stopping'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated transient stopping write error');
+             END;",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        assert!(
+            supervisor.stop_all_on_shutdown().await,
+            "stop_all_on_shutdown must return true when SIGTERM stops all services despite transient stopping DB error"
+        );
+        assert!(!supervisor.has_active_runs());
+        assert!(supervisor.inner.escaped_warnings.lock().unwrap().is_empty());
+        assert!(
+            supervisor
+                .inner
+                .eligible_force_stop_runs
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            supervisor
+                .inner
+                .unflushed_terminal_runs
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        let logs_after = supervisor
+            .get_run_logs(
+                run_uuid,
+                LogQueryCursor::validate(None, None, None).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logs_after.status, LogBufferStatus::Unavailable);
+
+        sqlx::query("DROP TRIGGER test_fail_shutdown_stopping")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let listed = supervisor.list_runs().await.unwrap().runs;
+        let finished = listed.iter().find(|r| r.run_id == run.run_id).unwrap();
+        assert_eq!(finished.state, ServiceRunState::Exited);
+        assert_eq!(finished.signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(finished.outcome_reason.as_deref(), Some("stopped"));
+    });
+}
+
+#[test]
+fn commit_force_stop_and_monitor_run_never_overwrite_left_running_on_exit_in_sqlite() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+        let marker = fixture.path().join("force-vs-leave.pid");
+
+        let (_, stubborn_svc) = setup_project_and_service(
+            &store,
+            &fixture.path().join("proj-force-vs-leave"),
+            &bin_dir,
+            "ForceVsLeaveSvc",
+            &bin,
+            vec![
+                "ignore-sigterm".into(),
+                marker.to_str().unwrap().to_owned(),
+                "10000".into(),
+            ],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(120),
+            Probe::Linux,
+        )
+        .await;
+
+        let run = supervisor
+            .start_service_with_env(stubborn_svc, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let pid: u32 = wait_for_file(&marker).await.trim().parse().unwrap();
+        let run_uuid = Uuid::parse_str(&run.run_id).unwrap();
+        let timed_out = supervisor.stop_service(run_uuid).await.unwrap();
+        assert!(timed_out.force_stop_available);
+        let target = supervisor.prepare_force_stop(run_uuid).await.unwrap();
+
+        // Simulate the SQLite 1-connection pool race where `leave_running_on_exit` committed
+        // `state = 'unknown', outcome_reason = 'left_running_on_exit'` right before `commit_force_stop`
+        // and `monitor_run` execute their SQLite `UPDATE`s.
+        sqlx::query(
+            "UPDATE service_runs
+             SET state = 'unknown',
+                 ended_at = '2026-11-25T00:00:00.000Z',
+                 outcome_reason = 'left_running_on_exit'
+             WHERE id = ?",
+        )
+        .bind(&run.run_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let _ = supervisor.commit_force_stop(&target).await.unwrap();
+        let _ = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        assert!(!pid_alive(pid));
+
+        let (db_state, db_reason): (String, Option<String>) =
+            sqlx::query_as("SELECT state, outcome_reason FROM service_runs WHERE id = ?")
+                .bind(&run.run_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(db_state, "unknown");
+        assert_eq!(db_reason.as_deref(), Some("left_running_on_exit"));
+    });
+}
+
+#[test]
+fn post_leader_group_child_waits_via_pidfd_without_proc_spin_and_wraparound_never_flags_escaped() {
+    use std::os::fd::AsFd;
+
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("app-data");
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let bin = fixture_binary().to_str().unwrap().to_owned();
+
+        let leader_marker = fixture.path().join("pidfd-wait-leader.pid");
+        let child_marker = fixture.path().join("pidfd-wait-child.pid");
+        let (_, svc_id) = setup_project_and_service(
+            &store,
+            &fixture.path().join("proj-pidfd-wait"),
+            &bin_dir,
+            "PostLeaderPidfdWaitSvc",
+            &bin,
+            vec![
+                "leader-short-group-child-long".into(),
+                leader_marker.to_str().unwrap().to_owned(),
+                child_marker.to_str().unwrap().to_owned(),
+                "60".into(),
+                "700".into(),
+            ],
+            "",
+        )
+        .await;
+
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(200),
+            Probe::Linux,
+        )
+        .await;
+
+        let run = supervisor
+            .start_service_with_env(svc_id, test_exec_env(&bin_dir))
+            .await
+            .unwrap();
+        let leader_pid: u32 = wait_for_file(&leader_marker).await.trim().parse().unwrap();
+        let child_pid: u32 = wait_for_file(&child_marker).await.trim().parse().unwrap();
+
+        let wait_leader_exit = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pid_alive(leader_pid) {
+            assert!(tokio::time::Instant::now() < wait_leader_exit);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(pid_alive(child_pid));
+
+        // Allow initial post-leader `/proc` scan + `PidFd` attach on `child_pid`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let scans_while_parked = supervisor.proc_group_scans_for_test();
+        assert!(scans_while_parked >= 1);
+
+        // Across a 360ms window while `child_pid` remains alive, `monitor_run` must stay parked
+        // in `poll_pidfd_until_exit_or_cancel` with ZERO additional `/proc` scans (vs ~7+ at 20 Hz).
+        tokio::time::sleep(Duration::from_millis(360)).await;
+        assert!(pid_alive(child_pid));
+        assert_eq!(
+            supervisor.proc_group_scans_for_test(),
+            scans_while_parked,
+            "monitor_run must sleep on member PidFd at 0% CPU without polling /proc"
+        );
+
+        let settled = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        assert!(!pid_alive(child_pid));
+        assert_eq!(settled.state, ServiceRunState::Failed);
+        assert_eq!(settled.exit_code, Some(7));
+        assert_eq!(settled.outcome_reason.as_deref(), Some("non_zero_exit"));
+
+        // Synthetic `/proc`: PID wraparound on an exited group child's PID must NEVER trigger false
+        // `escaped_descendants_warning`, while subreaper-adopted `setsid()` children (`shim_starttime < leader_starttime`) ARE detected.
+        let synth_proc = fixture.path().join("synth-wrap-proc");
+        fs::create_dir_all(synth_proc.join("600")).unwrap();
+        fs::create_dir_all(synth_proc.join("601")).unwrap();
+        fs::write(
+            synth_proc.join("600/stat"),
+            b"600 (recycled) S 1 600 600 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5000 1 1",
+        )
+        .unwrap();
+        fs::write(
+            synth_proc.join("601/stat"),
+            b"601 (unrelated-child) S 600 600 600 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5001 1 1",
+        )
+        .unwrap();
+
+        let mut known = HashSet::from([(500u32, 1000u64), (600u32, 1005u64)]);
+        let wrapped_scan =
+            scan_proc_group_with_limit(&synth_proc, 500, 1000, &mut known, 64).unwrap();
+        assert!(
+            wrapped_scan.escaped_descendants.is_empty(),
+            "recycled PID 600 with mismatched starttime must not flag child 601 as escaped"
+        );
+
+        fs::remove_dir_all(synth_proc.join("600")).unwrap();
+        let missing_parent_scan =
+            scan_proc_group_with_limit(&synth_proc, 500, 1000, &mut known, 64).unwrap();
+        assert!(missing_parent_scan.escaped_descendants.is_empty());
+
+        // Subreaper shim 499 (`starttime = 999 < leader_starttime = 1000`) adopting escaped child 601 (`ppid = 499`).
+        fs::create_dir_all(synth_proc.join("499")).unwrap();
+        fs::write(
+            synth_proc.join("499/stat"),
+            b"499 (devos) S 1 499 499 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999 1 1",
+        )
+        .unwrap();
+        fs::write(
+            synth_proc.join("601/stat"),
+            b"601 (escaped) S 499 601 601 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1010 1 1",
+        )
+        .unwrap();
+        insert_observed_group_pid(&mut known, (499, 999));
+        let adopted_scan =
+            scan_proc_group_with_limit(&synth_proc, 500, 1000, &mut known, 64).unwrap();
+        assert_eq!(adopted_scan.escaped_descendants, vec![601]);
+
+        // Bounded `observed_group_pids` cap (`MAX_OBSERVED_GROUP_PIDS == 4096`).
+        for pid in 10_000..(10_000 + MAX_OBSERVED_GROUP_PIDS as u32 + 200) {
+            insert_observed_group_pid(&mut known, (pid, 2000));
+        }
+        assert_eq!(known.len(), MAX_OBSERVED_GROUP_PIDS);
+        assert!(known.contains(&(500, 1000)));
+        assert!(known.contains(&(499, 999)));
+
+        // Direct `BorrowedFd` helper & `RunHealthState` poison recovery & `is_shim_request` checks.
+        let (r_fd, w_fd) = super::cloexec_pipe().unwrap();
+        write_all_with_deadline(
+            w_fd.as_fd(),
+            b"ping",
+            std::time::Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut ping = [0u8; 4];
+        read_exact_with_timeout(r_fd.as_fd(), &mut ping, Duration::from_secs(1)).unwrap();
+        assert_eq!(&ping, b"ping");
+        let self_pidfd = PidFd::open(std::process::id()).unwrap();
+        drop(w_fd);
+        assert!(!poll_pidfd_until_exit_or_cancel(
+            self_pidfd.as_fd(),
+            r_fd.as_fd()
+        ));
+
+        let shim_args = |items: &[&str]| {
+            items
+                .iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(is_shim_request(shim_args(&[
+            "devos",
+            "--devos-service-shim"
+        ])));
+        assert!(parse_shim_request(shim_args(&["devos", "--devos-service-shim"])).is_none());
+        assert!(
+            parse_shim_request(shim_args(&["devos", "--devos-service-shim", "--", ""])).is_none()
+        );
+
+        let poisoned_health = Arc::new(std::sync::Mutex::new(
+            super::health::RunHealthState::new_checking(),
+        ));
+        let poison_ref = Arc::clone(&poisoned_health);
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = poison_ref.lock().unwrap();
+            panic!("simulate poisoned RunHealthState mutex");
+        });
+        assert!(poisoned_health.is_poisoned());
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let (sigterm_tx, sigterm_rx) = tokio::sync::watch::channel(0u64);
+        let rec = super::RunRecord {
+            run_id: Uuid::new_v4().to_string(),
+            service_id: svc_id.to_string(),
+            service_name: "PoisonCheck".into(),
+            project_name: "Proj".into(),
+            state: ServiceRunState::Running,
+            started_at: "2026-11-25T00:00:00.000Z".into(),
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            outcome_reason: None,
+            graceful_stop_deadline: None,
+            escaped_descendants_warning: false,
+            pending_stop: false,
+            sigterm_sent: false,
+            stop_signal_failed: false,
+            force_stopped: false,
+            exited_pending_reconciliation: false,
+            leader_pid: None,
+            leader_starttime: None,
+            pidfd: None,
+            observed_group_pids: HashSet::new(),
+            cancel_monitor_write: None,
+            cancel_log_readers_tx: None,
+            health: Some(poisoned_health),
+            cancel_health_probe_tx: None,
+            sigterm_tx,
+            sigterm_rx,
+            done_tx,
+            done_rx,
+        };
+        let dto = rec.to_dto();
+        assert_eq!(
+            dto.health.map(|h| h.status),
+            Some(super::ServiceHealthStatus::Checking)
         );
     });
 }

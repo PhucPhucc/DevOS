@@ -1,4 +1,4 @@
-pub(crate) mod storage_path;
+pub mod storage_path;
 
 #[cfg(test)]
 mod tests;
@@ -48,6 +48,36 @@ pub enum SettingsError {
     InvalidValue(#[from] serde_json::Error),
 }
 
+impl SettingsError {
+    /// Returns a path-free, secret-free diagnostic summary suitable for stderr startup logs.
+    pub fn startup_diagnostic(&self) -> String {
+        match self {
+            Self::ResolvePath(_) => "ResolvePath".to_owned(),
+            Self::StoragePath(error) => format!("StoragePath({:?})", error.kind()),
+            Self::FilesystemTask(_) => "FilesystemTask".to_owned(),
+            Self::Database(sqlx::Error::PoolTimedOut) => "Database(pool_timed_out)".to_owned(),
+            Self::Database(sqlx::Error::Database(error)) => format!(
+                "Database(sqlite_code={})",
+                error.code().as_deref().unwrap_or("unknown")
+            ),
+            Self::Database(sqlx::Error::Io(error)) => format!("Database(io={:?})", error.kind()),
+            Self::Database(_) => "Database(other)".to_owned(),
+            Self::Migration(MigrateError::VersionMissing(version)) => {
+                format!("Migration(version_missing={version})")
+            }
+            Self::Migration(MigrateError::VersionMismatch(version)) => {
+                format!("Migration(version_mismatch={version})")
+            }
+            Self::Migration(MigrateError::Dirty(version)) => {
+                format!("Migration(dirty={version})")
+            }
+            Self::Migration(MigrateError::Execute(_)) => "Migration(execute)".to_owned(),
+            Self::Migration(_) => "Migration(other)".to_owned(),
+            Self::InvalidValue(_) => "InvalidValue".to_owned(),
+        }
+    }
+}
+
 pub struct SettingsRepository {
     pool: SqlitePool,
 }
@@ -69,10 +99,57 @@ impl SettingsRepository {
         Self::open_with_migrator(app_data_dir, &MIGRATIONS).await
     }
 
-    async fn open_with_migrator(
-        app_data_dir: &Path,
-        migrator: &Migrator,
-    ) -> Result<Self, SettingsError> {
+    pub async fn open_secondary(app_data_dir: &Path) -> Result<Self, SettingsError> {
+        let pool = Self::connect_pool(app_data_dir).await?;
+        let expected_version = MIGRATIONS.migrations.last().map_or(0, |m| m.version);
+
+        for attempt in 0..40 {
+            let check: Result<(i64, i64), sqlx::Error> = sqlx::query_as(
+                "SELECT COALESCE(MAX(version), 0),
+                        COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0)
+                 FROM _sqlx_migrations",
+            )
+            .fetch_one(&pool)
+            .await;
+
+            match check {
+                Ok((_, dirty)) if dirty > 0 => {
+                    pool.close().await;
+                    return Err(SettingsError::StoragePath(std::io::Error::other(
+                        "settings schema has an incomplete migration",
+                    )));
+                }
+                Ok((version, _)) if version >= expected_version => {
+                    return Ok(Self { pool });
+                }
+                Ok(_) if attempt + 1 < 40 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(sqlx::Error::Database(ref db_err))
+                    if db_err.message().contains("no such table") && attempt + 1 < 40 =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(_) => {
+                    pool.close().await;
+                    return Err(SettingsError::StoragePath(std::io::Error::other(
+                        "settings schema is not migrated yet",
+                    )));
+                }
+                Err(error) => {
+                    pool.close().await;
+                    return Err(SettingsError::Database(error));
+                }
+            }
+        }
+
+        pool.close().await;
+        Err(SettingsError::StoragePath(std::io::Error::other(
+            "settings schema is not migrated yet",
+        )))
+    }
+
+    async fn connect_pool(app_data_dir: &Path) -> Result<SqlitePool, SettingsError> {
         let app_data_dir = app_data_dir.to_owned();
         let database = tauri::async_runtime::spawn_blocking(move || {
             storage_path::prepare_database(&app_data_dir)
@@ -90,6 +167,15 @@ impl SettingsRepository {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect_with(options)
             .await?;
+
+        Ok(pool)
+    }
+
+    async fn open_with_migrator(
+        app_data_dir: &Path,
+        migrator: &Migrator,
+    ) -> Result<Self, SettingsError> {
+        let pool = Self::connect_pool(app_data_dir).await?;
 
         if let Err(error) = migrator.run(&pool).await {
             pool.close().await;

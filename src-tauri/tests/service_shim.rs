@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -164,6 +164,7 @@ fn compile_rust_bin(dir: &Path, name: &str, source: &str) -> PathBuf {
         .status()
         .unwrap();
     assert!(status.success(), "failed to compile {name}");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
 
@@ -639,4 +640,234 @@ fn killing_real_shim_after_exec_retains_pidfd_supervision_and_records_unknown() 
         .status()
         .unwrap();
     assert!(status.success(), "killed shim subprocess helper failed");
+}
+
+#[test]
+fn malformed_cli_flags_and_closed_stdio_descriptors_fail_closed_without_launching_gui_or_target() {
+    use std::{
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    };
+
+    use devos::services::shim::{
+        SHIM_CWD_FD, SHIM_ENV_FD, SHIM_FIRST_CLOSED_FD, SHIM_GATE_FD, SHIM_PID_FD, SHIM_STATUS_FD,
+        SHIM_STDERR_DRAIN_FD, SHIM_STDERR_FD, SHIM_STDOUT_DRAIN_FD, SHIM_STDOUT_FD,
+        encode_env_payload,
+    };
+
+    let devos_bin = PathBuf::from(env!("CARGO_BIN_EXE_devos"));
+
+    // 1. Malformed `--devos-service-shim` and `--devos-git-status-worker` invocations must fail
+    //    immediately with `ExitCode::FAILURE` instead of falling through to launching Tauri GUI.
+    for bad_args in [
+        &["--devos-service-shim"] as &[&str],
+        &["--devos-service-shim", "missing-separator"],
+        &["--devos-service-shim", "--"],
+        &["--devos-service-shim", "--", ""],
+        &["--devos-git-status-worker", "--unexpected-extra"],
+    ] {
+        let mut child = Command::new(&devos_bin)
+            .args(bad_args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("malformed invocation {bad_args:?} hung instead of failing closed");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(
+            !status.success(),
+            "malformed invocation {bad_args:?} unexpectedly succeeded: {status:?}"
+        );
+    }
+
+    // 2. Invoking `run_shim` with any of descriptors `0`, `1`, or `2` closed must reject at
+    //    `run_shim` entry (`ExitCode::from(113)`) before `pipe2`/`fork`/`execve`. Because Rust's
+    //    pre-`main` runtime (`sanitize_standard_fds`) opens `/dev/null` on closed `0..=2` during
+    //    `execve`, a dedicated single-threaded wrapper closes the target stdio fd inside `fn main()`
+    //    immediately before calling `shim::run_shim`.
+    let temp = tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let cwd_dir = temp.path().join("cwd");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cwd_dir).unwrap();
+
+    let marker_writer_src = r#"
+use std::{env, fs, process::ExitCode};
+fn main() -> ExitCode {
+    let marker = env::args().nth(1).unwrap();
+    fs::write(marker, "ran").unwrap();
+    ExitCode::SUCCESS
+}
+"#;
+    let marker_bin = compile_rust_bin(&bin_dir, "shim_closed_stdio_target", marker_writer_src);
+
+    let shim_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services/shim.rs");
+    let wrapper_src = format!(
+        "#[allow(dead_code)]\n#[path = {:?}]\nmod shim;\n\
+         unsafe extern \"C\" {{ fn close(fd: i32) -> i32; }}\n\
+         fn main() -> std::process::ExitCode {{\n\
+             let mut raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();\n\
+             let close_fd: i32 = raw_args.remove(1).to_str().unwrap().parse().unwrap();\n\
+             let req = shim::parse_shim_request(raw_args.into_iter()).unwrap();\n\
+             let closed = unsafe {{ shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD) }};\n\
+             unsafe {{ let _ = close(close_fd); }}\n\
+             unsafe {{ shim::run_shim(req, closed) }}\n\
+         }}\n",
+        shim_rs
+    );
+    let wrapper_rs_path = bin_dir.join("closed_stdio_shim_wrapper.rs");
+    let wrapper_bin = bin_dir.join("closed_stdio_shim_wrapper");
+    fs::write(&wrapper_rs_path, wrapper_src).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compile_status = Command::new(rustc)
+        .args(["--edition=2024", "-O"])
+        .arg(&wrapper_rs_path)
+        .arg("-o")
+        .arg(&wrapper_bin)
+        .status()
+        .unwrap();
+    assert!(compile_status.success());
+
+    let env_payload =
+        encode_env_payload(&[(OsString::from("PATH"), OsString::from("/usr/bin"))]).unwrap();
+
+    let make_pipe = || -> (OwnedFd, OwnedFd) {
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    };
+
+    for closed_stdio_fd in [0, 1, 2] {
+        let marker_file = temp
+            .path()
+            .join(format!("closed-fd-{closed_stdio_fd}.marker"));
+        let (_pid_read, pid_write) = make_pipe();
+        let (gate_read, gate_write) = make_pipe();
+        let (status_read, status_write) = make_pipe();
+        let (env_read, env_write) = make_pipe();
+        let (stdout_read, stdout_write) = make_pipe();
+        let (stderr_read, stderr_write) = make_pipe();
+        let stdout_drain = stdout_read.try_clone().unwrap();
+        let stderr_drain = stderr_read.try_clone().unwrap();
+        let cwd_file = File::open(&cwd_dir).unwrap();
+
+        File::from(env_write).write_all(&env_payload).unwrap();
+
+        let pid_w = pid_write.as_raw_fd();
+        let gate_r = gate_read.as_raw_fd();
+        let status_w = status_write.as_raw_fd();
+        let cwd_r = cwd_file.as_raw_fd();
+        let env_r = env_read.as_raw_fd();
+        let out_w = stdout_write.as_raw_fd();
+        let err_w = stderr_write.as_raw_fd();
+        let out_d = stdout_drain.as_raw_fd();
+        let err_d = stderr_drain.as_raw_fd();
+
+        let fd_arg = closed_stdio_fd.to_string();
+        let mut cmd = Command::new(&wrapper_bin);
+        cmd.args([
+            fd_arg.as_str(),
+            "--devos-service-shim",
+            "--",
+            marker_bin.to_str().unwrap(),
+            marker_file.to_str().unwrap(),
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        unsafe {
+            cmd.pre_exec(move || {
+                let min_fd = SHIM_FIRST_CLOSED_FD as libc::c_int;
+                let pairs = [
+                    (pid_w, SHIM_PID_FD),
+                    (gate_r, SHIM_GATE_FD),
+                    (status_w, SHIM_STATUS_FD),
+                    (cwd_r, SHIM_CWD_FD),
+                    (env_r, SHIM_ENV_FD),
+                    (out_w, SHIM_STDOUT_FD),
+                    (err_w, SHIM_STDERR_FD),
+                    (out_d, SHIM_STDOUT_DRAIN_FD),
+                    (err_d, SHIM_STDERR_DRAIN_FD),
+                ];
+                let mut staged = [0 as libc::c_int; 9];
+                for (i, &(src, _)) in pairs.iter().enumerate() {
+                    let duped = libc::fcntl(src, libc::F_DUPFD_CLOEXEC, min_fd);
+                    if duped < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    staged[i] = duped;
+                }
+                for (&duped, &(_, dst)) in staged.iter().zip(pairs.iter()) {
+                    if libc::dup2(duped, dst) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if libc::close_range(
+                    SHIM_FIRST_CLOSED_FD,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().unwrap();
+        drop(pid_write);
+        drop(gate_read);
+        drop(gate_write);
+        drop(status_write);
+        drop(cwd_file);
+        drop(env_read);
+        drop(stdout_write);
+        drop(stderr_write);
+        drop(stdout_drain);
+        drop(stderr_drain);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("closed-stdio shim wrapper for fd {closed_stdio_fd} timed out");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert_eq!(
+            status.code(),
+            Some(113),
+            "shim with closed stdio fd {closed_stdio_fd} must exit 113, got {status:?}"
+        );
+        assert!(
+            !marker_file.exists(),
+            "target must never execute when stdio fd {closed_stdio_fd} is closed"
+        );
+        let mut status_bytes = Vec::new();
+        File::from(status_read)
+            .read_to_end(&mut status_bytes)
+            .unwrap();
+        assert!(
+            status_bytes.is_empty(),
+            "shim with closed stdio fd {closed_stdio_fd} must not emit status frames"
+        );
+    }
 }

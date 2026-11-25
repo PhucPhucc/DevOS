@@ -72,7 +72,7 @@ export type SubsystemKey = 'swap' | 'loadAverage' | 'storage' | 'diskIo' | 'netw
 
 export type ResolvedSubsystem<K extends SubsystemKey> = {
   last: MonitorData[K];
-  latest: NonNullable<MonitorData['snapshot']>[K];
+  latest: NonNullable<MonitorData['snapshot']>[K] | undefined;
   sampledAt: string | undefined;
   stale: boolean;
   initializing: boolean;

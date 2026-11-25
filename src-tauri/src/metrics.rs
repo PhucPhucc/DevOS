@@ -21,13 +21,16 @@ use tokio::sync::{Semaphore, watch};
 use self::{
     procfs::{CpuCounters, LoadAverageSample, MAX_SAFE_INTEGER, Procfs, ProcfsSample, SwapBytes},
     storage::{Storage, StorageProbe},
-    sysfs::{DiskDeviceCounters, DiskIoSample, NetIfaceCounters, NetworkSample, Thermals},
+    sysfs::{
+        DiskDeviceCounters, DiskIoSample, NetIfaceCounters, NetworkSample, ThermalProbe, Thermals,
+    },
 };
 
 const COALESCE_FOR: Duration = Duration::from_secs(1);
 const BASELINE_MAX_AGE: Duration = Duration::from_secs(12);
 const COMMAND_DEADLINE: Duration = Duration::from_millis(500);
 const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const THERMALS_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -179,6 +182,7 @@ pub(crate) enum SampleError {
 pub(crate) struct Metrics {
     state: Arc<Mutex<SamplingState>>,
     storage_gate: Arc<Semaphore>,
+    thermals_gate: Arc<Semaphore>,
     hidden: Arc<AtomicBool>,
     visibility_generation: Arc<AtomicU64>,
 }
@@ -188,6 +192,7 @@ impl Default for Metrics {
         Self {
             state: Arc::new(Mutex::new(SamplingState::default())),
             storage_gate: Arc::new(Semaphore::new(1)),
+            thermals_gate: Arc::new(Semaphore::new(1)),
             hidden: Arc::new(AtomicBool::new(false)),
             visibility_generation: Arc::new(AtomicU64::new(0)),
         }
@@ -230,8 +235,9 @@ impl Metrics {
         requested_at: Instant,
         procfs: Procfs,
     ) -> Result<SystemSnapshot, SampleError> {
-        let (fast_reader, storage_probe) = procfs.into_parts();
+        let (fast_reader, storage_probe, thermal_probe) = procfs.into_parts();
         let storage_gate = Arc::clone(&self.storage_gate);
+        let thermals_gate = Arc::clone(&self.thermals_gate);
         self.run_sample(requested_at, move |paused| async move {
             let fast_paused = paused.clone();
             let fast_job = async_runtime::spawn_blocking(move || {
@@ -248,9 +254,21 @@ impl Metrics {
                     .map_err(|_| SampleError::Internal)?;
                 Ok((fast, now, sampled_at))
             });
-            let storage = sample_storage(storage_gate, storage_probe, paused).await;
+            let storage_job = async_runtime::spawn(sample_storage(
+                storage_gate,
+                storage_probe,
+                Arc::clone(&paused),
+            ));
+            let thermals_job =
+                async_runtime::spawn(sample_thermals(thermals_gate, thermal_probe, paused));
+            let storage = storage_job
+                .await
+                .unwrap_or_else(|_| Storage::unavailable(IssueCode::ReadFailed));
+            let thermals = thermals_job
+                .await
+                .unwrap_or_else(|_| Thermals::unavailable(IssueCode::ReadFailed));
             let (fast, now, sampled_at) = fast_job.await.map_err(|_| SampleError::Internal)??;
-            Ok((fast.into_sample(storage), now, sampled_at))
+            Ok((fast.into_sample(storage, thermals), now, sampled_at))
         })
         .await
     }
@@ -416,6 +434,30 @@ async fn sample_storage(
     match tokio::time::timeout(STORAGE_PROBE_TIMEOUT, job).await {
         Ok(Ok(storage)) => storage,
         Ok(Err(_)) | Err(_) => Storage::unavailable(IssueCode::ReadFailed),
+    }
+}
+
+async fn sample_thermals(
+    thermals_gate: Arc<Semaphore>,
+    thermal_probe: Arc<dyn ThermalProbe>,
+    paused: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Thermals {
+    if paused() {
+        return Thermals::unavailable(IssueCode::ReadFailed);
+    }
+    let Ok(permit) = thermals_gate.try_acquire_owned() else {
+        return Thermals::unavailable(IssueCode::ReadFailed);
+    };
+    let job = async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        if paused() {
+            return Thermals::unavailable(IssueCode::ReadFailed);
+        }
+        thermal_probe.read_thermals()
+    });
+    match tokio::time::timeout(THERMALS_PROBE_TIMEOUT, job).await {
+        Ok(Ok(thermals)) => thermals,
+        Ok(Err(_)) | Err(_) => Thermals::unavailable(IssueCode::ReadFailed),
     }
 }
 

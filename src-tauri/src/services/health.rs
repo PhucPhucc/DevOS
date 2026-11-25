@@ -337,14 +337,14 @@ impl ObserverLease {
 
     pub fn refresh(&self) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.last_observed_at = Some(tokio::time::Instant::now());
         }
         self.notify.notify_waiters();
     }
 
     pub fn is_observed_now(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = state.last_observed_at else {
             return false;
         };
@@ -353,7 +353,7 @@ impl ObserverLease {
 
     #[cfg(test)]
     pub fn set_lease_duration_for_test(&self, duration: Duration) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.lease_duration = duration;
     }
 
@@ -424,7 +424,7 @@ pub async fn run_health_probe_loop(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let Some(target) = VerifiedHealthTarget::parse(&raw_health_url) else {
-        let mut state = health_state.lock().unwrap();
+        let mut state = health_state.lock().unwrap_or_else(|e| e.into_inner());
         state.record_outcome(
             ProbeOutcome::unhealthy(HealthFailureReason::ConnectionFailed, None, None),
             utc_now_string(),
@@ -455,7 +455,7 @@ pub async fn run_health_probe_loop(
         }
 
         let next_delay = {
-            let mut state = health_state.lock().unwrap();
+            let mut state = health_state.lock().unwrap_or_else(|e| e.into_inner());
             let before_had_healthy = !state.is_unhealthy_without_prior_success();
             state.record_outcome(outcome, utc_now_string());
             match outcome {
@@ -675,11 +675,39 @@ async fn exchange_http11_over_tokio(
     }
 }
 
-struct CancelGioOnDrop(Cancellable);
+struct CancelGioOnDrop {
+    cancellable: Cancellable,
+    disarmed: bool,
+}
+
+impl CancelGioOnDrop {
+    fn new(cancellable: Cancellable) -> Self {
+        Self {
+            cancellable,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
 
 impl Drop for CancelGioOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        if !self.disarmed {
+            self.cancellable.cancel();
+        }
+    }
+}
+
+struct ScopeGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for ScopeGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
     }
 }
 
@@ -688,24 +716,86 @@ async fn probe_https_loopback_gio(
     probe_timeout: Duration,
     connect_timeout: Duration,
 ) -> ProbeOutcome {
+    #[cfg(test)]
+    {
+        probe_https_loopback_gio_for_test(target, probe_timeout, connect_timeout, None)
+            .await
+            .0
+    }
+    #[cfg(not(test))]
+    {
+        let started = Instant::now();
+        let cancellable = Cancellable::new();
+        let mut cancel_guard = CancelGioOnDrop::new(cancellable.clone());
+        let target_cloned = target.clone();
+
+        let blocking = tauri::async_runtime::spawn_blocking(move || {
+            probe_https_loopback_gio_blocking(
+                &target_cloned,
+                started,
+                probe_timeout,
+                connect_timeout,
+                &cancellable,
+            )
+        });
+
+        match tokio::time::timeout(probe_timeout, blocking).await {
+            Ok(Ok(outcome)) => {
+                cancel_guard.disarm();
+                outcome
+            }
+            Ok(Err(_)) => ProbeOutcome::unhealthy(
+                HealthFailureReason::ConnectionFailed,
+                None,
+                Some(started.elapsed().as_millis() as u64),
+            ),
+            Err(_) => {
+                drop(cancel_guard);
+                ProbeOutcome::unhealthy(
+                    HealthFailureReason::TimedOut,
+                    None,
+                    Some(started.elapsed().as_millis() as u64),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+async fn probe_https_loopback_gio_for_test(
+    target: &VerifiedHealthTarget,
+    probe_timeout: Duration,
+    connect_timeout: Duration,
+    ca_anchor_path: Option<std::path::PathBuf>,
+) -> (ProbeOutcome, gtk::glib::WeakRef<Cancellable>) {
     let started = Instant::now();
     let cancellable = Cancellable::new();
-    let cancel_guard = CancelGioOnDrop(cancellable.clone());
+    let weak_cancellable = cancellable.downgrade();
+    let mut cancel_guard = CancelGioOnDrop::new(cancellable.clone());
     let target_cloned = target.clone();
 
     let blocking = tauri::async_runtime::spawn_blocking(move || {
+        let custom_db = ca_anchor_path.as_deref().map(|path| {
+            gio::TlsFileDatabase::new(path)
+                .expect("test CA PEM must load into gio::TlsFileDatabase")
+        });
+        let tls_db_ref = custom_db
+            .as_ref()
+            .map(|db| db.upcast_ref::<gio::TlsDatabase>());
         probe_https_loopback_gio_blocking(
             &target_cloned,
             started,
             probe_timeout,
             connect_timeout,
             &cancellable,
+            tls_db_ref,
         )
     });
 
-    match tokio::time::timeout(probe_timeout, blocking).await {
+    let outcome = match tokio::time::timeout(probe_timeout, blocking).await {
         Ok(Ok(outcome)) => {
-            std::mem::forget(cancel_guard);
+            cancel_guard.disarm();
+            drop(cancel_guard);
             outcome
         }
         Ok(Err(_)) => ProbeOutcome::unhealthy(
@@ -721,7 +811,40 @@ async fn probe_https_loopback_gio(
                 Some(started.elapsed().as_millis() as u64),
             )
         }
-    }
+    };
+
+    (outcome, weak_cancellable)
+}
+
+fn run_with_attempt_cancellable<T, F>(
+    outer_cancellable: &Cancellable,
+    attempt_budget: Duration,
+    op: F,
+) -> T
+where
+    F: FnOnce(&Cancellable) -> T,
+{
+    let attempt_cancellable = Cancellable::new();
+    let forward_cancel = attempt_cancellable.clone();
+    let handler_id = outer_cancellable.connect_cancelled(move |_| {
+        forward_cancel.cancel();
+    });
+    let _disconnect_guard = ScopeGuard(Some(|| {
+        if let Some(id) = handler_id {
+            outer_cancellable.disconnect_cancelled(id);
+        }
+    }));
+
+    let timer_cancel = attempt_cancellable.clone();
+    let timer_handle = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(attempt_budget).await;
+        timer_cancel.cancel();
+    });
+    let _abort_guard = ScopeGuard(Some(|| {
+        timer_handle.abort();
+    }));
+
+    op(&attempt_cancellable)
 }
 
 fn probe_https_loopback_gio_blocking(
@@ -730,6 +853,7 @@ fn probe_https_loopback_gio_blocking(
     probe_timeout: Duration,
     connect_timeout: Duration,
     outer_cancellable: &Cancellable,
+    #[cfg(test)] tls_database: Option<&gio::TlsDatabase>,
 ) -> ProbeOutcome {
     let mut saw_refused = false;
     let mut saw_timeout = false;
@@ -739,7 +863,8 @@ fn probe_https_loopback_gio_blocking(
             addr.ip().is_loopback(),
             "HTTPS health prober attempted non-loopback socket address"
         );
-        if outer_cancellable.is_cancelled() || started.elapsed() >= probe_timeout {
+        let remaining = probe_timeout.saturating_sub(started.elapsed());
+        if outer_cancellable.is_cancelled() || remaining.is_zero() {
             return ProbeOutcome::unhealthy(
                 HealthFailureReason::TimedOut,
                 None,
@@ -753,17 +878,27 @@ fn probe_https_loopback_gio_blocking(
         let client = SocketClient::new();
         client.set_enable_proxy(false);
         client.set_tls(false);
-        let timeout_secs = if index + 1 < target.addrs.len() {
-            connect_timeout.as_secs().max(1) as u32
+        let attempt_budget = if index + 1 < target.addrs.len() {
+            connect_timeout.min(remaining)
         } else {
-            probe_timeout.as_secs().max(2) as u32
+            remaining
         };
-        client.set_timeout(timeout_secs);
+        let ceiling_secs = attempt_budget
+            .as_secs()
+            .saturating_add(1)
+            .min(u64::from(u32::MAX)) as u32;
+        client.set_timeout(ceiling_secs.max(1));
 
-        let tcp_conn = match gio::prelude::SocketClientExt::connect(
-            &client,
-            &socket_addr,
-            Some(outer_cancellable),
+        let tcp_conn = match run_with_attempt_cancellable(
+            outer_cancellable,
+            attempt_budget,
+            |attempt_cancellable| {
+                gio::prelude::SocketClientExt::connect(
+                    &client,
+                    &socket_addr,
+                    Some(attempt_cancellable),
+                )
+            },
         ) {
             Ok(conn) => conn,
             Err(err) => {
@@ -819,15 +954,17 @@ fn probe_https_loopback_gio_blocking(
         let tls_conn = match tls_conn_res {
             Ok(conn) => conn,
             Err(err) => {
-                let _ = tcp_conn.close(None::<&Cancellable>);
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let _ = tcp_conn.close(Some(outer_cancellable));
                 let reason = classify_gio_tls_error(&err, false);
-                return ProbeOutcome::unhealthy(
-                    reason,
-                    None,
-                    Some(started.elapsed().as_millis() as u64),
-                );
+                return ProbeOutcome::unhealthy(reason, None, Some(latency_ms));
             }
         };
+
+        #[cfg(test)]
+        if let Some(db) = tls_database {
+            tls_conn.set_database(Some(db));
+        }
 
         let cert_rejected = Arc::new(AtomicBool::new(false));
         let cert_rejected_hook = Arc::clone(&cert_rejected);
@@ -838,24 +975,18 @@ fn probe_https_loopback_gio_blocking(
         tls_conn.set_advertised_protocols(["http/1.1"]);
 
         if let Err(err) = tls_conn.handshake(Some(outer_cancellable)) {
-            let _ = tls_conn.close(None::<&Cancellable>);
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let _ = tls_conn.close(Some(outer_cancellable));
             let reason = classify_gio_tls_error(&err, cert_rejected.load(Ordering::SeqCst));
-            return ProbeOutcome::unhealthy(
-                reason,
-                None,
-                Some(started.elapsed().as_millis() as u64),
-            );
+            return ProbeOutcome::unhealthy(reason, None, Some(latency_ms));
         }
 
         let out_stream = tls_conn.output_stream();
         if let Err(err) = out_stream.write_all(&target.request_bytes, Some(outer_cancellable)) {
-            let _ = tls_conn.close(None::<&Cancellable>);
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let _ = tls_conn.close(Some(outer_cancellable));
             let reason = classify_gio_post_handshake_error(&err);
-            return ProbeOutcome::unhealthy(
-                reason,
-                None,
-                Some(started.elapsed().as_millis() as u64),
-            );
+            return ProbeOutcome::unhealthy(reason, None, Some(latency_ms));
         }
         let _ = out_stream.flush(Some(outer_cancellable));
 
@@ -864,8 +995,8 @@ fn probe_https_loopback_gio_blocking(
         let mut scratch = [0u8; 512];
         loop {
             if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
-                let _ = tls_conn.close(None::<&Cancellable>);
                 let latency_ms = started.elapsed().as_millis() as u64;
+                let _ = tls_conn.close(Some(outer_cancellable));
                 return match parse_http_status_line(&buffer[..=newline_pos]) {
                     Some(code) => classify_http_status(code, latency_ms),
                     None => ProbeOutcome::unhealthy(
@@ -876,26 +1007,28 @@ fn probe_https_loopback_gio_blocking(
                 };
             }
             if buffer.len() >= 9 && !has_valid_http1x_prefix(&buffer) {
-                let _ = tls_conn.close(None::<&Cancellable>);
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let _ = tls_conn.close(Some(outer_cancellable));
                 return ProbeOutcome::unhealthy(
                     HealthFailureReason::InvalidHttpResponse,
                     None,
-                    Some(started.elapsed().as_millis() as u64),
+                    Some(latency_ms),
                 );
             }
             if buffer.len() >= MAX_PROBE_RESPONSE_BYTES {
-                let _ = tls_conn.close(None::<&Cancellable>);
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let _ = tls_conn.close(Some(outer_cancellable));
                 return ProbeOutcome::unhealthy(
                     HealthFailureReason::InvalidHttpResponse,
                     None,
-                    Some(started.elapsed().as_millis() as u64),
+                    Some(latency_ms),
                 );
             }
             let max_read = scratch.len().min(MAX_PROBE_RESPONSE_BYTES - buffer.len());
             match in_stream.read(&mut scratch[..max_read], Some(outer_cancellable)) {
                 Ok(0) => {
-                    let _ = tls_conn.close(None::<&Cancellable>);
                     let latency_ms = started.elapsed().as_millis() as u64;
+                    let _ = tls_conn.close(Some(outer_cancellable));
                     return match parse_http_status_line(&buffer) {
                         Some(code) => classify_http_status(code, latency_ms),
                         None => ProbeOutcome::unhealthy(
@@ -907,13 +1040,10 @@ fn probe_https_loopback_gio_blocking(
                 }
                 Ok(n) => buffer.extend_from_slice(&scratch[..n]),
                 Err(err) => {
-                    let _ = tls_conn.close(None::<&Cancellable>);
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let _ = tls_conn.close(Some(outer_cancellable));
                     let reason = classify_gio_post_handshake_error(&err);
-                    return ProbeOutcome::unhealthy(
-                        reason,
-                        None,
-                        Some(started.elapsed().as_millis() as u64),
-                    );
+                    return ProbeOutcome::unhealthy(reason, None, Some(latency_ms));
                 }
             }
         }
@@ -1112,12 +1242,28 @@ mod tests {
                 .contains("Host: localhost\r\n")
         );
 
+        let upper_local = VerifiedHealthTarget::parse("HTTP://LOCALHOST:3000").unwrap();
+        assert_eq!(upper_local.scheme, ProbeScheme::Http);
+        assert_eq!(upper_local.host, TargetHost::Localhost);
+        assert_eq!(upper_local.port, 3000);
+        assert!(
+            std::str::from_utf8(&upper_local.request_bytes)
+                .unwrap()
+                .starts_with("GET / HTTP/1.1\r\nHost: localhost:3000\r\n")
+        );
+
         for rejected in [
             "",
             "http://example.com:8080/health",
             "http://192.168.1.10:8080/health",
             "http://0.0.0.0:8080/health",
             "http://[::]:8080/health",
+            "http://127.0.0.2:3000/health",
+            "http://[::ffff:127.0.0.1]:3000/health",
+            "http://localhost.:3000/health",
+            "http://127.0.0.1:0/health",
+            "http://localhost:0/health",
+            "https://[::1]:0/health",
             "http://user:secret@localhost:8080/health",
             "http://localhost:8080/health#frag",
             "ws://localhost:8080/health",
@@ -1334,9 +1480,9 @@ mod tests {
     #[test]
     fn localhost_falls_back_immediately_from_ipv4_refused_to_ipv6_loopback() {
         tauri::async_runtime::block_on(async {
-            let Ok(v6_listener) = TcpListener::bind("[::1]:0").await else {
-                return;
-            };
+            let v6_listener = TcpListener::bind("[::1]:0")
+                .await
+                .expect("IPv6 loopback [::1]:0 must bind in test environment");
             let port = v6_listener.local_addr().unwrap().port();
             // Ensure IPv4 on that same port is not bound by us (`127.0.0.1:port` will refuse).
             tokio::spawn(async move {
@@ -1364,15 +1510,229 @@ mod tests {
         });
     }
 
+    fn generate_self_signed_pem(dir: &std::path::Path, prefix: &str) -> String {
+        let cert_path = dir.join(format!("{prefix}-cert.pem"));
+        let key_path = dir.join(format!("{prefix}-key.pem"));
+        let output = StdCommand::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .output()
+            .expect("/usr/bin/openssl must be available for TLS tests");
+        assert!(
+            output.status.success(),
+            "openssl self-signed cert generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        format!(
+            "{}\n{}",
+            std::fs::read_to_string(&cert_path).unwrap(),
+            std::fs::read_to_string(&key_path).unwrap()
+        )
+    }
+
+    fn generate_test_ca_and_server_pem(dir: &std::path::Path) -> (std::path::PathBuf, String) {
+        let ca_key = dir.join("ca-key.pem");
+        let ca_cert = dir.join("ca.pem");
+        let srv_key = dir.join("srv-key.pem");
+        let srv_csr = dir.join("srv.csr");
+        let srv_ext = dir.join("srv.ext");
+        let srv_cert = dir.join("srv.pem");
+
+        let ca_out = StdCommand::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=DevOS Test Root CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+            ])
+            .arg(&ca_key)
+            .arg("-out")
+            .arg(&ca_cert)
+            .output()
+            .expect("/usr/bin/openssl must be available for CA generation");
+        assert!(
+            ca_out.status.success(),
+            "openssl CA generation failed: {}",
+            String::from_utf8_lossy(&ca_out.stderr)
+        );
+
+        let csr_out = StdCommand::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+            ])
+            .arg(&srv_key)
+            .arg("-out")
+            .arg(&srv_csr)
+            .output()
+            .expect("/usr/bin/openssl must be available for CSR generation");
+        assert!(
+            csr_out.status.success(),
+            "openssl CSR generation failed: {}",
+            String::from_utf8_lossy(&csr_out.stderr)
+        );
+
+        std::fs::write(
+            &srv_ext,
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature\n\
+             extendedKeyUsage=serverAuth\n\
+             subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n",
+        )
+        .unwrap();
+
+        let sign_out = StdCommand::new("/usr/bin/openssl")
+            .args(["x509", "-req", "-in"])
+            .arg(&srv_csr)
+            .arg("-CA")
+            .arg(&ca_cert)
+            .arg("-CAkey")
+            .arg(&ca_key)
+            .arg("-CAcreateserial")
+            .args(["-days", "2", "-extfile"])
+            .arg(&srv_ext)
+            .arg("-out")
+            .arg(&srv_cert)
+            .output()
+            .expect("/usr/bin/openssl must be available for leaf signing");
+        assert!(
+            sign_out.status.success(),
+            "openssl leaf signing failed: {}",
+            String::from_utf8_lossy(&sign_out.stderr)
+        );
+
+        let combined_server_pem = format!(
+            "{}\n{}",
+            std::fs::read_to_string(&srv_cert).unwrap(),
+            std::fs::read_to_string(&srv_key).unwrap()
+        );
+        (ca_cert, combined_server_pem)
+    }
+
+    fn spawn_gio_tls_server_once<F>(combined_pem: String, handler: F) -> u16
+    where
+        F: FnOnce(TlsServerConnection) + Send + 'static,
+    {
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let server_cert = TlsCertificate::from_pem(&combined_pem)
+                .expect("PEM certificate must parse into gio::TlsCertificate");
+            let listener = SocketListener::new();
+            let bind_addr = InetSocketAddress::new(
+                &InetAddress::from(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                0,
+            );
+            let eff = listener
+                .add_address(
+                    &bind_addr,
+                    gio::SocketType::Stream,
+                    gio::SocketProtocol::Tcp,
+                    None::<&gio::glib::Object>,
+                )
+                .expect("GIO SocketListener must bind 127.0.0.1:0");
+            let port = eff.downcast::<InetSocketAddress>().unwrap().port();
+            port_tx.send(port).unwrap();
+
+            if let Ok((stream, _)) = listener.accept(None::<&Cancellable>) {
+                let tls_srv = TlsServerConnection::new(&stream, Some(&server_cert))
+                    .expect("TlsServerConnection must initialize when TLS is supported");
+                tls_srv.set_advertised_protocols(["http/1.1"]);
+                handler(tls_srv);
+            }
+        });
+
+        port_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TLS test server must report bound port")
+    }
+
     #[test]
     fn https_prober_rejects_plaintext_and_self_signed_tls_certificates() {
         tauri::async_runtime::block_on(async {
-            let prober = LoopbackHttpProber {
-                probe_timeout: Duration::from_millis(900),
-                connect_timeout: Duration::from_millis(450),
-            };
+            // Dedicated unit assertion for `TlsUnavailable` classification regardless of host modules.
+            let unavail_err =
+                gtk::glib::Error::new(gio::TlsError::Unavailable, "TLS support is not available");
+            assert_eq!(
+                classify_gio_tls_error(&unavail_err, false),
+                HealthFailureReason::TlsUnavailable
+            );
 
-            // 1. Plaintext HTTP server probed over `https://` -> TlsError or TlsUnavailable (never Healthy).
+            let probe_timeout = Duration::from_millis(900);
+            let connect_timeout = Duration::from_millis(450);
+
+            if !gio::TlsBackend::default().supports_tls() {
+                // Environment lacks `glib-networking`: explicitly assert `TlsUnavailable` and zero `GCancellable` leak.
+                let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let plain_port = plain_listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    let _ = plain_listener.accept().await;
+                });
+                let target =
+                    VerifiedHealthTarget::parse(&format!("https://127.0.0.1:{plain_port}/"))
+                        .unwrap();
+                let (outcome, weak_cancel) = probe_https_loopback_gio_for_test(
+                    &target,
+                    probe_timeout,
+                    connect_timeout,
+                    None,
+                )
+                .await;
+                assert!(
+                    weak_cancel.upgrade().is_none(),
+                    "GCancellable leaked on TlsUnavailable"
+                );
+                assert!(
+                    matches!(
+                        outcome,
+                        ProbeOutcome::Unhealthy {
+                            failure_reason: HealthFailureReason::TlsUnavailable,
+                            http_status: None,
+                            ..
+                        }
+                    ),
+                    "expected TlsUnavailable when gio::TlsBackend::supports_tls() is false, got {outcome:?}"
+                );
+                return;
+            }
+
+            // `supports_tls()` is true: `TlsUnavailable` must NEVER be accepted below!
+            // 1. Plaintext HTTP server probed over `https://` -> strictly `TlsError` (never `TlsUnavailable` or `Healthy`).
             let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let plain_port = plain_listener.local_addr().unwrap().port();
             tokio::spawn(async move {
@@ -1382,102 +1742,436 @@ mod tests {
             });
             let plain_target =
                 VerifiedHealthTarget::parse(&format!("https://127.0.0.1:{plain_port}/")).unwrap();
-            let plain_outcome = prober.probe(&plain_target).await;
+            let (plain_outcome, plain_weak) = probe_https_loopback_gio_for_test(
+                &plain_target,
+                probe_timeout,
+                connect_timeout,
+                None,
+            )
+            .await;
+            assert!(
+                plain_weak.upgrade().is_none(),
+                "GCancellable leaked on plaintext-over-HTTPS failure"
+            );
             assert!(
                 matches!(
                     plain_outcome,
                     ProbeOutcome::Unhealthy {
-                        failure_reason: HealthFailureReason::TlsError
-                            | HealthFailureReason::TlsUnavailable,
-                        ..
-                    }
-                ),
-                "plaintext server over https must fail TLS, got {plain_outcome:?}"
-            );
-
-            // 2. Real self-signed TLS server on 127.0.0.1:0 -> rejected with TlsUntrusted (or TlsUnavailable).
-            let dir = tempfile::tempdir().unwrap();
-            let cert_path = dir.path().join("cert.pem");
-            let key_path = dir.path().join("key.pem");
-            let cert_gen = StdCommand::new("/usr/bin/openssl")
-                .args([
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=localhost",
-                    "-addext",
-                    "subjectAltName=DNS:localhost,IP:127.0.0.1",
-                    "-keyout",
-                ])
-                .arg(&key_path)
-                .arg("-out")
-                .arg(&cert_path)
-                .output();
-
-            let Ok(output) = cert_gen else {
-                return;
-            };
-            assert!(output.status.success(), "openssl cert generation failed");
-            let combined_pem = format!(
-                "{}\n{}",
-                std::fs::read_to_string(&cert_path).unwrap(),
-                std::fs::read_to_string(&key_path).unwrap()
-            );
-
-            let (port_tx, port_rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let Ok(server_cert) = TlsCertificate::from_pem(&combined_pem) else {
-                    let _ = port_tx.send(None);
-                    return;
-                };
-                let listener = SocketListener::new();
-                let bind_addr = InetSocketAddress::new(
-                    &InetAddress::from(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                    0,
-                );
-                let eff = listener
-                    .add_address(
-                        &bind_addr,
-                        gio::SocketType::Stream,
-                        gio::SocketProtocol::Tcp,
-                        None::<&gtk::glib::Object>,
-                    )
-                    .unwrap();
-                let port = eff.downcast::<InetSocketAddress>().unwrap().port();
-                let _ = port_tx.send(Some(port));
-                if let Ok((stream, _)) = listener.accept(None::<&Cancellable>)
-                    && let Ok(tls_srv) = TlsServerConnection::new(&stream, Some(&server_cert))
-                {
-                    let _ = tls_srv.handshake(None::<&Cancellable>);
-                }
-            });
-
-            let Some(tls_port) = port_rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
-                return;
-            };
-            let tls_target =
-                VerifiedHealthTarget::parse(&format!("https://localhost:{tls_port}/health"))
-                    .unwrap();
-            let tls_outcome = prober.probe(&tls_target).await;
-            assert!(
-                matches!(
-                    tls_outcome,
-                    ProbeOutcome::Unhealthy {
-                        failure_reason: HealthFailureReason::TlsUntrusted
-                            | HealthFailureReason::TlsUnavailable,
+                        failure_reason: HealthFailureReason::TlsError,
                         http_status: None,
                         ..
                     }
                 ),
-                "self-signed TLS certificate must be rejected as TlsUntrusted, got {tls_outcome:?}"
+                "plaintext server over https must fail with strict TlsError, got {plain_outcome:?}"
             );
+
+            // 2. Real self-signed TLS server on 127.0.0.1:0 -> strictly rejected as `TlsUntrusted`!
+            let dir = tempfile::tempdir().unwrap();
+            let self_signed_pem = generate_self_signed_pem(dir.path(), "self");
+            let tls_port = spawn_gio_tls_server_once(self_signed_pem.clone(), |tls_srv| {
+                let _ = tls_srv.handshake(None::<&Cancellable>);
+            });
+            let tls_target =
+                VerifiedHealthTarget::parse(&format!("https://localhost:{tls_port}/health"))
+                    .unwrap();
+            let (tls_outcome, tls_weak) = probe_https_loopback_gio_for_test(
+                &tls_target,
+                probe_timeout,
+                connect_timeout,
+                None,
+            )
+            .await;
+            assert!(
+                tls_weak.upgrade().is_none(),
+                "GCancellable leaked on self-signed TLS rejection"
+            );
+            assert!(
+                matches!(
+                    tls_outcome,
+                    ProbeOutcome::Unhealthy {
+                        failure_reason: HealthFailureReason::TlsUntrusted,
+                        http_status: None,
+                        ..
+                    }
+                ),
+                "self-signed TLS certificate must be strictly rejected as TlsUntrusted, got {tls_outcome:?}"
+            );
+
+            // 3. Full post-handshake HTTPS coverage using an injected test CA (`TlsFileDatabase`):
+            //    `200 OK -> Healthy` (verifying ALPN `http/1.1` & streaming body immediate close),
+            //    `302 -> RedirectBlocked` (0 trap hits), `503 -> HttpStatus`, `>4 KiB -> InvalidHttpResponse`,
+            //    slowloris -> `TimedOut`, and untrusted cert still rejected with `TlsUntrusted`.
+            let (ca_cert_path, server_pem) = generate_test_ca_and_server_pem(dir.path());
+
+            // 3a. Untrusted self-signed cert is STILL rejected as `TlsUntrusted` when custom CA is active.
+            let rogue_port = spawn_gio_tls_server_once(self_signed_pem, |tls_srv| {
+                let _ = tls_srv.handshake(None::<&Cancellable>);
+            });
+            let rogue_target =
+                VerifiedHealthTarget::parse(&format!("https://localhost:{rogue_port}/health"))
+                    .unwrap();
+            let (rogue_outcome, rogue_weak) = probe_https_loopback_gio_for_test(
+                &rogue_target,
+                probe_timeout,
+                connect_timeout,
+                Some(ca_cert_path.clone()),
+            )
+            .await;
+            assert!(rogue_weak.upgrade().is_none());
+            assert!(matches!(
+                rogue_outcome,
+                ProbeOutcome::Unhealthy {
+                    failure_reason: HealthFailureReason::TlsUntrusted,
+                    http_status: None,
+                    ..
+                }
+            ));
+
+            // 3b. Trusted HTTPS `200 OK -> Healthy` with ALPN `http/1.1` and streaming body.
+            let wire_req_slot = Arc::new(StdMutex::new(String::new()));
+            let negotiated_alpn = Arc::new(StdMutex::new(None::<String>));
+            let wire_srv = Arc::clone(&wire_req_slot);
+            let alpn_srv = Arc::clone(&negotiated_alpn);
+            let ok_port = spawn_gio_tls_server_once(server_pem.clone(), move |tls_srv| {
+                tls_srv
+                    .handshake(None::<&Cancellable>)
+                    .expect("CA-signed server handshake must succeed");
+                *alpn_srv.lock().unwrap() = tls_srv.negotiated_protocol().map(|s| s.to_string());
+                let mut req_buf = [0u8; 512];
+                let n = tls_srv
+                    .input_stream()
+                    .read(&mut req_buf, None::<&Cancellable>)
+                    .unwrap();
+                *wire_srv.lock().unwrap() = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                let _ = tls_srv.output_stream().write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nstreaming-body",
+                    None::<&Cancellable>,
+                );
+                let _ = tls_srv.output_stream().flush(None::<&Cancellable>);
+                let _ = tls_srv.close(None::<&Cancellable>);
+            });
+            let ok_target =
+                VerifiedHealthTarget::parse(&format!("https://localhost:{ok_port}/ready?tls=1"))
+                    .unwrap();
+            let (ok_outcome, ok_weak) = probe_https_loopback_gio_for_test(
+                &ok_target,
+                probe_timeout,
+                connect_timeout,
+                Some(ca_cert_path.clone()),
+            )
+            .await;
+            assert!(
+                ok_weak.upgrade().is_none(),
+                "completed HTTPS 200 probe must drop GCancellable cleanly (zero leak)"
+            );
+            assert!(
+                matches!(
+                    ok_outcome,
+                    ProbeOutcome::Healthy {
+                        http_status: 200,
+                        ..
+                    }
+                ),
+                "expected trusted HTTPS 200 Healthy, got {ok_outcome:?}"
+            );
+            assert_eq!(negotiated_alpn.lock().unwrap().as_deref(), Some("http/1.1"));
+            let https_wire_req = wire_req_slot.lock().unwrap().clone();
+            assert!(https_wire_req.starts_with("GET /ready?tls=1 HTTP/1.1\r\n"));
+            assert!(https_wire_req.contains(&format!("Host: localhost:{ok_port}\r\n")));
+            assert!(https_wire_req.contains("Connection: close\r\n"));
+
+            // 3c. Trusted HTTPS `302 Found -> RedirectBlocked` without following Location.
+            let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let trap_port = trap_listener.local_addr().unwrap().port();
+            let trap_hits = Arc::new(AtomicUsize::new(0));
+            let trap_hits_srv = Arc::clone(&trap_hits);
+            tokio::spawn(async move {
+                if trap_listener.accept().await.is_ok() {
+                    trap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let redir_port = spawn_gio_tls_server_once(server_pem.clone(), move |tls_srv| {
+                tls_srv.handshake(None::<&Cancellable>).unwrap();
+                let mut discard = [0u8; 512];
+                let _ = tls_srv
+                    .input_stream()
+                    .read(&mut discard, None::<&Cancellable>);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{trap_port}/cb?secret=xyz\r\n\r\n"
+                );
+                let _ = tls_srv
+                    .output_stream()
+                    .write_all(resp.as_bytes(), None::<&Cancellable>);
+                let _ = tls_srv.close(None::<&Cancellable>);
+            });
+            let redir_target =
+                VerifiedHealthTarget::parse(&format!("https://127.0.0.1:{redir_port}/login"))
+                    .unwrap();
+            let (redir_outcome, redir_weak) = probe_https_loopback_gio_for_test(
+                &redir_target,
+                probe_timeout,
+                connect_timeout,
+                Some(ca_cert_path.clone()),
+            )
+            .await;
+            assert!(redir_weak.upgrade().is_none());
+            assert!(
+                matches!(
+                    redir_outcome,
+                    ProbeOutcome::Unhealthy {
+                        failure_reason: HealthFailureReason::RedirectBlocked,
+                        http_status: Some(302),
+                        ..
+                    }
+                ),
+                "expected HTTPS 302 RedirectBlocked, got {redir_outcome:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+            // 3d. Trusted HTTPS `503 Service Unavailable -> HttpStatus(503)`.
+            let err_503_port = spawn_gio_tls_server_once(server_pem.clone(), move |tls_srv| {
+                tls_srv.handshake(None::<&Cancellable>).unwrap();
+                let mut discard = [0u8; 512];
+                let _ = tls_srv
+                    .input_stream()
+                    .read(&mut discard, None::<&Cancellable>);
+                let _ = tls_srv.output_stream().write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                    None::<&Cancellable>,
+                );
+                let _ = tls_srv.close(None::<&Cancellable>);
+            });
+            let err_503_target =
+                VerifiedHealthTarget::parse(&format!("https://localhost:{err_503_port}/ready"))
+                    .unwrap();
+            let (err_503_outcome, err_503_weak) = probe_https_loopback_gio_for_test(
+                &err_503_target,
+                probe_timeout,
+                connect_timeout,
+                Some(ca_cert_path.clone()),
+            )
+            .await;
+            assert!(err_503_weak.upgrade().is_none());
+            assert!(
+                matches!(
+                    err_503_outcome,
+                    ProbeOutcome::Unhealthy {
+                        failure_reason: HealthFailureReason::HttpStatus,
+                        http_status: Some(503),
+                        ..
+                    }
+                ),
+                "expected HTTPS 503 HttpStatus, got {err_503_outcome:?}"
+            );
+
+            // 3e. Trusted HTTPS `>4 KiB` header line without newline -> `InvalidHttpResponse`.
+            let over_port = spawn_gio_tls_server_once(server_pem.clone(), move |tls_srv| {
+                tls_srv.handshake(None::<&Cancellable>).unwrap();
+                let mut discard = [0u8; 512];
+                let _ = tls_srv
+                    .input_stream()
+                    .read(&mut discard, None::<&Cancellable>);
+                let mut oversized = b"HTTP/1.1 ".to_vec();
+                oversized.extend(std::iter::repeat_n(b'X', 5_000));
+                let _ = tls_srv
+                    .output_stream()
+                    .write_all(&oversized, None::<&Cancellable>);
+                let _ = tls_srv.close(None::<&Cancellable>);
+            });
+            let over_target =
+                VerifiedHealthTarget::parse(&format!("https://localhost:{over_port}/big")).unwrap();
+            let (over_outcome, over_weak) = probe_https_loopback_gio_for_test(
+                &over_target,
+                probe_timeout,
+                connect_timeout,
+                Some(ca_cert_path.clone()),
+            )
+            .await;
+            assert!(over_weak.upgrade().is_none());
+            assert!(
+                matches!(
+                    over_outcome,
+                    ProbeOutcome::Unhealthy {
+                        failure_reason: HealthFailureReason::InvalidHttpResponse,
+                        http_status: None,
+                        ..
+                    }
+                ),
+                "expected HTTPS >4 KiB line to fail as InvalidHttpResponse, got {over_outcome:?}"
+            );
+
+            // 3f. Trusted HTTPS slowloris server stalling mid-status-line -> `TimedOut` within probe budget.
+            let slow_port = spawn_gio_tls_server_once(server_pem, move |tls_srv| {
+                if tls_srv.handshake(None::<&Cancellable>).is_ok() {
+                    let mut discard = [0u8; 512];
+                    let _ = tls_srv
+                        .input_stream()
+                        .read(&mut discard, None::<&Cancellable>);
+                    let _ = tls_srv
+                        .output_stream()
+                        .write_all(b"HTTP/1.1 ", None::<&Cancellable>);
+                    let _ = tls_srv.output_stream().flush(None::<&Cancellable>);
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+            });
+            let slow_target =
+                VerifiedHealthTarget::parse(&format!("https://localhost:{slow_port}/slow"))
+                    .unwrap();
+            let (slow_outcome, _slow_weak) = probe_https_loopback_gio_for_test(
+                &slow_target,
+                Duration::from_millis(220),
+                Duration::from_millis(120),
+                Some(ca_cert_path),
+            )
+            .await;
+            assert!(
+                matches!(
+                    slow_outcome,
+                    ProbeOutcome::Unhealthy {
+                        failure_reason: HealthFailureReason::TimedOut,
+                        http_status: None,
+                        ..
+                    }
+                ),
+                "expected HTTPS slowloris server to time out, got {slow_outcome:?}"
+            );
+
+            // 4. Sub-second per-family attempt budget cancels a stalled candidate at ~connect_timeout
+            // and disconnects `connect_cancelled` cleanly on scope exit without leaking `outer`.
+            let outer = Cancellable::new();
+            let outer_weak = outer.downgrade();
+            let attempt_started = Instant::now();
+            let cancelled = tauri::async_runtime::spawn_blocking(move || {
+                let res = run_with_attempt_cancellable(
+                    &outer,
+                    Duration::from_millis(120),
+                    |attempt_cancel| {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !attempt_cancel.is_cancelled() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        attempt_cancel.is_cancelled()
+                    },
+                );
+                drop(outer);
+                res
+            })
+            .await
+            .unwrap();
+            let attempt_elapsed = attempt_started.elapsed();
+            assert!(
+                cancelled,
+                "attempt cancellable must fire on sub-second budget"
+            );
+            assert!(
+                attempt_elapsed < Duration::from_millis(600),
+                "sub-second attempt budget must not round up to 1s, took {attempt_elapsed:?}"
+            );
+            assert!(
+                outer_weak.upgrade().is_none(),
+                "outer GCancellable must be unref'd after run_with_attempt_cancellable disconnects"
+            );
+        });
+    }
+
+    #[test]
+    fn cancel_gio_on_drop_disarms_without_leaking_gobject_and_poisoned_health_locks_recover() {
+        // 1. Disarmed `CancelGioOnDrop` skips `.cancel()` AND drops its `Cancellable` reference (`WeakRef -> None`).
+        let cancellable = Cancellable::new();
+        let weak = cancellable.downgrade();
+        let mut disarmed_guard = CancelGioOnDrop::new(cancellable.clone());
+        disarmed_guard.disarm();
+        drop(disarmed_guard);
+        assert!(
+            !cancellable.is_cancelled(),
+            "disarmed guard must not cancel Cancellable"
+        );
+        assert!(weak.upgrade().is_some());
+        drop(cancellable);
+        assert!(
+            weak.upgrade().is_none(),
+            "disarmed CancelGioOnDrop must release its GObject refcount to 0"
+        );
+
+        // 2. Armed `CancelGioOnDrop` cancels on drop and still releases its reference.
+        let armed_cancellable = Cancellable::new();
+        let armed_weak = armed_cancellable.downgrade();
+        let armed_guard = CancelGioOnDrop::new(armed_cancellable.clone());
+        drop(armed_guard);
+        assert!(armed_cancellable.is_cancelled());
+        drop(armed_cancellable);
+        assert!(armed_weak.upgrade().is_none());
+
+        // 3. Poisoned `RunHealthState` and `ObserverLease` `StdMutex` recover cleanly without panicking.
+        struct StaticHealthyProber;
+        impl HealthProber for StaticHealthyProber {
+            fn probe<'a>(
+                &'a self,
+                _target: &'a VerifiedHealthTarget,
+            ) -> Pin<Box<dyn Future<Output = ProbeOutcome> + Send + 'a>> {
+                Box::pin(async {
+                    ProbeOutcome::Healthy {
+                        http_status: 200,
+                        latency_ms: 3,
+                    }
+                })
+            }
+        }
+
+        let health_state = Arc::new(StdMutex::new(RunHealthState::new_checking()));
+        let lease = Arc::new(ObserverLease::new(Duration::from_secs(8)));
+        {
+            let h = Arc::clone(&health_state);
+            let l = Arc::clone(&lease);
+            let _ = std::thread::spawn(move || {
+                let _hg = h.lock().unwrap();
+                let _lg = l.state.lock().unwrap();
+                panic!("poison health and lease mutexes");
+            })
+            .join();
+        }
+        assert!(health_state.lock().is_err());
+        assert!(lease.state.lock().is_err());
+
+        tauri::async_runtime::block_on(async {
+            lease.refresh();
+            assert!(lease.is_observed_now());
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let state_loop = Arc::clone(&health_state);
+            let lease_loop = Arc::clone(&lease);
+            let handle = tokio::spawn(run_health_probe_loop(
+                "http://127.0.0.1:3000/health".into(),
+                state_loop,
+                lease_loop,
+                Arc::new(StaticHealthyProber),
+                HealthProbeSchedule {
+                    initial_delay: Duration::ZERO,
+                    boot_interval: Duration::from_millis(50),
+                    steady_interval: Duration::from_millis(50),
+                    boot_refused_retries: 1,
+                },
+                cancel_rx,
+            ));
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let dto = health_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .to_dto();
+                if dto.status == ServiceHealthStatus::Healthy {
+                    assert_eq!(dto.http_status, Some(200));
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "poisoned health loop did not update"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = cancel_tx.send(true);
+            handle.await.unwrap();
         });
     }
 }

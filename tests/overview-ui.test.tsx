@@ -43,6 +43,12 @@ const snapshot: SystemSnapshot = {
   cpu: readyCpu,
   memory: { status: 'unavailable', usedBytes: null, totalBytes: null, availableBytes: null,
     issue: { source: 'memory', code: 'PERMISSION_DENIED', affectedCount: 1 } },
+  swap: { status: 'notConfigured', totalBytes: 0, availableBytes: 0, usedBytes: 0, issue: null },
+  loadAverage: { status: 'ready', one: 0.1, five: 0.1, fifteen: 0.1, logicalCores: 4, issue: null },
+  storage: { status: 'unavailable', mounts: [], issue: { source: 'storage', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  diskIo: { status: 'unavailable', readBytesPerSec: null, writeBytesPerSec: null, intervalMs: null, deviceCount: null, issue: { source: 'diskIo', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  network: { status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null, intervalMs: null, interfaceCount: null, issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  thermals: { status: 'unavailable', sensors: [], issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 } },
 };
 
 function render(overrides: Partial<ComponentProps<typeof OverviewScreen>> = {}) {
@@ -107,7 +113,7 @@ test('partial socket coverage preserves observed zero and shows the aggregate lo
 test('workspace shows at most five recent projects with exact inspector links', () => {
   const projects: Project[] = Array.from({ length: 7 }, (_, index) => ({
     id: 'project-' + index, name: 'Fixture ' + index, canonicalPath: '/tmp/fixture-' + index, createdAt: stamp,
-    rootState: 'available', manifests: [],
+    rootState: 'available', canReverify: false, manifests: [],
   }));
   const html = render({ workspace: { data: projects } });
   expect(html).toContain('7<span> projects</span>');

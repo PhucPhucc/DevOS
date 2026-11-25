@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use devos::{
     commands, git_status,
-    repositories::settings::{SettingsError, SettingsRepository},
+    repositories::settings::{SettingsError, SettingsRepository, storage_path},
     services::{ServiceSupervisor, shim},
     webview,
 };
@@ -10,17 +10,25 @@ use tauri::Manager;
 
 fn main() -> ExitCode {
     if git_status::is_worker_request(std::env::args_os()) {
-        // SAFETY: This is the first action of a fresh worker, before GTK or
-        // any runtime threads. No Rust objects own inherited descriptors > 2.
-        let descriptors_closed = unsafe { libc::close_range(3, u32::MAX, 0) } == 0;
+        if git_status::parse_worker_request(std::env::args_os()).is_none() {
+            return ExitCode::FAILURE;
+        }
+        // SAFETY: This is the first action of a fresh single-threaded worker, before GTK or
+        // any runtime threads. No Rust objects own inherited descriptors >= 3.
+        let descriptors_closed = unsafe { shim::close_extra_fds_from(3) };
         return git_status::run_worker(descriptors_closed);
     }
 
-    if let Some(request) = shim::parse_shim_request(std::env::args_os()) {
-        // SAFETY: First action of the per-run service shim before GTK or runtime threads.
-        // Only descriptors 0..=2 (stdio) and 3..=11 (shim control, cwd, env, and log capture/drain pipes; SHIM_FIRST_CLOSED_FD = 12) may survive self-exec.
-        let descriptors_closed = shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD);
-        return shim::run_shim(request, descriptors_closed);
+    if shim::is_shim_request(std::env::args_os()) {
+        let Some(request) = shim::parse_shim_request(std::env::args_os()) else {
+            return ExitCode::FAILURE;
+        };
+        // SAFETY: First action of the single-threaded per-run service shim before GTK or runtime
+        // threads. Only descriptors 0..=2 (stdio) and 3..=11 (shim control, cwd, env, and log
+        // capture/drain pipes; SHIM_FIRST_CLOSED_FD = 12) may survive self-exec, and no Rust
+        // objects own descriptors >= 3 yet.
+        let descriptors_closed = unsafe { shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD) };
+        return unsafe { shim::run_shim(request, descriptors_closed) };
     }
 
     let context = tauri::generate_context!();
@@ -41,25 +49,42 @@ fn main() -> ExitCode {
     commands::register(tauri::Builder::default())
         .setup(|app| {
             let app_data_dir = app.path().app_local_data_dir();
+            if let Ok(ref directory) = app_data_dir {
+                let _ = storage_path::ensure_storage_dir(directory);
+            }
             let handle = app.handle().clone();
 
             tauri::async_runtime::spawn(async move {
                 let storage = match app_data_dir {
-                    Ok(directory) => match SettingsRepository::open(&directory).await {
-                        Ok(repository) => {
-                            let supervisor =
-                                ServiceSupervisor::open(&directory, repository.pool().clone())
-                                    .await;
-                            handle.manage(supervisor);
-                            Ok(repository)
+                    Ok(directory) => {
+                        let profile_lock =
+                            ServiceSupervisor::acquire_profile_lock(&directory).await;
+                        let repository_result = if profile_lock.is_held_by_other() {
+                            SettingsRepository::open_secondary(&directory).await
+                        } else {
+                            SettingsRepository::open(&directory).await
+                        };
+                        match repository_result {
+                            Ok(repository) => {
+                                let supervisor = ServiceSupervisor::open_with_profile_lock(
+                                    profile_lock,
+                                    repository.pool().clone(),
+                                )
+                                .await;
+                                handle.manage(supervisor);
+                                Ok(repository)
+                            }
+                            Err(error) => Err(error),
                         }
-                        Err(error) => Err(error),
-                    },
+                    }
                     Err(error) => Err(SettingsError::ResolvePath(error)),
                 };
 
-                if storage.is_err() {
-                    eprintln!("DevOS settings storage could not be initialized.");
+                if let Err(ref error) = storage {
+                    eprintln!(
+                        "DevOS settings storage could not be initialized: {}.",
+                        error.startup_diagnostic()
+                    );
                 }
                 handle.manage(storage);
             });

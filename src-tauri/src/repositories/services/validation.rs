@@ -14,7 +14,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tauri::Url;
 
-use super::ServiceError;
+use super::{ServiceError, env::has_clean_path_bytes};
 
 pub const MAX_SERVICE_NAME_CHARS: usize = 80;
 pub const MAX_EXECUTABLE_BYTES: usize = 512;
@@ -22,6 +22,7 @@ pub const MAX_ARGS_COUNT: usize = 64;
 pub const MAX_ARG_BYTES: usize = 1024;
 pub const MAX_RELATIVE_CWD_BYTES: usize = 512;
 pub const MAX_HEALTH_URL_BYTES: usize = 512;
+pub const MAX_MANIFEST_SCRIPT_NAME_BYTES: usize = 256;
 pub const ALLOWED_PACKAGE_RUNNERS: &[&str] = &["bun", "pnpm", "yarn", "npm"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -130,35 +131,80 @@ pub fn resolve_executable(
     executable: &str,
     path_env: Option<&OsStr>,
 ) -> Result<String, ServiceError> {
+    // SAFETY: `libc::getegid()` has no preconditions and returns the calling process's effective GID.
+    let effective_gid = unsafe { libc::getegid() };
+    resolve_executable_for_ids(
+        executable,
+        path_env,
+        rustix::process::geteuid().as_raw(),
+        effective_gid,
+    )
+}
+
+pub fn resolve_executable_for_uid(
+    executable: &str,
+    path_env: Option<&OsStr>,
+    expected_uid: u32,
+) -> Result<String, ServiceError> {
+    // SAFETY: `libc::getegid()` has no preconditions and returns the calling process's effective GID.
+    let effective_gid = unsafe { libc::getegid() };
+    resolve_executable_for_ids(executable, path_env, expected_uid, effective_gid)
+}
+
+pub fn resolve_executable_for_ids(
+    executable: &str,
+    path_env: Option<&OsStr>,
+    effective_uid: u32,
+    effective_gid: u32,
+) -> Result<String, ServiceError> {
     let path = Path::new(executable);
     if path.is_absolute() {
-        return check_executable_file(path).ok_or(ServiceError::ExecutableNotFound);
+        return check_executable_file(path, effective_uid, effective_gid)
+            .ok_or(ServiceError::ExecutableNotFound);
     }
 
     let Some(path_env) = path_env else {
         return Err(ServiceError::ExecutableNotFound);
     };
     for directory in std::env::split_paths(path_env) {
-        if directory.as_os_str().is_empty() {
+        if directory.as_os_str().is_empty()
+            || !directory.is_absolute()
+            || !has_clean_path_bytes(&directory)
+        {
             continue;
         }
         let candidate = directory.join(executable);
-        if let Some(resolved) = check_executable_file(&candidate) {
+        if let Some(resolved) = check_executable_file(&candidate, effective_uid, effective_gid) {
             return Ok(resolved);
         }
     }
     Err(ServiceError::ExecutableNotFound)
 }
 
-fn check_executable_file(candidate: &Path) -> Option<String> {
-    let metadata = stat(candidate).ok()?;
+fn check_executable_file(
+    candidate: &Path,
+    effective_uid: u32,
+    effective_gid: u32,
+) -> Option<String> {
+    let canonical = fs::canonicalize(candidate).ok()?;
+    let metadata = stat(&canonical).ok()?;
     if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
         return None;
     }
     if (metadata.st_mode & 0o111) == 0 {
         return None;
     }
-    let canonical = fs::canonicalize(candidate).ok()?;
+    // Reject world-writable binaries, group-writable binaries in a foreign non-root group,
+    // and binaries owned by a foreign non-root UID.
+    if (metadata.st_mode & 0o002) != 0 {
+        return None;
+    }
+    if (metadata.st_mode & 0o020) != 0 && metadata.st_gid != 0 && metadata.st_gid != effective_gid {
+        return None;
+    }
+    if metadata.st_uid != 0 && metadata.st_uid != effective_uid {
+        return None;
+    }
     canonical.into_os_string().into_string().ok()
 }
 
@@ -232,7 +278,10 @@ pub fn verify_cwd_beneath_root(
         relative_cwd,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV,
     )
     .map_err(|error| match error {
         Errno::ACCESS | Errno::PERM => ServiceError::CwdPermissionDenied,
@@ -258,10 +307,19 @@ pub fn validate_health_url(raw: Option<&str>) -> Result<Option<String>, ServiceE
     if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
         return Err(ServiceError::InvalidHealthUrl);
     }
-    if url.port_or_known_default().is_none() {
+    if url.port_or_known_default().filter(|&p| p > 0).is_none() {
         return Err(ServiceError::InvalidHealthUrl);
     }
     Ok(Some(url.into()))
+}
+
+pub fn is_valid_manifest_script_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MANIFEST_SCRIPT_NAME_BYTES
+        && name.trim() == name
+        && !name.starts_with('-')
+        && !name.contains('\0')
+        && !has_forbidden_control_or_bidi(name)
 }
 
 pub fn validate_manifest_binding(
@@ -279,9 +337,9 @@ pub fn validate_manifest_binding(
                     "Tracked package.json scripts must run in the registered project root. Convert to a manual command to use a subdirectory.",
                 ));
             }
-            if script_name.is_empty() || script_name.contains('\0') {
+            if !is_valid_manifest_script_name(script_name) {
                 return Err(ServiceError::InvalidInput(
-                    "Manifest script name cannot be empty.",
+                    "Manifest script name cannot be empty, start with '-', have leading/trailing whitespace, or contain control characters.",
                 ));
             }
             let runner = Path::new(executable)

@@ -274,7 +274,8 @@ impl<'a> ServiceRepository<'a> {
         &self,
         project_id: Uuid,
     ) -> Result<ProjectScriptsDto, ServiceError> {
-        self.suggest_project_scripts_with_env(project_id, ExecutionEnv::from_process())
+        let exec_env = ExecutionEnv::from_process_async().await?;
+        self.suggest_project_scripts_with_env(project_id, exec_env)
             .await
     }
 
@@ -302,7 +303,8 @@ impl<'a> ServiceRepository<'a> {
     }
 
     pub async fn list(&self) -> Result<Vec<ServiceDefinitionDto>, ServiceError> {
-        self.list_with_env(ExecutionEnv::from_process()).await
+        let exec_env = ExecutionEnv::from_process_async().await?;
+        self.list_with_env(exec_env).await
     }
 
     pub async fn list_with_env(
@@ -317,7 +319,6 @@ impl<'a> ServiceRepository<'a> {
                 p.device AS project_device,
                 p.inode AS project_inode,
                 p.birth_time AS project_birth_time,
-                p.root_identity AS project_root_identity,
                 p.root_identity AS project_root_identity,
                 s.name,
                 s.executable,
@@ -358,7 +359,8 @@ impl<'a> ServiceRepository<'a> {
     where
         F: AsyncFnOnce(&ReviewedServiceSnapshot) -> Result<bool, ServiceError>,
     {
-        self.create_with_env_and_approval(input, ExecutionEnv::from_process(), approve)
+        let exec_env = ExecutionEnv::from_process_async().await?;
+        self.create_with_env_and_approval(input, exec_env, approve)
             .await
     }
 
@@ -483,7 +485,8 @@ impl<'a> ServiceRepository<'a> {
     where
         F: AsyncFnOnce(&ReviewedServiceSnapshot) -> Result<bool, ServiceError>,
     {
-        self.update_with_env_and_approval(input, ExecutionEnv::from_process(), approve)
+        let exec_env = ExecutionEnv::from_process_async().await?;
+        self.update_with_env_and_approval(input, exec_env, approve)
             .await
     }
 
@@ -686,7 +689,8 @@ impl<'a> ServiceRepository<'a> {
     where
         F: AsyncFnOnce(&ReviewedServiceSnapshot) -> Result<bool, ServiceError>,
     {
-        self.approve_with_env_and_approval(service_id, ExecutionEnv::from_process(), approve)
+        let exec_env = ExecutionEnv::from_process_async().await?;
+        self.approve_with_env_and_approval(service_id, exec_env, approve)
             .await
     }
 
@@ -825,38 +829,6 @@ impl<'a> ServiceRepository<'a> {
             return Err(ServiceError::NotFound);
         }
         Ok(())
-    }
-
-    pub async fn is_execution_edit(
-        &self,
-        input: &ServiceUpdateInput,
-    ) -> Result<bool, ServiceError> {
-        let existing = self.fetch_stored_row(&input.service_id.to_string()).await?;
-        let existing_args = parse_stored_args(&existing.args_json)?;
-        let existing_manifest = parse_manifest_source(existing.manifest_source.as_deref())?;
-        let project_id = Uuid::parse_str(&existing.project_id)
-            .map_err(|_| ServiceError::InvalidInput("Invalid stored project ID."))?;
-
-        let validated = validate_create_input(ServiceDefinitionInput {
-            project_id,
-            name: input.name.clone(),
-            executable: input.executable.clone(),
-            args: input.args.clone(),
-            relative_cwd: input.relative_cwd.clone(),
-            health_url: input.health_url.clone(),
-            manifest_source: input.manifest_source,
-            manifest_script_name: input.manifest_script_name.clone(),
-            converted_from_script: None,
-        })?;
-
-        let execution_unchanged = validated.executable == existing.executable
-            && validated.args == existing_args
-            && validated.relative_cwd == existing.relative_cwd
-            && validated.health_url == existing.health_url
-            && validated.manifest_binding.as_ref().map(|(s, _)| *s) == existing_manifest
-            && validated.manifest_binding.as_ref().map(|(_, n)| n.as_str())
-                == existing.manifest_script_name.as_deref();
-        Ok(!execution_unchanged)
     }
 
     pub async fn service_ids_for_project(
@@ -1204,6 +1176,14 @@ fn build_snapshot_blocking(
     })
 }
 
+fn stored_row_inputs_valid(row: &StoredServiceRow, args: &[String]) -> bool {
+    validate_executable_input(&row.executable).is_ok_and(|normalized| normalized == row.executable)
+        && validate_args(args).is_ok()
+        && validate_relative_cwd(&row.relative_cwd)
+            .is_ok_and(|normalized| normalized == row.relative_cwd)
+        && validate_health_url(row.health_url.as_deref()).is_ok()
+}
+
 fn evaluate_stored_row(
     row: StoredServiceRow,
     exec_env: &ExecutionEnv,
@@ -1212,7 +1192,8 @@ fn evaluate_stored_row(
 ) -> Result<ServiceDefinitionDto, ServiceError> {
     let args = parse_stored_args(&row.args_json)?;
     let manifest_source = parse_manifest_source(row.manifest_source.as_deref())?;
-    let verified_cwd = if row.relative_cwd.is_empty() {
+    let inputs_valid = stored_row_inputs_valid(&row, &args);
+    let verified_cwd = if row.relative_cwd.is_empty() || !inputs_valid {
         row.project_canonical_path.clone()
     } else {
         format!("{}/{}", row.project_canonical_path, row.relative_cwd)
@@ -1236,8 +1217,14 @@ fn evaluate_stored_row(
         ))
         | Err(_) => ApprovalStatus::ProjectUnavailable,
         Ok(root_fd) => {
-            if verify_cwd_beneath_root(&root_fd, &row.project_canonical_path, &row.relative_cwd)
-                .is_err()
+            if !inputs_valid {
+                ApprovalStatus::NeedsReview
+            } else if verify_cwd_beneath_root(
+                &root_fd,
+                &row.project_canonical_path,
+                &row.relative_cwd,
+            )
+            .is_err()
             {
                 ApprovalStatus::CwdUnavailable
             } else {
@@ -1251,7 +1238,15 @@ fn evaluate_stored_row(
                             row.approved_script_sha256.as_deref(),
                         ) {
                             (Some(source), Some(script_name), Some(approved_sha)) => {
-                                if !row.relative_cwd.is_empty() {
+                                if validate_manifest_binding(
+                                    Some(source),
+                                    Some(script_name),
+                                    &row.executable,
+                                    &args,
+                                    &row.relative_cwd,
+                                )
+                                .is_err()
+                                {
                                     ApprovalStatus::NeedsReview
                                 } else {
                                     match read_script_entry(&root_fd, script_name) {
@@ -1364,6 +1359,9 @@ fn prepare_launch_blocking(
 ) -> Result<LaunchSpec, ServiceError> {
     let args = parse_stored_args(&row.args_json)?;
     let manifest_source = parse_manifest_source(row.manifest_source.as_deref())?;
+    if !stored_row_inputs_valid(&row, &args) {
+        return Err(ServiceError::NotApproved);
+    }
     let verified_cwd = if row.relative_cwd.is_empty() {
         row.project_canonical_path.clone()
     } else {
@@ -1390,7 +1388,10 @@ fn prepare_launch_blocking(
             &row.relative_cwd,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            ResolveFlags::BENEATH
+                | ResolveFlags::NO_SYMLINKS
+                | ResolveFlags::NO_MAGICLINKS
+                | ResolveFlags::NO_XDEV,
         )
         .map_err(|error| match error {
             rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => {
@@ -1407,8 +1408,16 @@ fn prepare_launch_blocking(
         row.manifest_script_name.as_deref(),
         row.approved_script_sha256.as_deref(),
     ) {
-        (Some(_), Some(script_name), Some(approved_sha)) => {
-            if !row.relative_cwd.is_empty() {
+        (Some(source), Some(script_name), Some(approved_sha)) => {
+            if validate_manifest_binding(
+                Some(source),
+                Some(script_name),
+                &row.executable,
+                &args,
+                &row.relative_cwd,
+            )
+            .is_err()
+            {
                 return Err(ServiceError::NotApproved);
             }
             let Ok(Some(current)) = read_script_entry(&root_fd, script_name) else {

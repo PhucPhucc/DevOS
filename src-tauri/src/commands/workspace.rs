@@ -5,11 +5,7 @@ use gtk::{
     prelude::*,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{
-    Manager, Runtime, State, Webview,
-    async_runtime::{Mutex, channel},
-    ipc::Request,
-};
+use tauri::{Manager, Runtime, State, Webview, async_runtime::channel, ipc::Request};
 use uuid::Uuid;
 
 use super::{
@@ -22,8 +18,7 @@ use crate::{
     services::ServiceSupervisor,
 };
 
-#[derive(Default)]
-pub(super) struct ProjectDialogs(pub(super) Mutex<()>);
+pub(crate) use crate::webview::ProjectDialogs;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +64,7 @@ pub(super) async fn register_project<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<RegisterResult, IpcError> {
     validate::<EmptyRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let _dialog = dialogs.try_lock_modal().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
 
@@ -125,7 +120,7 @@ pub(super) async fn reverify_project<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ReverifyResult, IpcError> {
     let input = validate::<ProjectRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let _dialog = dialogs.try_lock_modal().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
     let supervisor = webview
@@ -193,7 +188,9 @@ pub(super) async fn get_git_status<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<GitStatus, IpcError> {
     let input = validate::<ProjectRequest, _>(&webview, request)?;
-    let _action = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let _action = dialogs
+        .try_lock_git_status()
+        .map_err(|_| git_status_busy())?;
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
     match repository.open_registered_root(input.project_id).await {
@@ -212,7 +209,7 @@ pub(super) async fn remove_project<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<RemoveResult, IpcError> {
     let input = validate::<ProjectRequest, _>(&webview, request)?;
-    let _dialog = dialogs.0.try_lock().map_err(|_| dialog_busy())?;
+    let _dialog = dialogs.try_lock_modal().map_err(|_| dialog_busy())?;
     let state = storage_state(&webview)?;
     let supervisor = webview
         .try_state::<ServiceSupervisor>()
@@ -340,6 +337,14 @@ pub(super) fn dialog_busy() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
         "Wait for the current Workspace action and try again.",
+        true,
+    )
+}
+
+fn git_status_busy() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "Wait for the current Git status check and try again.",
         true,
     )
 }
@@ -599,5 +604,30 @@ mod tests {
             assert!(matches!(ineligible_err.code, ErrorCode::InvalidInput));
             assert!(!ineligible_err.retryable);
         });
+    }
+
+    #[test]
+    fn git_status_lock_is_independent_from_modal_dialog_lock_and_remove_conflict_is_retryable() {
+        let dialogs = super::ProjectDialogs::default();
+        let git_guard = dialogs
+            .try_lock_git_status()
+            .expect("git status lock available");
+        assert!(dialogs.try_lock_git_status().is_err());
+        let modal_guard = dialogs
+            .try_lock_modal()
+            .expect("modal lock must remain available while git status runs");
+        assert!(dialogs.0.try_lock().is_err());
+        drop(modal_guard);
+        let editor_style_guard = dialogs
+            .0
+            .try_lock()
+            .expect("tuple field .0 modal lock must remain available while git status runs");
+        drop(editor_style_guard);
+        drop(git_guard);
+        assert!(dialogs.try_lock_git_status().is_ok());
+
+        let remove_conflict = super::project_error(ProjectError::RemoveConflict);
+        assert!(matches!(remove_conflict.code, ErrorCode::Unavailable));
+        assert!(remove_conflict.retryable);
     }
 }

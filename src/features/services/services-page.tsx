@@ -67,7 +67,9 @@ import {
   ServiceRunsMonitor,
   serviceRunsQuery,
   serviceRunsStatusKey,
+  sliceRenderedLogWindow,
   startServiceMutationOptions,
+  upsertServiceDefinition,
   upsertServiceRun,
   type ServiceLogWatchTarget,
   type ServiceRunLogsStatus,
@@ -122,7 +124,6 @@ export type ServiceInspectorTab = 'details' | 'logs';
 
 export type ServiceLogsState = {
   snapshotsByRunId?: Readonly<Record<string, ServiceRunLogs | undefined>>;
-  isPending?: boolean;
   loadingEarlier?: boolean;
   error?: string;
   onRetry?: () => void;
@@ -130,7 +131,14 @@ export type ServiceLogsState = {
 };
 
 export type ServicesInspectorMode =
-  | { kind: 'service'; serviceId: string; tab?: ServiceInspectorTab; logRunId?: string }
+  | {
+      kind: 'service';
+      serviceId: string;
+      tab?: ServiceInspectorTab;
+      logRunId?: string;
+      streamFilter?: LogStreamFilter;
+      clearedThrough?: number;
+    }
   | { kind: 'socket'; socketId: string }
   | { kind: 'create'; projectId?: string }
   | { kind: 'edit'; serviceId: string };
@@ -443,11 +451,16 @@ function ServiceInspector({
   supervisorIssue,
   activeTab = 'details',
   pinnedLogRunId = null,
+  initialStreamFilter = 'all',
+  initialClearedThrough = 0,
   logs,
   pending,
   lifecycleBusy = false,
   feedback,
   error,
+  focusRequest = null,
+  onConsumeFocusRequest,
+  onLogFollowChange,
   onSelectTab,
   onSelectLogRun,
   onStart,
@@ -464,11 +477,16 @@ function ServiceInspector({
   supervisorIssue?: string | null;
   activeTab?: ServiceInspectorTab;
   pinnedLogRunId?: string | null;
+  initialStreamFilter?: LogStreamFilter;
+  initialClearedThrough?: number;
   logs?: ServiceLogsState;
   pending?: boolean;
   lifecycleBusy?: boolean;
   feedback?: string;
   error?: string;
+  focusRequest?: 'edit' | 'inspector' | null;
+  onConsumeFocusRequest?: () => void;
+  onLogFollowChange?: (runId: string, paused: boolean) => void;
   onSelectTab?: (tab: ServiceInspectorTab, logRunId?: string | null) => void;
   onSelectLogRun?: (runId: string | null) => void;
   onStart?: (serviceId: string) => void;
@@ -480,8 +498,20 @@ function ServiceInspector({
   onClose: () => void;
 }) {
   const tabIdPrefix = useId();
+  const topRef = useRef<HTMLDivElement>(null);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
   const detailsTabRef = useRef<HTMLButtonElement>(null);
   const logsTabRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    onConsumeFocusRequest?.();
+    if (focusRequest === 'edit' && editButtonRef.current && !editButtonRef.current.disabled) {
+      editButtonRef.current.focus({ preventScroll: true });
+      return;
+    }
+    topRef.current?.closest<HTMLElement>('.inspector-pane')?.focus({ preventScroll: true });
+  }, [focusRequest, onConsumeFocusRequest]);
 
   const meta = approvalStatusMeta[service.approvalStatus];
   const latestRun = serviceRuns[0];
@@ -489,7 +519,11 @@ function ServiceInspector({
   const healthBadge = formatServiceHealthBadge(service, latestRun);
   const healthDetail = describeServiceHealth(service, latestRun);
   const activeRun = Boolean(latestRun && isActiveRunState(latestRun.state));
-  const hasRootMismatch = service.manifestSource === 'package.json' && service.relativeCwd !== '';
+  const hasRootMismatch =
+    service.manifestSource === 'package.json' &&
+    (service.relativeCwd !== '' ||
+      !service.manifestScriptName ||
+      !matchesTrackedScriptCommand(service.executable, service.args, service.manifestScriptName));
   const canDirectApprove = service.approvalStatus !== 'approved' && !hasRootMismatch;
   const controlsDisabled = Boolean(pending || lifecycleBusy);
   const latestReason = latestRun ? formatOutcomeReason(latestRun.outcomeReason) : null;
@@ -504,13 +538,16 @@ function ServiceInspector({
   );
   const liveRunAvailableWhilePinned = Boolean(isPinnedToOlderRun && activeRun);
 
-  const [streamFilter, setStreamFilter] = useState<LogStreamFilter>('all');
+  const currentRunId = selectedLogRun?.runId ?? '';
+  const [streamFilter, setStreamFilter] = useState<LogStreamFilter>(initialStreamFilter);
   const [followByRun, setFollowByRun] = useState<Record<string, boolean>>({});
+  const [pausedEndSeqByRun, setPausedEndSeqByRun] = useState<Record<string, number | undefined>>({});
   const [renderLimitByRun, setRenderLimitByRun] = useState<Record<string, number>>({});
-  const [clearedThroughByRun, setClearedThroughByRun] = useState<Record<string, number>>({});
+  const [clearedThroughByRun, setClearedThroughByRun] = useState<Record<string, number>>(() =>
+    currentRunId && initialClearedThrough > 0 ? { [currentRunId]: initialClearedThrough } : {},
+  );
   const [seenSeqByRun, setSeenSeqByRun] = useState<Record<string, number>>({});
 
-  const currentRunId = selectedLogRun?.runId ?? '';
   const follow = currentRunId
     ? (followByRun[currentRunId] ?? selectedLogRunActive)
     : false;
@@ -524,34 +561,54 @@ function ServiceInspector({
     snapshot?.status === 'available' && snapshot.entries.length > 0
       ? snapshot.entries[snapshot.entries.length - 1].sequence
       : 0;
+  const latestServerSequence =
+    snapshot?.status === 'available' ? snapshot.lastSequence : 0;
+  const latestSeenTarget = Math.max(latestAvailableSequence, latestServerSequence);
 
   useEffect(() => {
-    if (!currentRunId || !follow || latestAvailableSequence === 0) return;
+    if (!currentRunId || !follow || latestSeenTarget === 0) return;
     setSeenSeqByRun((previous) =>
-      previous[currentRunId] === latestAvailableSequence
+      previous[currentRunId] === latestSeenTarget
         ? previous
-        : { ...previous, [currentRunId]: latestAvailableSequence },
+        : { ...previous, [currentRunId]: latestSeenTarget },
     );
-  }, [currentRunId, follow, latestAvailableSequence]);
+  }, [currentRunId, follow, latestSeenTarget]);
 
   const setFollow = useCallback(
     (next: boolean) => {
       if (!currentRunId) return;
       setFollowByRun((previous) => ({ ...previous, [currentRunId]: next }));
+      onLogFollowChange?.(currentRunId, !next);
       if (next) {
+        setPausedEndSeqByRun((previous) =>
+          previous[currentRunId] === undefined
+            ? previous
+            : { ...previous, [currentRunId]: undefined },
+        );
         setRenderLimitByRun((previous) => ({
           ...previous,
           [currentRunId]: DEFAULT_RENDERED_LOG_LINES,
         }));
-        if (latestAvailableSequence > 0) {
+        if (latestSeenTarget > 0) {
           setSeenSeqByRun((previous) => ({
             ...previous,
-            [currentRunId]: latestAvailableSequence,
+            [currentRunId]: latestSeenTarget,
           }));
         }
+      } else if (latestAvailableSequence > 0) {
+        setPausedEndSeqByRun((previous) =>
+          previous[currentRunId] !== undefined
+            ? previous
+            : { ...previous, [currentRunId]: latestAvailableSequence },
+        );
+        setSeenSeqByRun((previous) =>
+          previous[currentRunId] !== undefined
+            ? previous
+            : { ...previous, [currentRunId]: latestAvailableSequence },
+        );
       }
     },
-    [currentRunId, latestAvailableSequence],
+    [currentRunId, latestAvailableSequence, latestSeenTarget, onLogFollowChange],
   );
 
   const logComputation = useMemo(() => {
@@ -618,12 +675,15 @@ function ServiceInspector({
       streamFilter === 'all'
         ? uncleared
         : uncleared.filter((entry) => entry.stream === streamFilter);
-    const boundedLimit = Math.min(MAX_CLIENT_LOG_ENTRIES, Math.max(DEFAULT_RENDERED_LOG_LINES, renderLimit));
-    const shown = filtered.length > boundedLimit ? filtered.slice(-boundedLimit) : filtered;
-    const seenSeq = seenSeqByRun[currentRunId] ?? (follow ? latestAvailableSequence : 0);
-    const unreadBelow = follow
-      ? 0
-      : filtered.reduce((count, entry) => (entry.sequence > seenSeq ? count + 1 : count), 0);
+    const { shown, hiddenEarlierCount, unreadBelow } = sliceRenderedLogWindow(filtered, {
+      renderLimit,
+      follow,
+      pausedEndSeq: pausedEndSeqByRun[currentRunId],
+      seenSeq: seenSeqByRun[currentRunId],
+      latestAvailableSequence,
+      latestServerSequence,
+      maxCachedSequence: Math.max(latestAvailableSequence, clearedThrough),
+    });
 
     return {
       viewerState: {
@@ -632,6 +692,7 @@ function ServiceInspector({
         copyEntries: filtered,
         totalFilteredCount: filtered.length,
         totalRetainedCount: allEntries.length,
+        hiddenEarlierCount,
         activeRun: selectedLogRunActive,
       } as LogViewerState,
       clearedCount,
@@ -643,8 +704,10 @@ function ServiceInspector({
     currentRunId,
     follow,
     latestAvailableSequence,
+    latestServerSequence,
     logs?.error,
     logs?.onRetry,
+    pausedEndSeqByRun,
     renderLimit,
     seenSeqByRun,
     selectedLogRun,
@@ -686,7 +749,7 @@ function ServiceInspector({
       layout={activeTab === 'logs' ? 'fill' : 'scroll'}
       onClose={onClose}
     >
-      <div className="service-inspector-top">
+      <div ref={topRef} className="service-inspector-top">
         <div className="service-inspector-header">
           <h2>{displayPath(service.name)}</h2>
           <p className="muted">{displayPath(service.projectName)}</p>
@@ -712,7 +775,7 @@ function ServiceInspector({
             <button type="button" className="button primary-button" disabled={controlsDisabled || activeRun}
               onClick={() => onApprove?.(service.id)}>Review &amp; approve</button>
           )}
-          <button type="button" className={hasRootMismatch ? 'button primary-button' : 'button secondary-button'}
+          <button ref={editButtonRef} type="button" className={hasRootMismatch ? 'button primary-button' : 'button secondary-button'}
             disabled={controlsDisabled || activeRun}
             title={activeRun ? 'Stop the active service run before editing.' : undefined}
             onClick={() => onEdit?.(service)}>
@@ -792,7 +855,7 @@ function ServiceInspector({
             earlierCachedStep={DEFAULT_RENDERED_LOG_LINES}
             onShowEarlierCached={() => {
               if (!currentRunId) return;
-              setFollowByRun((previous) => ({ ...previous, [currentRunId]: false }));
+              setFollow(false);
               setRenderLimitByRun((previous) => ({
                 ...previous,
                 [currentRunId]: Math.min(
@@ -803,7 +866,7 @@ function ServiceInspector({
             }}
             onLoadEarlierServer={() => {
               if (!currentRunId) return;
-              setFollowByRun((previous) => ({ ...previous, [currentRunId]: false }));
+              setFollow(false);
               setRenderLimitByRun((previous) => ({
                 ...previous,
                 [currentRunId]: Math.min(
@@ -817,6 +880,15 @@ function ServiceInspector({
             canClear={logComputation.canClear}
             onClearView={() => {
               if (!currentRunId || !snapshot || snapshot.status !== 'available') return;
+              setPausedEndSeqByRun((previous) =>
+                previous[currentRunId] === undefined
+                  ? previous
+                  : { ...previous, [currentRunId]: undefined },
+              );
+              setSeenSeqByRun((previous) => ({
+                ...previous,
+                [currentRunId]: snapshot.lastSequence,
+              }));
               setClearedThroughByRun((previous) => ({
                 ...previous,
                 [currentRunId]: snapshot.lastSequence,
@@ -1143,6 +1215,21 @@ function ServiceFormInspector({
     existing?.manifestSource === 'package.json' ? existing.manifestScriptName : null,
   );
   const [convertedFromScript, setConvertedFromScript] = useState<string | null>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const projectSelectRef = useRef<HTMLSelectElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (mode === 'create' && projectSelectRef.current && !projectSelectRef.current.disabled) {
+      projectSelectRef.current.focus({ preventScroll: true });
+      return;
+    }
+    if (nameInputRef.current && !nameInputRef.current.disabled) {
+      nameInputRef.current.focus({ preventScroll: true });
+      return;
+    }
+    headingRef.current?.focus({ preventScroll: true });
+  }, [mode]);
 
   const project = projects.find((entry) => entry.id === selectedProjectId);
   const trackedSubdirMismatch = hasTrackedSubdirectoryMismatch(trackedScriptName, relativeCwd);
@@ -1212,13 +1299,13 @@ function ServiceFormInspector({
 
   return (
     <InspectorPane label={mode === 'create' ? 'Add service definition' : 'Edit service definition'} onClose={onCancel}>
-      <h2>{mode === 'create' ? 'Add service definition' : 'Edit service definition'}</h2>
+      <h2 ref={headingRef} tabIndex={-1}>{mode === 'create' ? 'Add service definition' : 'Edit service definition'}</h2>
 
       <form className="service-form" onSubmit={handleSubmit}>
         <label className="service-field">
           <span>Project</span>
           {mode === 'create' ? (
-            <select value={selectedProjectId} disabled={pending || !projects.length}
+            <select ref={projectSelectRef} value={selectedProjectId} disabled={pending || !projects.length}
               onChange={(event) => {
                 onSelectProject(event.target.value);
                 setTrackedScriptName(null);
@@ -1281,7 +1368,7 @@ function ServiceFormInspector({
 
         <label className="service-field">
           <span>Service name</span>
-          <input type="text" required maxLength={80} placeholder="Frontend dev server" value={name}
+          <input ref={nameInputRef} type="text" required maxLength={80} placeholder="Frontend dev server" value={name}
             disabled={pending} onChange={(event) => setName(event.target.value)} />
         </label>
 
@@ -1483,9 +1570,21 @@ export function ServicesScreen({
 }) {
   const [mode, setMode] = useState<ServicesInspectorMode | null | undefined>(initialMode);
   const [inspectorClosed, setInspectorClosed] = useState(false);
+  const [pausedLogByRun, setPausedLogByRun] = useState<Record<string, boolean>>({});
+  const [inspectorFocusRequest, setInspectorFocusRequest] = useState<'edit' | 'inspector' | null>(null);
   const region = useRef<HTMLDivElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const returnFocusToAdd = useRef(false);
+
+  const handleLogFollowChange = useCallback((runId: string, paused: boolean) => {
+    setPausedLogByRun((previous) =>
+      previous[runId] === paused ? previous : { ...previous, [runId]: paused },
+    );
+  }, []);
+
+  const consumeInspectorFocusRequest = useCallback(() => {
+    setInspectorFocusRequest(null);
+  }, []);
 
   const ownedServices = services?.data;
   const supervisorAvailable = runs?.data?.supervisorAvailable ?? true;
@@ -1567,15 +1666,20 @@ export function ServicesScreen({
 
   const watchedLogRunId = watchedLogRun?.runId ?? null;
   const watchedLogRunActive = Boolean(watchedLogRun && isActiveRunState(watchedLogRun.state));
+  const watchedLogRunPaused = watchedLogRunId ? Boolean(pausedLogByRun[watchedLogRunId]) : false;
 
   useEffect(() => {
     if (!onWatchLogRun) return;
     if (watchedLogRunId) {
-      onWatchLogRun({ runId: watchedLogRunId, active: watchedLogRunActive });
+      onWatchLogRun(
+        watchedLogRunPaused
+          ? { runId: watchedLogRunId, active: watchedLogRunActive, paused: true }
+          : { runId: watchedLogRunId, active: watchedLogRunActive },
+      );
     } else {
       onWatchLogRun(null);
     }
-  }, [onWatchLogRun, watchedLogRunActive, watchedLogRunId]);
+  }, [onWatchLogRun, watchedLogRunActive, watchedLogRunId, watchedLogRunPaused]);
 
   useEffect(() => () => {
     onWatchLogRun?.(null);
@@ -1623,6 +1727,7 @@ export function ServicesScreen({
 
   function closeInspector() {
     if (activeMode?.kind === 'edit' && selectedService) {
+      setInspectorFocusRequest('edit');
       setMode({ kind: 'service', serviceId: selectedService.id });
       return;
     }
@@ -1654,6 +1759,7 @@ export function ServicesScreen({
         void onCreateService?.(input).then((result) => {
           if (result.outcome === 'saved') {
             returnFocusToAdd.current = false;
+            setInspectorFocusRequest('inspector');
             setMode({ kind: 'service', serviceId: result.definition.id });
           }
         });
@@ -1674,6 +1780,7 @@ export function ServicesScreen({
       onSubmitUpdate={(input) => {
         void onUpdateService?.(input).then((result) => {
           if (result.outcome === 'saved') {
+            setInspectorFocusRequest('inspector');
             setMode({ kind: 'service', serviceId: result.definition.id });
           }
         });
@@ -1688,6 +1795,8 @@ export function ServicesScreen({
       supervisorIssue={supervisorIssue}
       activeTab={activeInspectorTab}
       pinnedLogRunId={pinnedInspectorLogRunId}
+      initialStreamFilter={activeMode.streamFilter}
+      initialClearedThrough={activeMode.clearedThrough}
       logs={logs}
       pending={mutationPending}
       lifecycleBusy={Boolean(
@@ -1696,6 +1805,9 @@ export function ServicesScreen({
       )}
       feedback={mutationFeedback}
       error={mutationError}
+      focusRequest={inspectorFocusRequest}
+      onConsumeFocusRequest={consumeInspectorFocusRequest}
+      onLogFollowChange={handleLogFollowChange}
       onSelectTab={(tab, nextLogRunId) => {
         setMode({
           kind: 'service',
@@ -1735,49 +1847,57 @@ export function ServicesScreen({
   ) : null;
 
   return (
-    <>
+    <section
+      className="services-workbench"
+      aria-label="Services and listening ports"
+      onKeyDown={(event) => {
+        if (
+          inspectorNode &&
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          (typeof document === 'undefined' || !document.querySelector('dialog[open]'))
+        ) {
+          event.preventDefault();
+          closeInspector();
+        }
+      }}
+    >
       <ToolbarSlot title="Services" badge={badge}>
         <button ref={addButton} type="button" className="button primary-button" onClick={openCreateForm}>
           <Plus size={15} aria-hidden="true" /> Add service
         </button>
-        <RefreshButton label="Refresh ports" aria-disabled={!active} onRefresh={refresh} />
+        <RefreshButton label="Refresh services" aria-disabled={!active && !services} onRefresh={refresh} />
       </ToolbarSlot>
 
-      <section className="services-workbench" aria-label="Services and listening ports">
-        <FilterBar search={{
-          id: 'port-search',
-          label: 'Find a port',
-          inputMode: 'numeric',
-          placeholder: 'Port 3000…',
-          'aria-invalid': invalidPort || undefined,
-          'aria-describedby': query ? 'port-search-status' : undefined,
-          value: search,
-          onValueChange: (value) => onSearch?.(value),
-        }}
-          status={<span id="port-search-status" className="sr-only" role="status">{query && searchFeedback}</span>}
-          trailing={
-            <div className="services-feeds">
-              <StatusIndicator label={listener.label} tone={listener.tone} />
-              <StatusIndicator label={attribution.label} tone={attribution.tone} />
-              <ScopeInfo endpoints={endpoints} owners={owners} />
-            </div>
-          } />
-
-        <div className="services-sampling">
-          <div className="services-notice" title={notice}>
-            {notice ? <CapabilityBanner title={notice} tone={warning ? (listener.warning ? listener.tone : attribution.tone) : 'warning'} />
-              : <p className="muted tabular">Processes <SampleTime time={owners.latest?.sampledAt} /></p>}
+      <FilterBar search={{
+        id: 'port-search',
+        label: 'Find a port',
+        inputMode: 'numeric',
+        placeholder: 'Port 3000…',
+        'aria-invalid': invalidPort || undefined,
+        'aria-describedby': query ? 'port-search-status' : undefined,
+        value: search,
+        onValueChange: (value) => onSearch?.(value),
+      }}
+        status={<span id="port-search-status" className="sr-only" role="status">{query && searchFeedback}</span>}
+        trailing={
+          <div className="services-feeds">
+            <StatusIndicator label={listener.label} tone={listener.tone} />
+            <StatusIndicator label={attribution.label} tone={attribution.tone} />
+            <ScopeInfo endpoints={endpoints} owners={owners} />
           </div>
-          <p className="services-time muted tabular">Listeners <SampleTime time={shown?.sampledAt ?? endpoints.latest?.sampledAt} /></p>
-        </div>
+        } />
 
-        <div className="services-panes" onKeyDown={(event) => {
-          if (event.key === 'Escape' && inspectorNode) {
-            event.preventDefault();
-            closeInspector();
-          }
-        }}>
-          <SplitPane inspector={inspectorNode}>
+      <div className="services-sampling">
+        <div className="services-notice" title={notice}>
+          {notice ? <CapabilityBanner title={notice} tone={warning ? (listener.warning ? listener.tone : attribution.tone) : 'warning'} />
+            : <p className="muted tabular">Processes <SampleTime time={owners.latest?.sampledAt} /></p>}
+        </div>
+        <p className="services-time muted tabular">Listeners <SampleTime time={shown?.sampledAt ?? endpoints.latest?.sampledAt} /></p>
+      </div>
+
+      <div className="services-panes">
+        <SplitPane inspector={inspectorNode}>
             <div className="services-groups" role="region" aria-label="Owned services and listening socket groups" tabIndex={0}
               ref={region} onKeyDown={navigateTableRows}>
               {services && (
@@ -1830,11 +1950,10 @@ export function ServicesScreen({
                     selectedId={selectedSocketId} onSelect={chooseSocket} empty="No matching system or other-user ports" />
                 </>
               )}
-            </div>
-          </SplitPane>
-        </div>
-      </section>
-    </>
+          </div>
+        </SplitPane>
+      </div>
+    </section>
   );
 }
 
@@ -1917,6 +2036,7 @@ export function ServicesPage() {
     onSuccess: async (result) => {
       handleMutationOutcome(result);
       if (result.outcome === 'saved') {
+        upsertServiceDefinition(client, result.definition);
         await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
       }
     },
@@ -1934,6 +2054,7 @@ export function ServicesPage() {
     onSuccess: async (result) => {
       handleMutationOutcome(result);
       if (result.outcome === 'saved') {
+        upsertServiceDefinition(client, result.definition);
         await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
       }
     },
@@ -1951,6 +2072,7 @@ export function ServicesPage() {
     onSuccess: async (result) => {
       handleMutationOutcome(result);
       if (result.outcome === 'saved') {
+        upsertServiceDefinition(client, result.definition);
         await client.invalidateQueries({ queryKey: serviceDefinitionsQuery.queryKey });
       }
     },
@@ -2092,7 +2214,6 @@ export function ServicesPage() {
       }}
       logs={{
         snapshotsByRunId,
-        isPending: Boolean(watchedLogRunId && logsStatus.data?.fetching && !watchedLogsQuery.data),
         loadingEarlier: Boolean(logsStatus.data?.loadingEarlier),
         error:
           logsStatus.data?.runId === watchedLogRunId

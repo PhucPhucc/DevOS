@@ -20,7 +20,7 @@ Disable transitions and animation with both `[data-motion='reduced']` and `@medi
 - No cards with 24–32px padding or corner radii over 10px. Use the compact dimensions in the Design System.
 - No backdrop blur, gradients, glows, or heavy box shadows.
 - No 42–44px mobile-height controls. Keep controls compact with visible focus.
-- No `<details>` as an action dropdown and no nested `<details>` in tables. Use `ActionMenu` for contextual actions.
+- No `<details>` as an action dropdown and no nested `<details>` in tables. Use inline row controls or the inspector for contextual actions.
 - No double scrollbar for the same content. Give each pane one scroll owner.
 - No accent-colored leading stripes on active sidebar, list, or table rows. Use `--color-active` and `--color-border-selected` for selection. Reserve `--color-accent` for primary actions, links, charts, and visible focus.
 
@@ -58,7 +58,7 @@ Keep shortcuts scoped to the focused DevOS window. Preserve normal text editing 
 - Keep the list or table as the primary surface. Open `InspectorPane` for a selected row when it has details or actions that need more space.
 - Use independent pane scrolling through `SplitPane`. Keep the row selection and list scroll position while the inspector is open and when focus returns.
 - Give the inspector an accessible name and a close action. Keep the master list reachable by keyboard at every supported size.
-- Keep the view title in the contextual top bar and place its shared actions in `ToolbarSlot`. Put row-specific actions in `ActionMenu` or the inspector.
+- Keep the view title in the contextual top bar and place its shared actions in `ToolbarSlot`. Put row-specific actions inline on the row or in the inspector.
 
 | Roadmap phase | Master view | Inspector content |
 |---|---|---|

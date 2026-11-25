@@ -23,18 +23,18 @@ Migration `0006_add_project_root_identity.sql` adds a nullable `root_identity TE
 Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` and `service_runs` with foreign keys (`ON DELETE CASCADE` from `projects` to `service_definitions`, and from `service_definitions` to `service_runs`):
 
 - `service_definitions`: `id` (UUID PK), `project_id`, `name`, `executable`, `args_json` (validated JSON array), `relative_cwd`, `health_url` (nullable), `manifest_source` (`'package.json'` or null), `manifest_script_name`, `approved_script_sha256`, `approved_script_preview`, `approval_digest`, `approved_at`, `created_at`, `updated_at`, with `UNIQUE(project_id, name)` and a check constraint coupling manifest columns.
-- `service_runs`: `id` (run UUID PK), `service_id`, `state` (`CHECK` in `'starting'`, `'running'`, `'stopping'`, `'exited'`, `'failed'`, `'unknown'`), `started_at`, `ended_at`, `exit_code`, `signal`, `outcome_reason`, indexed on `(service_id, started_at DESC)`. Persisted PIDs are omitted intentionally; live process-group control uses in-memory `pidfd` + `/proc/<pid>/stat` `starttime`. The profile-scoped exclusive lock (`storage/supervisor.lock`) ensures only the owning instance reconciles unfinished runs to `unknown` (`outcome_reason = 'app_restarted'`) on startup (refusing lifecycle availability if reconciliation fails), commits `'unknown'` transactionally before releasing ownership on **Leave running & quit**, and serializes checked project removal (`remove_checked`) with service creation and run starts.
+- `service_runs`: `id` (run UUID PK), `service_id`, `state` (`CHECK` in `'starting'`, `'running'`, `'stopping'`, `'exited'`, `'failed'`, `'unknown'`), `started_at`, `ended_at`, `exit_code`, `signal`, `outcome_reason`, indexed on `(service_id, started_at DESC)` in `0005` plus global `(started_at DESC, id DESC)` and active-state partial index `(started_at DESC, id DESC) WHERE state IN ('starting', 'running', 'stopping')` in `0007_index_service_runs_queries.sql`. Persisted PIDs are omitted intentionally; live process-group control uses in-memory `pidfd` + `/proc/<pid>/stat` `starttime`. The profile-scoped exclusive lock (`storage/supervisor.lock`, verified via `fstat` on the `O_NOFOLLOW` descriptor before `flock`) ensures only the owning instance reconciles unfinished runs to `unknown` (`outcome_reason = 'app_restarted'`) on startup (refusing lifecycle availability if reconciliation fails), commits `'unknown'` transactionally before releasing ownership on **Leave running & quit**, and serializes checked project removal (`remove_checked`) with service creation and run starts.
 
 ## Implemented and planned entities
 
-### Implemented tables (`0001`–`0006`)
+### Implemented tables (`0001`–`0007`)
 | Table | Fields | Constraints & indexes |
 |---|---|---|
-| settings | key, value_json, updated_at | `key` PK; typed validation in Rust |
+| settings | key, value_json, updated_at | `STRICT`; `key` PK; `CHECK (json_valid(value_json))`; typed validation in Rust |
 | projects | id, canonical_path, device, inode, birth_time, created_at, editor_app_id, root_identity | `STRICT`; `UNIQUE(canonical_path)`; POSIX/Btrfs root identity |
-| editor_profiles | id, label, executable, args_json, is_default, created_at | Legacy `0003` table; dormant after switch to GIO desktop IDs |
+| editor_profiles | name, executable, args_template, executable_identity | `STRICT`; `PRIMARY KEY (name, executable)`; absolute path and JSON array `CHECK`s; legacy `0003` table dormant after switch to GIO desktop IDs |
 | service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url, manifest_source, manifest_script_name, approved_script_sha256, approved_script_preview, approval_digest, approved_at, created_at, updated_at | `STRICT`; FK `projects(id) ON DELETE CASCADE`; `UNIQUE(project_id, name)`; manifest coupling `CHECK` |
-| service_runs | id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason | `STRICT`; FK `service_definitions(id) ON DELETE CASCADE`; `idx_service_runs_service_started (service_id, started_at DESC)`; never persists PIDs |
+| service_runs | id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason | `STRICT`; FK `service_definitions(id) ON DELETE CASCADE`; `idx_service_runs_service_started (service_id, started_at DESC)`, `idx_service_runs_started (started_at DESC, id DESC)`, partial `idx_service_runs_active_started`; never persists PIDs |
 
 ### Deferred later-phase entities
 | Table | Fields (logical) | Constraints |

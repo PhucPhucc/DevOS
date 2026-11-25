@@ -32,24 +32,25 @@ pub const CLOSE_RANGE_CLOEXEC_FLAG: i32 = 1 << 2;
 pub const O_CLOEXEC_FLAG: i32 = 0o2000000;
 pub const O_NONBLOCK_FLAG: i32 = 0o4000;
 
-const PR_SET_CHILD_SUBREAPER: i32 = 36;
-const F_SETFD: i32 = 2;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const FD_CLOEXEC: i32 = 1;
-const SIGPIPE_NUM: i32 = 13;
-const SIGCHLD_NUM: i32 = 17;
+pub(crate) const PR_SET_CHILD_SUBREAPER: i32 = 36;
+pub(crate) const F_GETFD: i32 = 1;
+pub(crate) const F_SETFD: i32 = 2;
+pub(crate) const F_GETFL: i32 = 3;
+pub(crate) const F_SETFL: i32 = 4;
+pub(crate) const FD_CLOEXEC: i32 = 1;
+pub(crate) const SIGPIPE_NUM: i32 = 13;
+pub(crate) const SIGCHLD_NUM: i32 = 17;
 const SIG_DFL_FN: usize = 0;
 const SIG_IGN_FN: usize = 1;
-const EINTR_ERRNO: i32 = 4;
-const EAGAIN_ERRNO: i32 = 11;
-const WNOHANG_FLAG: i32 = 1;
-const POLLIN_EVENTS: i16 = 0x0001;
-const POLLERR_EVENTS: i16 = 0x0008;
-const POLLHUP_EVENTS: i16 = 0x0010;
-const POLLNVAL_EVENTS: i16 = 0x0020;
-const SIG_BLOCK_HOW: i32 = 0;
-const SIG_SETMASK_HOW: i32 = 2;
+pub(crate) const EINTR_ERRNO: i32 = 4;
+pub(crate) const EAGAIN_ERRNO: i32 = 11;
+pub(crate) const WNOHANG_FLAG: i32 = 1;
+pub(crate) const POLLIN_EVENTS: i16 = 0x0001;
+pub(crate) const POLLERR_EVENTS: i16 = 0x0008;
+pub(crate) const POLLHUP_EVENTS: i16 = 0x0010;
+pub(crate) const POLLNVAL_EVENTS: i16 = 0x0020;
+pub(crate) const SIG_BLOCK_HOW: i32 = 0;
+pub(crate) const SIG_SETMASK_HOW: i32 = 2;
 const DRAIN_CHUNKS_PER_TURN: usize = 16;
 
 #[repr(C)]
@@ -62,9 +63,16 @@ pub struct RawPollFd {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RawSigSet {
+pub(crate) struct RawSigSet {
     words: [u64; 16],
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<RawPollFd>() == 8);
+    assert!(core::mem::align_of::<RawPollFd>() == 4);
+    assert!(core::mem::size_of::<RawSigSet>() == 128);
+    assert!(core::mem::align_of::<RawSigSet>() == 8);
+};
 
 unsafe extern "C" {
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
@@ -107,6 +115,11 @@ pub struct ShimRequest {
     pub args: Vec<OsString>,
 }
 
+pub fn is_shim_request(mut arguments: impl Iterator<Item = OsString>) -> bool {
+    let _ = arguments.next();
+    arguments.next().as_deref() == Some(std::ffi::OsStr::new(SHIM_ARGUMENT))
+}
+
 pub fn parse_shim_request(mut arguments: impl Iterator<Item = OsString>) -> Option<ShimRequest> {
     let _program = arguments.next()?;
     if arguments.next().as_deref() != Some(std::ffi::OsStr::new(SHIM_ARGUMENT)) {
@@ -138,8 +151,14 @@ pub fn decode_status_frame(frame: &[u8; STATUS_FRAME_LEN]) -> (u8, i32, i32) {
     (tag, value, aux)
 }
 
-pub fn close_extra_fds_from(first_fd: u32) -> bool {
-    // SAFETY: `close_range` closes all open descriptors in `[first_fd, u32::MAX]`.
+/// Closes all open file descriptors in `[first_fd, u32::MAX]`.
+///
+/// # Safety
+/// Must only be called in a fresh single-threaded worker or shim process before GTK or runtime
+/// threads start, where no live Rust object (`OwnedFd`, `File`, etc.) owns any descriptor
+/// `>= first_fd`.
+pub unsafe fn close_extra_fds_from(first_fd: u32) -> bool {
+    // SAFETY: Caller guarantees no Rust object owns descriptors in `[first_fd, u32::MAX]`.
     unsafe { close_range(first_fd, u32::MAX, 0) == 0 }
 }
 
@@ -259,9 +278,25 @@ fn read_and_decode_env(fd: RawFd) -> Result<Vec<CString>, EnvPayloadError> {
     decode_env_payload(&bytes)
 }
 
-pub fn run_shim(request: ShimRequest, descriptors_closed: bool) -> ExitCode {
+/// Executes the per-run child-subreaper shim, launches the approved target process, and reaps
+/// all direct and adopted descendants.
+///
+/// # Safety
+/// Must only be called in a fresh single-threaded process before GTK or runtime threads start,
+/// after closing inherited descriptors `>= SHIM_FIRST_CLOSED_FD`, and with exclusive ownership of
+/// descriptors `3..=11` (`SHIM_PID_FD..=SHIM_STDERR_DRAIN_FD`), as this function wraps them in
+/// `OwnedFd`/`File` and invokes `fork()`.
+pub unsafe fn run_shim(request: ShimRequest, descriptors_closed: bool) -> ExitCode {
     if !descriptors_closed {
         return ExitCode::from(111);
+    }
+
+    for stdio_fd in [0, 1, 2] {
+        // SAFETY: Verify standard descriptors `0..=2` are open before `pipe2` so `err_fds`
+        // cannot allocate `0`, `1`, or `2` and be clobbered by `dup2` before `execve`.
+        if unsafe { fcntl(stdio_fd, F_GETFD) } < 0 {
+            return ExitCode::from(113);
+        }
     }
 
     // SAFETY: Ignore `SIGPIPE` so if DevOS closes the status pipe early (e.g. Leave running & quit
@@ -340,6 +375,7 @@ pub fn run_shim(request: ShimRequest, descriptors_closed: bool) -> ExitCode {
         return ExitCode::from(115);
     }
 
+    // SAFETY: `getpid()` is async-signal-safe and has no preconditions.
     let shim_pid = unsafe { getpid() } as u32;
 
     // SAFETY: All `CString` / `argv` / `envp` allocations completed before `fork()`. The child
@@ -348,6 +384,7 @@ pub fn run_shim(request: ShimRequest, descriptors_closed: bool) -> ExitCode {
     // directly so glibc never falls back to `/bin/sh` on `ENOEXEC`.
     let forked = unsafe { fork() };
     if forked < 0 {
+        // SAFETY: `err_fds` holds two open pipe descriptors created by `pipe2` above.
         unsafe {
             let _ = close(err_fds[0]);
             let _ = close(err_fds[1]);
@@ -443,6 +480,7 @@ pub fn run_shim(request: ShimRequest, descriptors_closed: bool) -> ExitCode {
         }
     }
 
+    // SAFETY: Close the child's write end of `err_fds` in the parent shim so EOF signals `execve`.
     unsafe {
         let _ = close(err_fds[1]);
     }
@@ -509,6 +547,11 @@ pub fn run_shim(request: ShimRequest, descriptors_closed: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Closes fixed shim control/stdio descriptors inside the forked child before `execve` or error exit.
+///
+/// # Safety
+/// Must only be called in the post-`fork()` child process before `execve` or `_exit`, where
+/// descriptors `3..=11` belong exclusively to the shim handshake/stdio setup.
 unsafe fn close_child_shim_fds() {
     for fd in [
         SHIM_PID_FD,
@@ -520,12 +563,19 @@ unsafe fn close_child_shim_fds() {
         SHIM_STDOUT_DRAIN_FD,
         SHIM_STDERR_DRAIN_FD,
     ] {
+        // SAFETY: Closing an already-closed descriptor in this fixed range returns `EBADF` harmlessly.
         let _ = unsafe { close(fd) };
     }
 }
 
+/// Writes a 4-byte `errno` to `err_write` and terminates the post-`fork()` child via `_exit`.
+///
+/// # Safety
+/// Must only be called in the post-`fork()` child with a valid `err_write` pipe descriptor; uses
+/// only async-signal-safe `write`, `close`, and `_exit`.
 unsafe fn write_errno_and_exit(err_write: RawFd, errno: i32, exit_code: i32) -> ! {
     let bytes = errno.to_ne_bytes();
+    // SAFETY: `bytes` is a stack-allocated 4-byte array; `write`, `close`, and `_exit` are async-signal-safe.
     let _ = unsafe { write(err_write, bytes.as_ptr().cast(), bytes.len()) };
     let _ = unsafe { close(err_write) };
     unsafe { _exit(exit_code) }
@@ -568,6 +618,7 @@ fn reap_remaining_until_echild(
                 match err.raw_os_error() {
                     Some(EINTR_ERRNO) => continue,
                     _ => {
+                        // SAFETY: `unblocked_mask` was initialized via `sigprocmask` above.
                         unsafe {
                             let _ = sigprocmask(
                                 SIG_SETMASK_HOW,
@@ -607,12 +658,14 @@ fn reap_remaining_until_echild(
         if draining && stdout_drain.is_none() && stderr_drain.is_none() {
             // Both streams hit EOF and `status_file` is closed; block in `waitpid` at 0% CPU until `ECHILD`.
             let mut raw_status: i32 = 0;
+            // SAFETY: `raw_status` is a valid stack `i32`; blocking `waitpid(-1, ..., 0)` reaps adopted descendants.
             let pid = unsafe { waitpid(-1, &mut raw_status, 0) };
             if pid < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINTR_ERRNO) {
                     continue;
                 }
+                // SAFETY: `unblocked_mask` was initialized via `sigprocmask` at function entry.
                 unsafe {
                     let _ = sigprocmask(SIG_SETMASK_HOW, &unblocked_mask, core::ptr::null_mut());
                 }

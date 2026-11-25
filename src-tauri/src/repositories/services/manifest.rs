@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     env::ExecutionEnv,
-    validation::{display_text, resolve_executable},
+    validation::{display_text, is_valid_manifest_script_name, resolve_executable},
 };
 
 pub const MAX_PACKAGE_JSON_BYTES: usize = 256 * 1024;
@@ -119,7 +119,10 @@ pub fn read_package_json_scripts(root_fd: impl AsFd) -> PackageJsonRead {
         "package.json",
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV,
     ) {
         Ok(fd) => fd,
         Err(Errno::NOENT | Errno::NOTDIR) => {
@@ -211,13 +214,17 @@ pub fn suggest_scripts_with_env(
             suggestions: Vec::new(),
         },
         PackageJsonRead::Ok(entries) => {
-            let truncated = entries.len() > MAX_SCRIPT_SUGGESTIONS;
+            let runnable_entries: Vec<&(String, String)> = entries
+                .iter()
+                .filter(|(name, _)| is_valid_manifest_script_name(name))
+                .collect();
+            let truncated = runnable_entries.len() > MAX_SCRIPT_SUGGESTIONS;
             let script_lookup: HashMap<&str, &str> = entries
                 .iter()
                 .map(|(name, command)| (name.as_str(), command.as_str()))
                 .collect();
-            let suggestions = entries
-                .iter()
+            let suggestions = runnable_entries
+                .into_iter()
                 .take(MAX_SCRIPT_SUGGESTIONS)
                 .map(|(script_name, raw_main)| {
                     let pre_key = format!("pre{script_name}");
@@ -252,6 +259,9 @@ pub fn read_script_entry(
     root_fd: impl AsFd,
     script_name: &str,
 ) -> Result<Option<ScriptEntry>, ManifestReadStatus> {
+    if !is_valid_manifest_script_name(script_name) {
+        return Ok(None);
+    }
     match read_package_json_scripts(root_fd) {
         PackageJsonRead::Failure(status) => Err(status),
         PackageJsonRead::Ok(entries) => {
