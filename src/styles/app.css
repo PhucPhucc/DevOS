@@ -568,6 +568,39 @@ kbd {
 .status-indicator[data-tone='danger'] { color: var(--color-danger); }
 
 .empty-state, .error-state, .capability-banner { display: grid; justify-items: start; gap: var(--space-1); padding: var(--space-3); }
+
+.route-content[data-view='/linux'] { overflow: hidden; }
+.linux-views, .linux-inventory-status {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3);
+}
+.linux-views { flex: none; border-block-end: 1px solid var(--color-border); }
+.linux-views [aria-pressed='true'] { background: var(--color-active); border-color: var(--color-border-selected); }
+.linux-overview { display: grid; flex: 1; min-height: 0; align-content: start; gap: var(--space-3); padding: var(--space-3); overflow: auto; }
+.linux-os-fields { display: grid; grid-template-columns: minmax(0, 10rem) minmax(0, 1fr); gap: var(--space-2) var(--space-3); }
+.linux-os-fields dt { color: var(--color-muted); }
+.linux-os-fields dd { overflow-wrap: anywhere; }
+.linux-packages, .linux-units, .linux-dotfiles { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+.linux-inventory-source { padding-inline-end: var(--space-2); }
+.linux-package-results { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+:is(.linux-package-results, .linux-unit-results):focus-visible { outline-offset: -2px; }
+:is(.linux-package-results, .linux-unit-results) .data-table { table-layout: fixed; }
+:is(.linux-package-results, .linux-unit-results) .data-table :is(th, td) { overflow-wrap: anywhere; }
+.linux-package-results .data-table th:first-child { width: 32%; }
+.linux-unit-results .data-table th:first-child { width: 42%; }
+.linux-unit-results .data-table td { vertical-align: top; padding-block: var(--space-2); }
+.linux-unit-description { font-size: 12px; }
+.linux-unit-details { display: grid; gap: var(--space-2); overflow-wrap: anywhere; }
+.linux-unit-details .linux-os-fields { grid-template-columns: minmax(0, 6rem) minmax(0, 1fr); }
+.linux-unit-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.linux-dotfile-preview { display: grid; gap: var(--space-2); overflow-wrap: anywhere; }
+.linux-dotfile-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-2); background: var(--color-surface-subtle); }
+.linux-backup-history h2 { padding: var(--space-2) var(--space-3); }
+.linux-backup-history .data-table { table-layout: fixed; }
+.linux-backup-history .data-table th:first-child { width: 52%; }
+.linux-backup-history .data-table :is(th, td) { overflow-wrap: anywhere; }
+.linux-backup-history .data-table:has([data-column='actions']) th:first-child { width: 40%; }
+.linux-backup-history [data-column='actions'] button { white-space: normal; }
+.linux-dotfile-preview [aria-pressed='true'] { background: var(--color-active); border-color: var(--color-border-selected); }
 .error-state [role='alert'] { color: var(--color-danger); }
 .capability-banner { border-block: 1px solid var(--color-border); background: var(--color-surface-subtle); }
 

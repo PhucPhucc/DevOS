@@ -172,7 +172,7 @@ fn versioned_upgrade_preserves_preference() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(upgraded.get().await.unwrap(), saved);
         assert!(upgraded.projects().list().await.unwrap().is_empty());
         assert!(upgraded.services().list().await.unwrap().is_empty());
@@ -279,7 +279,7 @@ fn v4_to_v5_upgrade_preserves_projects_and_adds_service_tables() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(upgraded.get().await.unwrap(), saved_pref);
         assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
         assert_eq!(
@@ -364,7 +364,7 @@ fn v5_to_v6_upgrade_preserves_projects_services_runs_and_legacy_null_root_identi
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let root_identity: Option<String> =
             sqlx::query_scalar("SELECT root_identity FROM projects WHERE id = ?")
@@ -530,7 +530,7 @@ fn v6_to_v7_upgrade_preserves_active_and_terminal_service_runs_and_uses_indexes(
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT id, state, started_at FROM service_runs ORDER BY started_at DESC, id DESC",
@@ -580,11 +580,12 @@ fn v6_to_v7_upgrade_preserves_active_and_terminal_service_runs_and_uses_indexes(
         .unwrap();
         assert_eq!(active_rows.len(), 3);
 
-        let checksums: Vec<(i64, String)> =
-            sqlx::query_as("SELECT version, hex(checksum) FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&upgraded.pool)
-                .await
-                .unwrap();
+        let checksums: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT version, hex(checksum) FROM _sqlx_migrations WHERE version <= 7 ORDER BY version",
+        )
+        .fetch_all(&upgraded.pool)
+        .await
+        .unwrap();
         assert_eq!(
             checksums,
             vec![
@@ -844,5 +845,141 @@ fn docker_enabled_persists_independently_and_rejects_corrupt_json() {
 
         reopened.pool.close().await;
         store.pool.close().await;
+    });
+}
+
+#[test]
+fn v7_to_v8_upgrade_preserves_docker_settings_and_enforces_config_backup_constraints() {
+    use sqlx::Row;
+
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let migrations = fixture.path().join("v7-migrations");
+        fs::create_dir(&migrations).unwrap();
+        for (name, sql) in [
+            ("0001_create_settings.sql", INITIAL_MIGRATION),
+            (
+                "0002_create_projects.sql",
+                include_str!("../../../migrations/0002_create_projects.sql"),
+            ),
+            (
+                "0003_create_editor_profiles.sql",
+                include_str!("../../../migrations/0003_create_editor_profiles.sql"),
+            ),
+            (
+                "0004_add_project_editor_app_id.sql",
+                include_str!("../../../migrations/0004_add_project_editor_app_id.sql"),
+            ),
+            (
+                "0005_create_services.sql",
+                include_str!("../../../migrations/0005_create_services.sql"),
+            ),
+            (
+                "0006_add_project_root_identity.sql",
+                include_str!("../../../migrations/0006_add_project_root_identity.sql"),
+            ),
+            (
+                "0007_index_service_runs_queries.sql",
+                include_str!("../../../migrations/0007_index_service_runs_queries.sql"),
+            ),
+        ] {
+            fs::write(migrations.join(name), sql).unwrap();
+        }
+        let migrator = Migrator::new(migrations).await.unwrap();
+        let app_data = isolated_app_data(&fixture);
+        let v7_store = SettingsRepository::open_with_migrator(&app_data, &migrator)
+            .await
+            .unwrap();
+
+        let saved_settings = v7_store
+            .update(SettingsPatch {
+                motion_preference: Some(MotionPreference::Reduced),
+                docker_enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        let folder = fixture.path().join("v7-project");
+        fs::create_dir(&folder).unwrap();
+        v7_store.projects().register(folder).await.unwrap();
+        v7_store.pool.close().await;
+
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 8);
+        assert_eq!(upgraded.get().await.unwrap(), saved_settings);
+        assert!(upgraded.get().await.unwrap().docker_enabled);
+        assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
+
+        let v8_checksum: String =
+            sqlx::query_scalar("SELECT hex(checksum) FROM _sqlx_migrations WHERE version = 8")
+                .fetch_one(&upgraded.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            v8_checksum,
+            "7C2D1A1BA07952D0267BE7E0355ECB32A3A63C954E2FAC5ADD8FF062B89CC9642C0E5EFF8DA737174982A2BD13A11DA1"
+        );
+
+        let backup_plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM config_backups ORDER BY created_at DESC, id DESC LIMIT 50",
+        )
+        .fetch_all(&upgraded.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>(3))
+        .collect();
+        assert!(
+            backup_plan
+                .iter()
+                .any(|detail| detail.contains("idx_config_backups_created")),
+            "expected idx_config_backups_created in query plan, got {backup_plan:?}"
+        );
+
+        let id = "11111111-2222-4333-8444-555555555555";
+        let valid_checksum = "a".repeat(64);
+        let valid_path = format!("config-backups/{id}.backup");
+        for (target, backup_path, checksum, size_bytes) in [
+            ("bash", valid_path.as_str(), valid_checksum.as_str(), 12i64),
+            ("niri", "config-backups/other.backup", &valid_checksum, 12),
+            ("niri", &valid_path, &"A".repeat(64), 12),
+            ("niri", &valid_path, &"a".repeat(63), 12),
+            ("niri", &valid_path, &valid_checksum, -1),
+            ("niri", &valid_path, &valid_checksum, 131073),
+        ] {
+            let err = sqlx::query(
+                "INSERT INTO config_backups (id, target, original_path, backup_path, checksum, size_bytes, created_at)
+                 VALUES (?, ?, '/home/user/.config/niri/config.kdl', ?, ?, ?, '2026-11-29T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(target)
+            .bind(backup_path)
+            .bind(checksum)
+            .bind(size_bytes)
+            .execute(&upgraded.pool)
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, sqlx::Error::Database(_)),
+                "expected CHECK failure for ({target}, {backup_path}, {checksum}, {size_bytes})"
+            );
+        }
+
+        sqlx::query(
+            "INSERT INTO config_backups (id, target, original_path, backup_path, checksum, size_bytes, created_at)
+             VALUES (?, 'niri', '/home/user/.config/niri/config.kdl', ?, ?, 131072, '2026-11-29T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(&valid_path)
+        .bind(&valid_checksum)
+        .execute(&upgraded.pool)
+        .await
+        .unwrap();
+
+        upgraded.pool.close().await;
     });
 }

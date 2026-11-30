@@ -1,4 +1,4 @@
-import { Activity, Box, Folder, LayoutDashboard, Network, Settings } from 'lucide-react';
+import { Activity, Box, Folder, Info, LayoutDashboard, Network, Settings } from 'lucide-react';
 
 export const routes = [
   { to: '/', label: 'Overview', icon: LayoutDashboard },
@@ -6,6 +6,7 @@ export const routes = [
   { to: '/services', label: 'Services', icon: Network },
   { to: '/system', label: 'System', icon: Activity },
   { to: '/containers', label: 'Containers', icon: Box },
+  { to: '/linux', label: 'Linux', icon: Info },
   { to: '/settings', label: 'Settings', icon: Settings },
 ] as const;
 

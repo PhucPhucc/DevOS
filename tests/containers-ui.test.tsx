@@ -43,6 +43,7 @@ const router = createRouter({
     createRoute({ getParentRoute: () => root, path: '/services' }),
     createRoute({ getParentRoute: () => root, path: '/system' }),
     createRoute({ getParentRoute: () => root, path: '/containers' }),
+    createRoute({ getParentRoute: () => root, path: '/linux' }),
     createRoute({ getParentRoute: () => root, path: '/settings' }),
   ]),
 });
@@ -187,13 +188,14 @@ function render(overrides: Partial<ComponentProps<typeof ContainersScreen>> = {}
   );
 }
 
-test('navigation includes Containers before Settings with 6 routes', () => {
+test('navigation preserves Containers and includes Linux before Settings', () => {
   expect(routes.map((r) => r.to)).toEqual([
     '/',
     '/workspace',
     '/services',
     '/system',
     '/containers',
+    '/linux',
     '/settings',
   ]);
 });

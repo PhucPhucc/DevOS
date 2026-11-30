@@ -1,4 +1,6 @@
 mod containers;
+mod dotfiles;
+mod linux;
 mod listeners;
 mod services;
 mod workspace;
@@ -146,6 +148,11 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         .manage(Metrics::default())
         .manage(crate::listeners::Listeners::default())
         .manage(Containers::default())
+        .manage(std::sync::Arc::new(linux::LinuxReads::default()))
+        .manage(std::sync::Arc::new(dotfiles::DotfileOperations::default()))
+        .manage(std::sync::Arc::new(
+            crate::linux::dotfiles::DotfileWriteGate::default(),
+        ))
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             get_settings,
@@ -177,7 +184,16 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             containers::list_containers,
             containers::get_container_details,
             containers::container_action,
-            containers::get_container_logs
+            containers::get_container_logs,
+            linux::get_os_info,
+            linux::list_packages,
+            linux::list_units,
+            linux::user_unit_action,
+            dotfiles::preview_config_change,
+            dotfiles::list_config_backups,
+            dotfiles::create_config_backup,
+            dotfiles::preview_config_restore,
+            dotfiles::restore_config_backup
         ])
 }
 

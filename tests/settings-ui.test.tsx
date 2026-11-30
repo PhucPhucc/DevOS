@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
-import { MutationObserver, QueryClient } from '@tanstack/react-query';
+import { MutationObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StorageStatus } from '../src/components/ui/storage-status';
-import { motionSaveOptions, settingsKey, storageFeedback } from '../src/features/settings/settings-storage';
+import { SettingsPage } from '../src/features/settings/settings-page';
+import { motionSaveOptions, settingsKey, SettingsProvider, storageFeedback } from '../src/features/settings/settings-storage';
 import type { Settings } from '../src/ipc/settings';
 
 test('storage readiness keeps startup, denied, and unavailable states distinct', () => {
@@ -53,5 +54,20 @@ test('a save updates the shared preference only after native confirmation', asyn
   });
   await expect(dockerSave.mutate({ dockerEnabled: true })).resolves.toEqual(dockerCommitted);
   expect(client.getQueryData<Settings>(settingsKey)).toEqual(dockerCommitted);
+  client.clear();
+});
+
+test('SettingsPage shortcuts list reflects all 7 primary views including Linux units', () => {
+  const client = new QueryClient();
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <SettingsProvider>
+        <SettingsPage />
+      </SettingsProvider>
+    </QueryClientProvider>,
+  );
+  expect(html).toContain('Ctrl+1…7');
+  expect(html).not.toContain('Ctrl+1…6');
+  expect(html).toContain('unit rows');
   client.clear();
 });

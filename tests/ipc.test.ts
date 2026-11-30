@@ -11,6 +11,26 @@ import {
   type ContainerLogs,
 } from '../src/ipc/containers';
 import {
+  createConfigBackup,
+  getOsInfo,
+  listConfigBackups,
+  listPackages,
+  listUnits,
+  previewConfigRestore,
+  previewDotfile,
+  restoreConfigBackup,
+  userUnitAction,
+  type ConfigBackup,
+  type CreateBackupResult,
+  type DotfilePreview,
+  type DotfileRestorePreview,
+  type OsInfo,
+  type PackageInventory,
+  type RestoreBackupResult,
+  type UnitInventory,
+  type UserUnitActionResult,
+} from '../src/ipc/linux';
+import {
   getListenerCounts,
   getListenerProcesses,
   listListeners,
@@ -974,6 +994,195 @@ test('containers IPC wrappers cover list_containers and get_container_details an
       message: 'Docker integration is disabled in Settings.',
       retryable: false,
     });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('linux and dotfile IPC wrappers cover all 9 commands, enforce visibility gate, and normalize errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const page = { visibilityState: 'hidden' };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+
+  const calls: { cmd: string; payload: unknown }[] = [];
+  const sha = 'a'.repeat(64);
+  const revision = 'b'.repeat(64);
+  const osInfo: OsInfo = {
+    sampledAt: '2026-11-29T09:00:00Z',
+    distribution: { status: 'ready', name: 'Fedora Linux 44', id: 'fedora', versionId: '44' },
+    kernelRelease: '7.3.4-200.fc44.x86_64',
+    architecture: 'x86_64',
+  };
+  const packageInventory: PackageInventory = {
+    sampledAt: '2026-11-29T09:00:00Z',
+    rpm: { status: 'ready', packages: [{ name: 'bash', architecture: 'x86_64', version: '5.2', branch: null }] },
+    flatpakUser: { status: 'ready', packages: [] },
+    flatpakSystem: { status: 'unavailable', issue: 'sourceMissing' },
+  };
+  const unitInventory: UnitInventory = {
+    sampledAt: '2026-11-29T09:00:00Z',
+    units: [{
+      name: 'demo.service',
+      runtime: { description: 'Demo', loadState: 'loaded', activeState: 'active', subState: 'running' },
+      unitFileState: 'enabled',
+    }],
+    runtimeIssue: null,
+    unitFilesIssue: null,
+  };
+  const actionResult: UserUnitActionResult = { outcome: 'completed' };
+  const preview: DotfilePreview = {
+    path: '/home/user/.config/niri/config.kdl',
+    sha256: sha,
+    sizeBytes: 12,
+    content: '// config',
+    redacted: false,
+    truncated: false,
+  };
+  const backup: ConfigBackup = {
+    id: 'b1',
+    target: 'niri',
+    originalPath: preview.path,
+    sha256: sha,
+    sizeBytes: 12,
+    createdAt: '2026-11-29T09:00:00Z',
+  };
+  const createResult: CreateBackupResult = { outcome: 'created', backup };
+  const restorePreview: DotfileRestorePreview = {
+    revision,
+    current: preview,
+    backup: preview,
+    alreadyMatches: true,
+  };
+  const restoreResult: RestoreBackupResult = {
+    outcome: 'restored',
+    sha256: sha,
+    safetyBackup: backup,
+  };
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      throw new Error(`Should not invoke ${cmd} while hidden`);
+    });
+
+    for (const run of [() => getOsInfo(), () => listPackages(), () => listUnits('user')]) {
+      await expect(run()).rejects.toEqual({
+        code: 'UNAVAILABLE',
+        message: 'Linux inventory is paused while the window is hidden.',
+        retryable: true,
+      });
+    }
+    for (const run of [() => previewDotfile('niri'), () => listConfigBackups(), () => previewConfigRestore('b1')]) {
+      await expect(run()).rejects.toEqual({
+        code: 'UNAVAILABLE',
+        message: 'Dotfile access is paused while the window is hidden.',
+        retryable: true,
+      });
+    }
+    expect(calls).toEqual([]);
+
+    page.visibilityState = 'visible';
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      switch (cmd) {
+        case 'get_os_info':
+          return osInfo;
+        case 'list_packages':
+          return packageInventory;
+        case 'list_units':
+          return unitInventory;
+        case 'user_unit_action':
+          return actionResult;
+        case 'preview_config_change':
+          return preview;
+        case 'list_config_backups':
+          return [backup];
+        case 'create_config_backup':
+          return createResult;
+        case 'preview_config_restore':
+          return restorePreview;
+        case 'restore_config_backup':
+          return restoreResult;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    expect(await getOsInfo()).toEqual(osInfo);
+    expect(await listPackages()).toEqual(packageInventory);
+    expect(await listUnits('user')).toEqual(unitInventory);
+    expect(await userUnitAction({ unitName: 'demo.service', action: 'restart' })).toEqual(actionResult);
+    expect(await previewDotfile('niri')).toEqual(preview);
+    expect(await listConfigBackups()).toEqual([backup]);
+    expect(await createConfigBackup('niri', sha)).toEqual(createResult);
+    expect(await previewConfigRestore('b1')).toEqual(restorePreview);
+    expect(await restoreConfigBackup('b1', revision)).toEqual(restoreResult);
+
+    expect(calls).toEqual([
+      { cmd: 'get_os_info', payload: {} },
+      { cmd: 'list_packages', payload: {} },
+      { cmd: 'list_units', payload: { scope: 'user' } },
+      { cmd: 'user_unit_action', payload: { unitName: 'demo.service', action: 'restart' } },
+      { cmd: 'preview_config_change', payload: { target: 'niri' } },
+      { cmd: 'list_config_backups', payload: {} },
+      { cmd: 'create_config_backup', payload: { target: 'niri', expectedSha256: sha } },
+      { cmd: 'preview_config_restore', payload: { backupId: 'b1' } },
+      { cmd: 'restore_config_backup', payload: { backupId: 'b1', expectedRevision: revision } },
+    ]);
+
+    mockIPC((cmd) => {
+      if (cmd === 'preview_config_change') {
+        return Promise.reject({
+          code: 'PERMISSION_DENIED',
+          message: 'DevOS could not verify safe ownership or access.',
+          retryable: false,
+        });
+      }
+      if (cmd === 'list_units') {
+        return Promise.reject({
+          code: 'TIMEOUT',
+          message: 'Reading systemd units took too long.',
+          retryable: true,
+        });
+      }
+      return Promise.reject('raw dbus /run/user/1000 error');
+    });
+
+    await expect(previewDotfile('niri')).rejects.toEqual({
+      code: 'PERMISSION_DENIED',
+      message: 'DevOS could not verify safe ownership or access.',
+      retryable: false,
+    });
+    await expect(listUnits('system')).rejects.toEqual({
+      code: 'TIMEOUT',
+      message: 'Reading systemd units took too long.',
+      retryable: true,
+    });
+
+    mockIPC(() => Promise.reject('raw dbus /run/user/1000 error'));
+    for (const [run, fallback] of [
+      [() => getOsInfo(), 'DevOS could not read OS information.'],
+      [() => listPackages(), 'DevOS could not read installed packages.'],
+      [() => listUnits('user'), 'DevOS could not read systemd units.'],
+      [() => userUnitAction({ unitName: 'demo.service', action: 'start' }), 'DevOS could not complete the user service action.'],
+      [() => previewDotfile('foot'), 'DevOS could not preview this configuration file.'],
+      [() => listConfigBackups(), 'DevOS could not read backup history.'],
+      [() => createConfigBackup('foot', sha), 'DevOS could not create the backup.'],
+      [() => previewConfigRestore('b1'), 'DevOS could not preview this restore.'],
+      [() => restoreConfigBackup('b1', revision), 'DevOS could not complete the restore.'],
+    ] as const) {
+      await expect(run()).rejects.toEqual({
+        code: 'INTERNAL',
+        message: fallback,
+        retryable: false,
+      });
+    }
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

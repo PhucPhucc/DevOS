@@ -215,6 +215,27 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
             json!({"containerId": "abcdef012345", "action": "start"}),
         ),
         ("get_container_logs", json!({"containerId": "abcdef012345"})),
+        ("get_os_info", json!({})),
+        ("list_packages", json!({})),
+        ("list_units", json!({"scope": "user"})),
+        (
+            "user_unit_action",
+            json!({"unitName": "demo.service", "action": "start"}),
+        ),
+        ("preview_config_change", json!({"target": "niri"})),
+        ("list_config_backups", json!({})),
+        (
+            "create_config_backup",
+            json!({"target": "niri", "expectedSha256": "a".repeat(64)}),
+        ),
+        (
+            "preview_config_restore",
+            json!({"backupId": uuid::Uuid::nil()}),
+        ),
+        (
+            "restore_config_backup",
+            json!({"backupId": uuid::Uuid::nil(), "expectedRevision": "a".repeat(64)}),
+        ),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -229,6 +250,104 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
     }
     assert!(invoke(&main, "plugin:event|listen", APP_ORIGIN, json!({})).is_err());
     assert!(invoke(&main, "plugin:dialog|open", APP_ORIGIN, json!({})).is_err());
+}
+
+#[test]
+fn linux_inventory_requires_an_empty_json_object() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    for command in ["get_os_info", "list_packages"] {
+        for body in [
+            json!({"path": "/tmp"}),
+            json!({"command": "rpm"}),
+            json!([]),
+            json!(null),
+        ] {
+            assert_eq!(
+                invoke(&main, command, APP_ORIGIN, body).unwrap_err()["code"],
+                "INVALID_INPUT"
+            );
+        }
+    }
+}
+
+#[test]
+fn dotfile_commands_reject_paths_unlisted_targets_and_invalid_checksums() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    for (command, body) in [
+        ("preview_config_change", json!({"target": "bash"})),
+        (
+            "preview_config_change",
+            json!({"target": "niri", "path": "/tmp/config"}),
+        ),
+        ("list_config_backups", json!({"target": "foot"})),
+        (
+            "create_config_backup",
+            json!({"target": "foot", "expectedSha256": "invalid"}),
+        ),
+        (
+            "create_config_backup",
+            json!({"target": "foot", "expectedSha256": "a".repeat(64), "backupPath": "/tmp/out"}),
+        ),
+        ("preview_config_restore", json!({"backupId": "../backup"})),
+        (
+            "restore_config_backup",
+            json!({"backupId": uuid::Uuid::nil(), "expectedRevision": "bad"}),
+        ),
+        (
+            "restore_config_backup",
+            json!({"backupId": uuid::Uuid::nil(), "expectedRevision": "a".repeat(64), "path": "/tmp/out"}),
+        ),
+    ] {
+        assert_eq!(
+            invoke(&main, command, APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
+}
+
+#[test]
+fn systemd_inventory_requires_exactly_one_supported_scope() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    for body in [
+        json!({}),
+        json!({"scope": "remote"}),
+        json!({"scope": "User"}),
+        json!({"scope": null}),
+        json!({"scope": "user", "address": "unix:path=/tmp/socket"}),
+        json!({"scope": "system", "method": "ListUnits"}),
+        json!([]),
+    ] {
+        assert_eq!(
+            invoke(&main, "list_units", APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
+}
+
+#[test]
+fn systemd_user_actions_reject_scope_overrides_non_services_and_unsupported_actions() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    for body in [
+        json!({"unitName": "demo.service", "action": "start", "scope": "system"}),
+        json!({"unitName": "demo.service", "action": "start", "mode": "replace"}),
+        json!({"unitName": "demo.service", "action": "enable"}),
+        json!({"unitName": "demo.timer", "action": "stop"}),
+        json!({"unitName": "../demo.service", "action": "restart"}),
+        json!({"unitName": "demo@.service", "action": "start"}),
+    ] {
+        assert_eq!(
+            invoke(&main, "user_unit_action", APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
 }
 
 #[test]

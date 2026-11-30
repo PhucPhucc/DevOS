@@ -1,5 +1,6 @@
 import { createHashHistory, createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
 import { ContainersPage } from '../features/containers/containers-page';
+import { LinuxPage } from '../features/linux/linux-page';
 import { OverviewPage } from '../features/overview/overview-page';
 import { ServicesPage } from '../features/services/services-page';
 import { SettingsPage } from '../features/settings/settings-page';
@@ -19,6 +20,7 @@ const workspace = createRoute({
 const system = createRoute({ getParentRoute: () => root, path: '/system', component: SystemPage });
 const services = createRoute({ getParentRoute: () => root, path: '/services', component: ServicesPage });
 const containers = createRoute({ getParentRoute: () => root, path: '/containers', component: ContainersPage });
+const linux = createRoute({ getParentRoute: () => root, path: '/linux', component: LinuxPage });
 
 function WorkspaceRoute() {
   const { project } = workspace.useSearch();
@@ -30,7 +32,7 @@ function WorkspaceRoute() {
 
 export const router = createRouter({
   history: createHashHistory(),
-  routeTree: root.addChildren([overview, workspace, services, system, containers, settings]),
+  routeTree: root.addChildren([overview, workspace, services, system, containers, linux, settings]),
 });
 
 declare module '@tanstack/react-router' {

@@ -10,7 +10,10 @@ Tauri capability files must be reviewed per window; expose only necessary core/p
 | Stop owned service | Live run ID and verified ownership; confirmation when disruptive |
 | Docker list | User-enabled integration, existing socket permissions |
 | Docker start/stop | Target-specific confirmation; no permission escalation |
-| systemd user service | Explicit action, user scope only initially |
-| Dotfile write | Approved exact path, preview, backup, restore |
+| Read OS and installed packages | Unprivileged local reads using fixed queries |
+| Read systemd units | Unprivileged User or System bus reads through the scoped `list_units` command |
+| Start, stop or restart a systemd user service | Native confirmation for the exact service and action, then revalidate against the current user's manager and reject observed daemon reloads |
+| Preview and back up a dotfile | Explicit preview of an allowlisted user file, native confirmation for backup, private target storage and post-confirmation source revalidation |
+| Restore a dotfile | Checksum-verified backup, reviewed original path, native confirmation and source revalidation. Back up the current file and verify that its group, mode and POSIX access ACL can be reproduced before replacing it. |
 | System package writes | Disabled until privilege model reviewed |
 Never request blanket sudo. Permission errors must name the missing capability and safe manual alternatives, not modify host permissions automatically. Settings show available/denied/unsupported states. Test renderer cannot invoke unintended operations.

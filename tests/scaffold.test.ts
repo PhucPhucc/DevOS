@@ -65,6 +65,15 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-get-container-details',
     'allow-container-action',
     'allow-get-container-logs',
+    'allow-get-os-info',
+    'allow-list-packages',
+    'allow-list-units',
+    'allow-user-unit-action',
+    'allow-preview-config-change',
+    'allow-list-config-backups',
+    'allow-create-config-backup',
+    'allow-preview-config-restore',
+    'allow-restore-config-backup',
   ]);
 });
 

@@ -15,7 +15,10 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
 };
 
-use crate::{listeners::Listeners, metrics::Metrics, services::ServiceSupervisor};
+use crate::{
+    linux::dotfiles::DotfileWriteGate, listeners::Listeners, metrics::Metrics,
+    services::ServiceSupervisor,
+};
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
 const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -144,6 +147,9 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             };
             api.prevent_close();
             let supervisor = supervisor.inner().clone();
+            let dotfile_writes = app_handle
+                .try_state::<Arc<DotfileWriteGate>>()
+                .map(|state| state.inner().clone());
             let window_for_prompt = close_window.clone();
             let allow_close = Arc::clone(&allow_close);
             let closing_prompt_open = Arc::clone(&closing_prompt_open);
@@ -157,6 +163,7 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
                     &allow_close,
                     &closing_prompt_open,
                     modal_guard,
+                    dotfile_writes.as_deref(),
                     move || win_close.close().is_ok(),
                     async move |active_count| {
                         prompt_close_with_running_services(&win_prompt, active_count).await
@@ -197,6 +204,7 @@ async fn run_close_request_flow(
     allow_close: &AtomicBool,
     closing_prompt_open: &AtomicBool,
     modal_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    dotfile_writes: Option<&DotfileWriteGate>,
     close_window: impl FnOnce() -> bool,
     prompt_choice: impl AsyncFnOnce(usize) -> ShutdownChoice,
     on_stop_failed: impl AsyncFnOnce(),
@@ -204,50 +212,48 @@ async fn run_close_request_flow(
 ) {
     let _modal_guard = modal_guard;
     let active_count = supervisor.begin_close_check().await;
-    if active_count == 0 {
+    let should_close = if active_count == 0 {
+        true
+    } else {
+        match prompt_choice(active_count).await {
+            ShutdownChoice::StopAndQuit => {
+                if supervisor.stop_all_on_shutdown().await {
+                    true
+                } else {
+                    supervisor.reopen_start_admission();
+                    on_stop_failed().await;
+                    false
+                }
+            }
+            ShutdownChoice::LeaveRunningAndQuit => match supervisor.leave_running_on_exit().await {
+                Ok(()) => true,
+                Err(err) => {
+                    supervisor.reopen_start_admission();
+                    on_leave_failed(err.to_string()).await;
+                    false
+                }
+            },
+            ShutdownChoice::Cancel => {
+                supervisor.reopen_start_admission();
+                false
+            }
+        }
+    };
+    if should_close {
+        if let Some(writes) = dotfile_writes {
+            writes.prepare_to_close().await;
+        }
         allow_close.store(true, Ordering::SeqCst);
-        if !close_window() {
-            supervisor.reopen_start_admission();
-            allow_close.store(false, Ordering::SeqCst);
-            closing_prompt_open.store(false, Ordering::SeqCst);
+        if close_window() {
+            return;
         }
-        return;
+        allow_close.store(false, Ordering::SeqCst);
+        if let Some(writes) = dotfile_writes {
+            writes.reopen();
+        }
+        supervisor.reopen_start_admission();
     }
-    match prompt_choice(active_count).await {
-        ShutdownChoice::StopAndQuit => {
-            if supervisor.stop_all_on_shutdown().await {
-                allow_close.store(true, Ordering::SeqCst);
-                if !close_window() {
-                    supervisor.reopen_start_admission();
-                    allow_close.store(false, Ordering::SeqCst);
-                    closing_prompt_open.store(false, Ordering::SeqCst);
-                }
-            } else {
-                supervisor.reopen_start_admission();
-                on_stop_failed().await;
-                closing_prompt_open.store(false, Ordering::SeqCst);
-            }
-        }
-        ShutdownChoice::LeaveRunningAndQuit => match supervisor.leave_running_on_exit().await {
-            Ok(()) => {
-                allow_close.store(true, Ordering::SeqCst);
-                if !close_window() {
-                    supervisor.reopen_start_admission();
-                    allow_close.store(false, Ordering::SeqCst);
-                    closing_prompt_open.store(false, Ordering::SeqCst);
-                }
-            }
-            Err(err) => {
-                supervisor.reopen_start_admission();
-                on_leave_failed(err.to_string()).await;
-                closing_prompt_open.store(false, Ordering::SeqCst);
-            }
-        },
-        ShutdownChoice::Cancel => {
-            supervisor.reopen_start_admission();
-            closing_prompt_open.store(false, Ordering::SeqCst);
-        }
-    }
+    closing_prompt_open.store(false, Ordering::SeqCst);
 }
 
 fn format_close_prompt_description(active_count: usize) -> String {
@@ -415,6 +421,54 @@ mod tests {
     }
 
     #[test]
+    fn stalled_dotfile_write_allows_close_after_bounded_wait() {
+        use crate::repositories::{projects::Probe, settings::SettingsRepository};
+
+        tauri::async_runtime::block_on(async {
+            let data = tempfile::tempdir().unwrap();
+            let store = SettingsRepository::open(data.path()).await.unwrap();
+            let supervisor = ServiceSupervisor::open_for_test(
+                data.path(),
+                store.pool().clone(),
+                Duration::from_millis(150),
+                Probe::Linux,
+            )
+            .await;
+            let allow_close = AtomicBool::new(false);
+            let closing_prompt_open = AtomicBool::new(false);
+            let dialogs = ProjectDialogs::default();
+            let writes = DotfileWriteGate::default();
+            // This permit represents a worker still blocked in filesystem I/O.
+            let stalled = writes.try_admit().unwrap();
+            let CloseGate::RunFlow(guard) =
+                acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+            else {
+                panic!("closing must be admitted while a dotfile write is in progress");
+            };
+
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                run_close_request_flow(
+                    &supervisor,
+                    &allow_close,
+                    &closing_prompt_open,
+                    guard,
+                    Some(&writes),
+                    || true,
+                    async |_| panic!("unexpected prompt on zero active runs"),
+                    async || panic!("unexpected stop failed dialog"),
+                    async |_| panic!("unexpected leave failed dialog"),
+                ),
+            )
+            .await
+            .expect("closing must have a deadline");
+            assert!(allow_close.load(Ordering::SeqCst));
+            drop(stalled);
+            assert!(writes.try_admit().is_none());
+        });
+    }
+
+    #[test]
     fn close_flow_reports_stop_timeout_reopens_admission_and_avoids_zero_count_prompts() {
         use std::{
             ffi::OsString, fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicUsize,
@@ -562,6 +616,7 @@ mod tests {
                 &allow_close_fail,
                 &closing_fail,
                 None,
+                None,
                 || false,
                 async |_| panic!("unexpected prompt on zero active runs"),
                 async || panic!("unexpected stop failed dialog"),
@@ -582,6 +637,7 @@ mod tests {
                 &supervisor,
                 &allow_close_stop_fail,
                 &closing_stop_fail,
+                None,
                 None,
                 || false,
                 async |_| ShutdownChoice::StopAndQuit,
@@ -607,6 +663,7 @@ mod tests {
                 &supervisor,
                 &allow_close_leave_fail,
                 &closing_leave_fail,
+                None,
                 None,
                 || false,
                 async |_| ShutdownChoice::LeaveRunningAndQuit,
@@ -635,6 +692,7 @@ mod tests {
                 &supervisor,
                 &allow_close,
                 &closing_prompt_open,
+                None,
                 None,
                 || {
                     closed_calls.fetch_add(1, Ordering::SeqCst);
@@ -679,6 +737,7 @@ mod tests {
                 &allow_close,
                 &closing_prompt_open,
                 None,
+                None,
                 || {
                     panic!("window must not close when stop_all_on_shutdown returns false");
                 },
@@ -719,6 +778,7 @@ mod tests {
                 &supervisor,
                 &allow_close_leave,
                 &closing_leave,
+                None,
                 None,
                 || {
                     leave_closed.store(true, Ordering::SeqCst);
@@ -888,6 +948,7 @@ mod tests {
                 &allow_close,
                 &closing_prompt_open,
                 modal_guard,
+                None,
                 || panic!("window must not close when leave_running_on_exit fails"),
                 async |active_count| {
                     assert_eq!(active_count, 1);

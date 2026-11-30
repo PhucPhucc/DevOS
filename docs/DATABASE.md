@@ -27,7 +27,7 @@ Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` 
 
 ## Implemented and planned entities
 
-### Implemented tables (`0001`–`0007`)
+### Implemented tables (`0001`–`0008`)
 | Table | Fields | Constraints & indexes |
 |---|---|---|
 | settings | key, value_json, updated_at | `STRICT`; `key` PK; `CHECK (json_valid(value_json))`; typed validation in Rust |
@@ -35,6 +35,7 @@ Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` 
 | editor_profiles | name, executable, args_template, executable_identity | `STRICT`; `PRIMARY KEY (name, executable)`; absolute path and JSON array `CHECK`s; legacy `0003` table dormant after switch to GIO desktop IDs |
 | service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url, manifest_source, manifest_script_name, approved_script_sha256, approved_script_preview, approval_digest, approved_at, created_at, updated_at | `STRICT`; FK `projects(id) ON DELETE CASCADE`; `UNIQUE(project_id, name)`; manifest coupling `CHECK` |
 | service_runs | id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason | `STRICT`; FK `service_definitions(id) ON DELETE CASCADE`; `idx_service_runs_service_started (service_id, started_at DESC)`, `idx_service_runs_started (started_at DESC, id DESC)`, partial `idx_service_runs_active_started`; never persists PIDs |
+| config_backups | id, target, original_path, backup_path, checksum, size_bytes, created_at | `STRICT`; target allowlist; unique relative backup path tied to ID; SHA-256 and byte bounds; newest-first index |
 
 ### Deferred later-phase entities
 | Table | Fields (logical) | Constraints |
@@ -42,10 +43,11 @@ Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` 
 | workspace_roots | id, canonical_path, scan_depth, created_at | unique path; bounded auto-discovery depth (deferred) |
 | profiles | id, name, created_at | Phase 6 automation |
 | profile_steps | id, profile_id, position, action_kind, config_json | unique profile/position; validated action; index `(profile_id, position)` |
-| config_backups | id, original_path, backup_path, checksum, created_at | Phase 5 dotfiles; verified restore |
 
 All IDs stable; timestamps UTC ISO 8601; JSON arrays validated by Rust. Define deletion semantics explicitly; removing a project registry row never deletes project files on disk. Historical runs cascade-delete with their service definition or project after explicit confirmation. Do not add future tables until needed.
 ## Migration and backup
 Applied migrations are immutable. Put schema and data changes in a new versioned migration file.
+
+`0008_create_config_backups.sql` adds dotfile metadata. Backup bytes live in an owner-only directory under DevOS storage. File publication and `fsync` complete before opening and committing the SQLite metadata transaction (unlinking the file if the SQLite insert fails before commit), avoiding holding the single-connection pool lock across disk synchronization. An interruption after publication and before commit can leave an unindexed file. Backup history lists committed rows only.
 
 Version migrations; test fresh and upgrade paths. Back up via SQLite backup mechanism or closed database, not raw live WAL copy. Retention for run metadata configurable; raw logs in bounded memory by default. Fail safely on migration error; never silently reset database.

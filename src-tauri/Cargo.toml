@@ -1,14 +1,16 @@
 [package]
 name = "devos"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+futures-lite = "2.6"
 gix = { version = "=0.88.0", default-features = false, features = ["sha1", "sha256", "status"] }
 gtk = "0.18"
+kdl = "4.7.1"
 landlock = "0.4"
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
@@ -21,6 +23,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["io-util", "net", "process", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

@@ -5,6 +5,15 @@ import developmentConfig from './src-tauri/tauri.dev.conf.json' with { type: 'js
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: 'vendor', test: /node_modules/ }],
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     port: 1420,

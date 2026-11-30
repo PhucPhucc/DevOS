@@ -5,6 +5,10 @@ Fedora first; test GNOME Wayland and Niri separately. Detect `/etc/os-release`, 
 Direct `/proc` and `/sys` adapters (via `rustix` and `libc`) for CPU, memory, swap, load average, mount-aware local storage capacity, whole-disk I/O, active network throughput, and `hwmon` thermal sensors (process inventory remains deferred); `/proc/net` and `/proc/<pid>/fd` for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (avoid network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
 
 The Services inventory covers DevOS’s network namespace. Docker-published ports can appear as `docker-proxy` or use forwarding with no host listener visible in the socket tables. Ports in separate container or Flatpak network namespaces are outside this inventory. See [listener verification](modules/03-services.md#checkpoint-2-verification).
+
+Phase 5 checkpoint 5a uses `os-release` and `uname` for OS identity and fixed local queries for installed RPMs and Flatpak refs in the user and default system installations. See [Linux Control Center](modules/06-linux.md#native-contract).
+
+Checkpoint 5b uses `zbus` over Fedora's local system and current-user bus sockets. It reads loaded units and installed unit files from the existing systemd manager in the selected scope. See [Linux Control Center](modules/06-linux.md#native-contract).
 ## Desktop
 Opening a project in an editor follows the desktop file-manager model. Use the installed GIO DesktopAppInfo entry and a GDK launch context to hand off the verified folder. GIO handles desktop activation and the selected app receives the session environment or its activation environment. Flatpak and Snap rely on the installed desktop entry and packaging permissions. Phase 3 service launching and Phase 6 automation use the strict execution policy in [Process management](PROCESS_MANAGEMENT.md). Validate schemes (http/https only for service links); use portal/file chooser where appropriate. Avoid X11-only APIs; do not claim global shortcut compatibility on all Wayland compositors.
 
