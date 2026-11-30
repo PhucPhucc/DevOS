@@ -1,8 +1,8 @@
 # Linux integration
 ## Target
-Fedora first; test GNOME Wayland and Niri separately. Detect `/etc/os-release`, session environment and available commands; environment variables are hints, not proof. Noctalia integration is optional and version-dependent. Do not hard-code distro version or assume X11.
+Fedora first, expanding in Phase 7 to Debian/Ubuntu-based and Arch-based distributions; test GNOME Wayland, KDE, and Niri/Wayland compositors separately. Detect `/etc/os-release`, session environment and available commands; environment variables are hints, not proof. Noctalia integration is optional and version-dependent. Do not hard-code distro version or assume X11.
 ## Read adapters
-Direct `/proc` and `/sys` adapters (via `rustix` and `libc`) for CPU, memory, swap, load average, mount-aware local storage capacity, whole-disk I/O, active network throughput, and `hwmon` thermal sensors (process inventory remains deferred); `/proc/net` and `/proc/<pid>/fd` for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (avoid network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
+Direct `/proc` and `/sys` adapters (via `rustix` and `libc`) for CPU, memory, swap, load average, mount-aware local storage capacity, whole-disk I/O, active network throughput, and `hwmon` thermal sensors (process inventory remains deferred); `/proc/net` and `/proc/<pid>/fd` for sockets with partial ownership; systemd user/system inventory via D-Bus or structured CLI; RPM/DNF and Flatpak read-only inventory (with `dpkg`/`pacman` planned for Phase 7, avoiding network refresh without explicit action). Prefer machine-readable outputs; use locale-stable parsing if necessary.
 
 The Services inventory covers DevOS’s network namespace. Docker-published ports can appear as `docker-proxy` or use forwarding with no host listener visible in the socket tables. Ports in separate container or Flatpak network namespaces are outside this inventory. See [listener verification](modules/03-services.md#checkpoint-2-verification).
 
@@ -14,9 +14,9 @@ Opening a project in an editor follows the desktop file-manager model. Use the i
 
 The main window starts hidden with the canvas color on both the GTK window and WebKit webview. It shows after the initial page load or the 2.5-second fallback. The startup flash fix was verified with the default renderer on the active Niri Wayland session. GNOME Wayland is untested. See [startup flash verification](modules/00-foundation.md#startup-flash-fix-on-active-niri).
 ## Containers
-Docker first; Unix socket access opt-in. Podman rootless socket discovery later; do not assume Docker compatibility or activate services automatically. Detect tools and versions, display unsupported features.
+Docker first; Unix socket access opt-in. Machines without Docker report unavailable/disabled states without requiring Podman. Detect tools and versions, display unsupported features.
 ## Packaging
-Start with local development and RPM/AppImage evaluation after MVP. Verify WebKitGTK and native build prerequisites against actual Fedora release. Test installed build, not just dev mode. Flatpak sandbox integration requires separate design.
+Start with local development; evaluate `.deb`, `AppImage`, RPM, and Arch packaging in Phase 7. Verify WebKitGTK and native build prerequisites against target Linux releases. Test installed builds, not just dev mode. Flatpak sandbox integration requires separate design.
 ## Compatibility
 Workspace Git status requires Landlock ABI 3 or later. If the kernel or session cannot enforce it, Git status reports `engineUnavailable` and the Workspace registry remains usable.
 Missing binaries, unreadable procfs, absent sensors, unavailable D-Bus and sandbox restrictions are normal states, not crashes. Document tested versions and known limitations.

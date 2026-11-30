@@ -43,4 +43,4 @@ bun run build
 ## Documentation
 Start with [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Database](docs/DATABASE.md), [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md). Module specifications live in `docs/modules/`.
 
-LifeOS and ZenBudget are separate applications; optional integration is deferred. License and distribution policy are undecided.
+DevOS is a standalone, isolated application. License and distribution policy are undecided.
