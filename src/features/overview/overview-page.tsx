@@ -56,28 +56,24 @@ const WorkspaceSummary = memo(function WorkspaceSummary({ projects, error, pendi
       </header>
       <p className="overview-value"><span className="sr-only">Registered projects </span>{projects?.length ?? 'Unknown'}
         {projects && <span>{projects.length === 1 ? ' project' : ' projects'}</span>}</p>
-      <div className="overview-feedback-slot">
-        {error && <p className="overview-feedback" role="alert">{projects ? 'Stale · ' + error : error}</p>}
-        {registerError ? <p className="overview-feedback" role="alert">{registerError}</p>
-          : (pending || result) && <p role="status" className="muted">{pending ? 'Registering project…' : result}</p>}
-      </div>
-      <div className="overview-project-slot">
-        {projects?.length ? (
-          <ul className="overview-projects" aria-label="Recently registered projects">
-            {projects.slice(-5).reverse().map((project) => {
-              const path = displayPath(project.canonicalPath);
-              return (
-                <li key={project.id}>
-                  <Link to="/workspace" search={{ project: project.id }} title={path}>
-                    <span>{displayPath(project.name)}</span>
-                    <ArrowRight size={14} aria-hidden="true" />
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
-        ) : projects && <p className="muted">No registered projects</p>}
-      </div>
+      {projects?.length ? (
+        <ul className="overview-projects" aria-label="Recently registered projects">
+          {projects.slice(-5).reverse().map((project) => {
+            const path = displayPath(project.canonicalPath);
+            return (
+              <li key={project.id}>
+                <Link to="/workspace" search={{ project: project.id }} title={path}>
+                  <span>{displayPath(project.name)}</span>
+                  <ArrowRight size={14} aria-hidden="true" />
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      ) : projects && <p className="muted">No registered projects</p>}
+      {error && <p className="overview-feedback" role="alert">{projects ? 'Stale · ' + error : error}</p>}
+      {registerError ? <p className="overview-feedback" role="alert">{registerError}</p>
+        : (pending || result) && <p role="status" className="muted">{pending ? 'Registering project…' : result}</p>}
     </section>
   );
 });

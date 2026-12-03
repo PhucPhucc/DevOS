@@ -1151,19 +1151,19 @@ function ServiceInspector({
                   return (
                     <li className="service-run-item" key={run.runId}>
                       <div className="service-run-head">
-                        <code className="selectable">{run.runId.slice(0, 8)}</code>
-                        <div className="service-run-actions">
+                        <div className="service-run-identity">
+                          <code className="selectable">{run.runId.slice(0, 8)}</code>
                           <StatusIndicator label={badge.label} tone={badge.tone} />
-                          <button
-                            type="button"
-                            className="button secondary-button log-toolbar-button"
-                            aria-label={`Logs for run ${run.runId.slice(0, 8)}`}
-                            onClick={() => onSelectTab?.('logs', idx === 0 ? null : run.runId)}
-                          >
-                            <FileText size={12} aria-hidden="true" />
-                            <span>Logs</span>
-                          </button>
                         </div>
+                        <button
+                          type="button"
+                          className="button secondary-button log-toolbar-button"
+                          aria-label={`Logs for run ${run.runId.slice(0, 8)}`}
+                          onClick={() => onSelectTab?.('logs', idx === 0 ? null : run.runId)}
+                        >
+                          <FileText size={12} aria-hidden="true" />
+                          <span>Logs</span>
+                        </button>
                       </div>
                       <div className="service-run-meta muted">
                         <span>Started <SampleTime time={run.startedAt} /></span>
@@ -1579,6 +1579,7 @@ export function ServicesScreen({
   const [pausedLogByRun, setPausedLogByRun] = useState<Record<string, boolean>>({});
   const [inspectorFocusRequest, setInspectorFocusRequest] = useState<'edit' | 'inspector' | null>(null);
   const region = useRef<HTMLDivElement>(null);
+  const listenersHeadingId = useId();
   const addButton = useRef<HTMLButtonElement>(null);
   const returnFocusToAdd = useRef(false);
 
@@ -1942,20 +1943,23 @@ export function ServicesScreen({
                 </details>
               )}
 
-              {query && matches === 0 ? (
-                <p className="services-empty muted">{valid && complete ? 'No listening sockets on that port' : 'No verified matches to display'}</p>
-              ) : (
-                <>
-                  <SocketGroup key={'projects:' + query} label="Project dev servers" rows={projectPorts} open
-                    selectedId={selectedSocketId} onSelect={chooseSocket}
-                    empty={complete && !listeners.length ? 'No listening ports in the last sample'
-                      : owners.latest ? 'No listening ports matched to registered projects' : 'Waiting for process attribution'} />
-                  <SocketGroup key={'other:' + query} label="My other ports" rows={myOther} open={Boolean(query && myOther.length)}
-                    selectedId={selectedSocketId} onSelect={chooseSocket} empty="No other matching ports" />
-                  <SocketGroup key={'system:' + query} label="System / other users" rows={system} open={Boolean(query && system.length)}
-                    selectedId={selectedSocketId} onSelect={chooseSocket} empty="No matching system or other-user ports" />
-                </>
-              )}
+              <section className="services-listeners" aria-labelledby={listenersHeadingId}>
+                <h2 id={listenersHeadingId}>Listening ports</h2>
+                {query && matches === 0 ? (
+                  <p className="services-empty muted">{valid && complete ? 'No listening sockets on that port' : 'No verified matches to display'}</p>
+                ) : (
+                  <>
+                    <SocketGroup key={'projects:' + query} label="Project dev servers" rows={projectPorts} open
+                      selectedId={selectedSocketId} onSelect={chooseSocket}
+                      empty={complete && !listeners.length ? 'No listening ports in the last sample'
+                        : owners.latest ? 'No listening ports matched to registered projects' : 'Waiting for process attribution'} />
+                    <SocketGroup key={'other:' + query} label="My other ports" rows={myOther} open={Boolean(query && myOther.length)}
+                      selectedId={selectedSocketId} onSelect={chooseSocket} empty="No other matching ports" />
+                    <SocketGroup key={'system:' + query} label="System / other users" rows={system} open={Boolean(query && system.length)}
+                      selectedId={selectedSocketId} onSelect={chooseSocket} empty="No matching system or other-user ports" />
+                  </>
+                )}
+              </section>
           </div>
         </SplitPane>
       </div>

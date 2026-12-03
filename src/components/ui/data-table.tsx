@@ -35,7 +35,7 @@ export function DataTable<Row>({ label, columns, rows, getRowId, selection }: {
 
   return (
     <table className="data-table" data-selectable={Boolean(selection) || undefined} aria-label={label}>
-      <thead><tr>{columns.map(({ id, label: heading }) => <th key={id} scope="col">{heading}</th>)}</tr></thead>
+      <thead><tr>{columns.map(({ id, label: heading }) => <th key={id} scope="col" data-column={id}>{heading}</th>)}</tr></thead>
       <tbody>
         {rows.map((row, index) => {
           const rowId = getRowId(row);

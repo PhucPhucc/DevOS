@@ -32,7 +32,7 @@ DevOS is a dark-first desktop workbench. Use semantic tokens and shared primitiv
 
 - Use system sans or locally bundled Inter. Use system monospace for paths, ports, PIDs, and logs. Web fonts are prohibited.
 - Apply `font-variant-numeric: tabular-nums` to numeric data, including metrics, ports, counts, and timestamps.
-- Use 14px base text, 17px view titles, and 15px for sidebar navigation and branding. Use 13px for toolbar controls and tables, 12px for metadata and status bar text, and 11px for keycaps.
+- Use 14px base text and sidebar navigation, 16px sidebar branding and project row titles, 20px view titles, 18px inspector and dialog titles, and 17px section/card headings. Use 32px and 28px for primary KPIs and 20px (17px–18px secondary) for subsystem, Overview, and Git telemetry values. Use 15px for primary table identifiers and group summaries, 13px for toolbar controls and secondary table cells, 12px for uppercase table/section labels, metadata, paths, logs, and status bar text, and an 11px floor for keycaps and compact tags.
 - Give search and filter controls enough vertical padding to separate them visually from the sections below.
 - Space inset rows by 3–4px, with a 2px gap in the compact Overview project list. Use 8px or more of vertical padding to separate rows in hairline lists and tables.
 - Use 4–6px radii for controls, 6–8px for floating panels, and 0px for panes separated by a 1px hairline.

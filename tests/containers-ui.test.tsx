@@ -10,7 +10,7 @@ import {
 import type { ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { PollClock } from '../src/app/attention-poll';
-import { routes } from '../src/app/navigation';
+import { formatNavShortcutTitle, routes } from '../src/app/navigation';
 import {
   ContainerLogsMonitor,
   containerLogsKey,
@@ -196,7 +196,18 @@ test('navigation preserves Containers and includes Linux before Settings', () =>
     '/system',
     '/containers',
     '/linux',
+    '/profiles',
     '/settings',
+  ]);
+  expect(routes.map((r, i) => formatNavShortcutTitle(r.label, i))).toEqual([
+    'Overview (Ctrl+1)',
+    'Workspace (Ctrl+2)',
+    'Services (Ctrl+3)',
+    'System (Ctrl+4)',
+    'Containers (Ctrl+5)',
+    'Linux (Ctrl+6)',
+    'Profiles (Ctrl+7)',
+    'Settings (Ctrl+8)',
   ]);
 });
 
@@ -213,6 +224,8 @@ test('disabled integration shows opt-in state without listing containers', () =>
 
 test('renders Compose groups, linked workspace project, standalone group, and secret-free inspector', () => {
   const html = render();
+  expect(html.indexOf('class="filter-bar"')).toBeGreaterThan(-1);
+  expect(html.indexOf('class="filter-bar"')).toBeLessThan(html.indexOf('class="services-sampling"'));
   expect(html).toContain('Docker 28.1.0 · System socket');
   expect(html).toContain('Compose · web-stack (1)');
   expect(html).toContain('Standalone containers (1)');

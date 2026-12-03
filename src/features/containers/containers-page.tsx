@@ -776,6 +776,60 @@ export function ContainersScreen({
         </div>
       ) : (
         <div className="containers-panes">
+          {shownSnapshot && (
+            <FilterBar
+              search={{
+                label: 'Filter containers, images, networks, or volumes',
+                placeholder: 'Filter name, image, port, or Compose project…',
+                value: search,
+                onValueChange: setSearch,
+              }}
+              status={
+                needle ? (
+                  <span className="muted tabular">
+                    {tab === 'containers'
+                      ? `${filteredContainers.length} containers`
+                      : tab === 'images'
+                        ? `${filteredImages.length} images`
+                        : tab === 'networks'
+                          ? `${filteredNetworks.length} networks`
+                          : `${filteredVolumes.length} volumes`}
+                  </span>
+                ) : null
+              }
+              trailing={
+                <div
+                  className="segmented-control container-tabs"
+                  role="tablist"
+                  aria-label="Docker inventory sections"
+                >
+                  {tabLabels.map((item) => {
+                    const count =
+                      item.id === 'containers'
+                        ? shownSnapshot.containers.length
+                        : item.id === 'images'
+                          ? shownSnapshot.images.length
+                          : item.id === 'networks'
+                            ? shownSnapshot.networks.length
+                            : shownSnapshot.volumes.length;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={tab === item.id}
+                        className="container-tab-button"
+                        onClick={() => setTab(item.id)}
+                      >
+                        {item.label} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
+              }
+            />
+          )}
+
           <div className="services-sampling">
             <div className="services-feeds">
               <StatusIndicator tone={statusSummary.tone} label={statusSummary.label} />
@@ -807,60 +861,7 @@ export function ContainersScreen({
           )}
 
           {shownSnapshot && (
-            <>
-              <FilterBar
-                search={{
-                  label: 'Filter containers, images, networks, or volumes',
-                  placeholder: 'Filter name, image, port, or Compose project…',
-                  value: search,
-                  onValueChange: setSearch,
-                }}
-                status={
-                  needle ? (
-                    <span className="muted tabular">
-                      {tab === 'containers'
-                        ? `${filteredContainers.length} containers`
-                        : tab === 'images'
-                          ? `${filteredImages.length} images`
-                          : tab === 'networks'
-                            ? `${filteredNetworks.length} networks`
-                            : `${filteredVolumes.length} volumes`}
-                    </span>
-                  ) : null
-                }
-                trailing={
-                  <div
-                    className="segmented-control container-tabs"
-                    role="tablist"
-                    aria-label="Docker inventory sections"
-                  >
-                    {tabLabels.map((item) => {
-                      const count =
-                        item.id === 'containers'
-                          ? shownSnapshot.containers.length
-                          : item.id === 'images'
-                            ? shownSnapshot.images.length
-                            : item.id === 'networks'
-                              ? shownSnapshot.networks.length
-                              : shownSnapshot.volumes.length;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={tab === item.id}
-                          className="container-tab-button"
-                          onClick={() => setTab(item.id)}
-                        >
-                          {item.label} ({count})
-                        </button>
-                      );
-                    })}
-                  </div>
-                }
-              />
-
-              {tab === 'containers' ? (
+            tab === 'containers' ? (
                 <SplitPane
                   inspector={
                     selectedSummary ? (
@@ -984,8 +985,7 @@ export function ContainersScreen({
                       />
                     ))}
                 </div>
-              )}
-            </>
+              )
           )}
         </div>
       )}

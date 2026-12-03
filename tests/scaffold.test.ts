@@ -89,3 +89,15 @@ test('the development HTTP response sends its own CSP and production excludes de
   expect(productionCsp).toContain('connect-src ipc:;');
   expect(productionCsp).toContain("frame-src 'none'");
 });
+
+test('desktop stylesheet enforces the type scale hierarchy and 11px minimum text floor', async () => {
+  const css = await Bun.file(new URL('../src/styles/app.css', import.meta.url)).text();
+  expect(css).toContain('h1 { font-size: 20px;');
+  expect(css).toContain('h2 { font-size: 17px;');
+  expect(css).toContain('.inspector-pane h2, .editor-picker h2, .services-info h2 { font-size: 18px;');
+  expect(css).toContain('.workspace-row-name { font-size: 16px;');
+  expect(css).toContain('.data-table-select {');
+  expect(css).toContain('font-size: 15px;');
+  expect(css).not.toContain('font-size: 10px');
+  expect(css).not.toContain('font-size: 13.5px');
+});

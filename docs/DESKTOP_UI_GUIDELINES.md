@@ -29,7 +29,7 @@ Disable transitions and animation with both `[data-motion='reduced']` and `@medi
 - Apply `user-select: none` to chrome such as `aside`, `header`, `footer`, `button`, `th`, `label`, and `summary`.
 - Apply `user-select: text` to paths, ports, addresses, logs, and alert messages, including when they appear within chrome.
 - Use thin, dark scrollbars for scrolling panes with `scrollbar-width: thin`.
-- Use 17px view titles and 15px sidebar navigation and branding. Keep a 44px top bar, a 26px status bar, 13px controls, and 12px metadata alongside 14px base content.
+- Use 20px view titles, 18px inspector and dialog titles, 17px section headings, and 16px branding and project row names alongside 14px sidebar navigation and base content. Keep a 44px top bar, a 26px status bar, 15px primary table identifiers and group summaries, 13px controls and secondary table cells, 12px metadata and uppercase column headers, and an 11px minimum for keycaps and stream badges.
 - Use rounded inset rows with a transparent resting border and a 3–4px gap. The compact Overview project list uses a 2px gap.
 - Use zero gap and at least 8px vertical padding for hairline lists. Keep row gaps and leading block dividers in separate list styles.
 - Stack the Services groups flush with one separator at each group boundary.
@@ -45,7 +45,7 @@ Disable transitions and animation with both `[data-motion='reduced']` and `@medi
 | Key | Behavior |
 |---|---|
 | `Ctrl+K` | Open the in-app command palette. |
-| `Ctrl+1` through `Ctrl+7` | Switch among available primary views in sidebar order. |
+| `Ctrl+1` through `Ctrl+8` | Switch among available primary views in sidebar order. |
 | `Ctrl+R` | Refresh the active view through its toolbar action. |
 | `↑` / `↓` | Move through results, rows, or menu items while that list has focus. |
 | `/` | Focus search in the active view when it is available and focus is outside an editable control. |
@@ -66,7 +66,7 @@ Keep shortcuts scoped to the focused DevOS window. Preserve normal text editing 
 | 4 | Docker container inventory | Selected container state and permitted actions |
 | 5 | Linux inventory, systemd user units, and dotfiles | Selected item details, change preview, and backup or restore status where supported |
 | 6 | Profiles and ordered steps | Step preview, run result, and partial failure |
-| 7 | Available, enabled integrations | Adapter capability and selected item details |
+| 7 | Multi-distro Linux package adapters | Source capability and selected package details |
 
 Add these views when their phase and capabilities support them. Use the same layout with actual module data. Keep future operational modules out of navigation until they ship.
 

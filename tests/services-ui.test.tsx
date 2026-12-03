@@ -260,7 +260,8 @@ test('projects lead the list and exact-port search exposes collapsed matches wit
   expect(markup).toContain('Socket UID unavailable');
   expect(markup).toContain('Technical details');
   expect(markup).toContain('Socket inode');
-  expect(markup).toContain('<th scope="col">Reachability</th>');
+  expect(markup).toContain('<th scope="col" data-column="reach">Reachability</th>');
+  expect(markup).toMatch(/<section class="services-listeners" aria-labelledby="([^"]+)"><h2 id="\1">Listening ports<\/h2>/);
   expect(markup).toContain('aria-current="true"><span class="tabular">Port 8443');
   expect(markup.match(/<aside class="inspector-pane"/g)).toHaveLength(1);
   expect(markup).not.toContain('service-port-details');

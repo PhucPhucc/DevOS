@@ -121,6 +121,16 @@ test('workspace shows at most five recent projects with exact inspector links', 
   expect(html).not.toContain('Fixture 1');
   expect(html.match(/\/workspace\?project=/g)).toHaveLength(5);
   expect(html.indexOf('Fixture 6')).toBeLessThan(html.indexOf('Fixture 2'));
+
+  for (const count of [1, 2]) {
+    const html = render({
+      workspace: { data: projects.slice(0, count), error: 'Workspace refresh failed.' },
+      registration: { pending: true },
+    });
+    expect(html).toMatch(/projects?<\/span><\/p><ul class="overview-projects"/);
+    expect(html.indexOf('Workspace refresh failed.')).toBeGreaterThan(html.indexOf('Fixture 0'));
+    expect(html.indexOf('Registering project…')).toBeGreaterThan(html.indexOf('Fixture 0'));
+  }
 });
 
 test('Overview polls only count IPC at 2s and 5s, retains stale data, and stops hidden or off-route', async () => {
