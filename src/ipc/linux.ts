@@ -20,14 +20,20 @@ export type OsInfo = {
 
 export type InstalledPackage = {
   name: string;
-  architecture: string;
+  architecture: string | null;
   version: string | null;
   branch: string | null;
 };
 
-export type PackageSource = 'rpm' | 'flatpakUser' | 'flatpakSystem';
+type NativePackageSource = 'rpm' | 'dpkg' | 'pacman';
+export type PackageSource = NativePackageSource | 'flatpakUser' | 'flatpakSystem';
 export type PackageReading = { status: 'ready'; packages: InstalledPackage[] } | Unavailable;
-export type PackageInventory = { sampledAt: string } & Record<PackageSource, PackageReading>;
+export type PackageInventory = {
+  sampledAt: string;
+  native: { source: NativePackageSource; reading: PackageReading } | null;
+  flatpakUser: PackageReading;
+  flatpakSystem: PackageReading;
+};
 
 export type UnitScope = 'user' | 'system';
 export type SystemdUnit = {

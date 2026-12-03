@@ -8,7 +8,7 @@ import { EmptyState } from '../../components/ui/empty-state';
 import { ErrorState } from '../../components/ui/error-state';
 import { FilterBar } from '../../components/ui/filter-bar';
 import { RefreshButton } from '../../components/ui/refresh-button';
-import { getOsInfo, listConfigBackups, listPackages, listUnits, userUnitAction, type ConfigBackup, type InstalledPackage, type OsInfo, type PackageInventory, type PackageSource, type UnitInventory, type UnitScope, type UserUnitActionRequest, type UserUnitActionResult } from '../../ipc/linux';
+import { getOsInfo, listConfigBackups, listPackages, listUnits, userUnitAction, type ConfigBackup, type InstalledPackage, type OsInfo, type PackageInventory, type PackageReading, type PackageSource, type UnitInventory, type UnitScope, type UserUnitActionRequest, type UserUnitActionResult } from '../../ipc/linux';
 import type { IpcError } from '../../ipc/settings';
 import { InventoryPages, SampleTime, inventoryPageSize, issueLabels } from './inventory-display';
 import { LinuxUnits } from './linux-units';
@@ -16,17 +16,18 @@ import { LinuxDotfiles } from './linux-dotfiles';
 
 const sourceLabels = {
   rpm: 'RPM',
+  dpkg: 'dpkg',
+  pacman: 'pacman',
   flatpakUser: 'Flatpak (user)',
   flatpakSystem: 'Flatpak (system)',
 } satisfies Record<PackageSource, string>;
-const sources = Object.keys(sourceLabels) as PackageSource[];
 
 type PackageRow = InstalledPackage & { source: PackageSource };
 
 const columns: DataColumn<PackageRow>[] = [
   { id: 'name', label: 'Name', render: (row) => <span className="selectable">{row.name}</span> },
   { id: 'version', label: 'Version', render: (row) => row.version ?? 'Unknown' },
-  { id: 'architecture', label: 'Architecture', render: (row) => row.architecture },
+  { id: 'architecture', label: 'Architecture', render: (row) => row.architecture ?? 'Unknown' },
   { id: 'branch', label: 'Branch', render: (row) => row.branch ?? '—' },
   { id: 'source', label: 'Source', render: (row) => sourceLabels[row.source] },
 ];
@@ -147,40 +148,52 @@ export function LinuxPackages({ inventory }: { inventory: PackageInventory }) {
   const [search, setSearch] = useState('');
   const [source, setSource] = useState<PackageSource | ''>('');
   const [page, setPage] = useState(0);
-  const activeSources = useMemo(() => source ? [source] : sources, [source]);
+  const sources = useMemo(() => {
+    const readings: [PackageSource, PackageReading][] = [
+      ['flatpakUser', inventory.flatpakUser],
+      ['flatpakSystem', inventory.flatpakSystem],
+    ];
+    if (inventory.native) readings.unshift([inventory.native.source, inventory.native.reading]);
+    return readings;
+  }, [inventory]);
+  const selectedSource = sources.some(([key]) => key === source) ? source : '';
+  const activeSources = useMemo(
+    () => selectedSource ? sources.filter(([key]) => key === selectedSource) : sources,
+    [selectedSource, sources],
+  );
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return activeSources.flatMap((source) => {
-      const reading = inventory[source];
+    return activeSources.flatMap(([source, reading]) => {
       if (reading.status !== 'ready') return [];
       return reading.packages.filter((item) => [item.name, item.version, item.branch, item.architecture]
         .some((field) => field?.toLowerCase().includes(needle)))
         .map((item) => ({ ...item, source }));
     });
-  }, [inventory, search, activeSources]);
+  }, [search, activeSources]);
   const pageCount = Math.ceil(rows.length / inventoryPageSize);
   const currentPage = Math.min(page, Math.max(0, pageCount - 1));
   const start = currentPage * inventoryPageSize;
-  const readableSources = activeSources.filter((source) => inventory[source].status === 'ready').length;
+  const readableSources = activeSources.filter(([, reading]) => reading.status === 'ready').length;
 
   return (
     <section className="linux-packages" aria-label="Installed packages">
       <FilterBar search={{ label: 'Search installed packages', placeholder: 'Search installed packages', value: search,
         onValueChange: (value) => { setSearch(value); setPage(0); } }} trailing={
-        <select className="button secondary-button linux-inventory-source" aria-label="Package source" value={source}
+        <select className="button secondary-button linux-inventory-source" aria-label="Package source" value={selectedSource}
           onChange={(event) => { setSource(event.currentTarget.value as PackageSource | ''); setPage(0); }}>
           <option value="">All sources</option>
-          {sources.map((source) => <option key={source} value={source}>{sourceLabels[source]}</option>)}
+          {sources.map(([source]) => <option key={source} value={source}>{sourceLabels[source]}</option>)}
         </select>
       } />
       <div className="linux-package-results" role="region" aria-label="Package results" tabIndex={0}>
-        {activeSources.map((source) => {
-          const reading = inventory[source];
+        {!inventory.native && !selectedSource && <CapabilityBanner title="Native package source unavailable"
+          detail="DevOS could not identify a supported native package source." tone="warning" />}
+        {activeSources.map(([source, reading]) => {
           return reading.status === 'unavailable' && <CapabilityBanner key={source} title={`${sourceLabels[source]} unavailable`}
             detail={issueLabels[reading.issue]} tone="warning" />;
         })}
         <div className="linux-inventory-status muted" role="status">
-          {readableSources > 0 && <span>{rows.length} {search.trim() ? 'matching ' : ''}{rows.length === 1 ? 'package' : 'packages'}{readableSources < activeSources.length ? ' from available sources' : ''}</span>}
+          {readableSources > 0 && <span>{rows.length} {search.trim() ? 'matching ' : ''}{rows.length === 1 ? 'package' : 'packages'}{readableSources < activeSources.length || (!inventory.native && !selectedSource) ? ' from available sources' : ''}</span>}
           <span>Sampled <SampleTime sampledAt={inventory.sampledAt} /></span>
         </div>
         {rows.length > 0 ? (

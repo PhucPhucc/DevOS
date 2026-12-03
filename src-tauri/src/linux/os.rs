@@ -27,10 +27,12 @@ pub(crate) struct OsInfo {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-enum DistributionReading {
+pub(super) enum DistributionReading {
     Ready {
         name: String,
         id: Option<String>,
+        #[serde(skip)]
+        id_like: Vec<String>,
         version_id: Option<String>,
     },
     Unavailable {
@@ -39,11 +41,8 @@ enum DistributionReading {
 }
 
 pub(crate) fn read_os_info() -> OsInfo {
-    let distribution = read_distribution(
-        Path::new("/etc/os-release"),
-        Path::new("/usr/lib/os-release"),
-    )
-    .unwrap_or_else(|issue| DistributionReading::Unavailable { issue });
+    let distribution =
+        read_host_distribution().unwrap_or_else(|issue| DistributionReading::Unavailable { issue });
 
     let mut system = MaybeUninit::<libc::utsname>::uninit();
     // SAFETY: uname writes to this valid out-pointer. Its fields are NUL-terminated on success.
@@ -70,6 +69,13 @@ pub(crate) fn read_os_info() -> OsInfo {
     }
 }
 
+pub(super) fn read_host_distribution() -> Result<DistributionReading, InventoryIssue> {
+    read_distribution(
+        Path::new("/etc/os-release"),
+        Path::new("/usr/lib/os-release"),
+    )
+}
+
 fn read_distribution(
     primary: &Path,
     fallback: &Path,
@@ -94,8 +100,9 @@ fn read_distribution(
     parse_os_release(std::str::from_utf8(&contents).map_err(|_| InventoryIssue::MalformedData)?)
 }
 
-fn parse_os_release(contents: &str) -> Result<DistributionReading, InventoryIssue> {
+pub(super) fn parse_os_release(contents: &str) -> Result<DistributionReading, InventoryIssue> {
     let (mut pretty, mut name, mut id, mut version_id) = (None, None, None, None);
+    let mut id_like = Vec::new();
     for line in contents.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -105,6 +112,11 @@ fn parse_os_release(contents: &str) -> Result<DistributionReading, InventoryIssu
             "NAME" => &mut name,
             "ID" => &mut id,
             "VERSION_ID" => &mut version_id,
+            "ID_LIKE" => {
+                let value = parse_value(value.trim()).ok_or(InventoryIssue::MalformedData)?;
+                id_like = value.split_ascii_whitespace().map(str::to_owned).collect();
+                continue;
+            }
             _ => continue,
         };
         let value = parse_value(value.trim()).ok_or(InventoryIssue::MalformedData)?;
@@ -117,6 +129,7 @@ fn parse_os_release(contents: &str) -> Result<DistributionReading, InventoryIssu
     Ok(DistributionReading::Ready {
         name,
         id,
+        id_like,
         version_id,
     })
 }
@@ -162,7 +175,7 @@ mod tests {
     fn parses_os_release_without_expanding_shell_text() {
         let fixture = "# release data\nNAME=Fedora\nPRETTY_NAME=\"Fedora \\\"Test\\\" $(literal)\"\nID='fedora'\nVERSION_ID=44\nHOSTNAME=ignored\n";
         assert!(
-            matches!(parse_os_release(fixture).unwrap(), DistributionReading::Ready {name, id, version_id}
+            matches!(parse_os_release(fixture).unwrap(), DistributionReading::Ready {name, id, version_id, ..}
             if name == "Fedora \"Test\" $(literal)" && id.as_deref() == Some("fedora") && version_id.as_deref() == Some("44"))
         );
         assert!(matches!(

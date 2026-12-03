@@ -1042,7 +1042,7 @@ test('linux and dotfile IPC wrappers cover all 9 commands, enforce visibility ga
   };
   const packageInventory: PackageInventory = {
     sampledAt: '2026-11-29T09:00:00Z',
-    rpm: { status: 'ready', packages: [{ name: 'bash', architecture: 'x86_64', version: '5.2', branch: null }] },
+    native: { source: 'rpm', reading: { status: 'ready', packages: [{ name: 'bash', architecture: 'x86_64', version: '5.2', branch: null }] } },
     flatpakUser: { status: 'ready', packages: [] },
     flatpakSystem: { status: 'unavailable', issue: 'sourceMissing' },
   };

@@ -66,7 +66,7 @@ test('Linux overview keeps kernel and architecture visible when distro data is d
 test('Linux package results differentiate partial data and genuinely empty sources', () => {
   const inventory: PackageInventory = {
     sampledAt,
-    rpm: { status: 'unavailable', issue: 'sourceMissing' },
+    native: { source: 'rpm', reading: { status: 'unavailable', issue: 'sourceMissing' } },
     flatpakUser: { status: 'ready', packages: [{ name: 'org.example.App', architecture: 'x86_64', version: null, branch: 'stable' }] },
     flatpakSystem: { status: 'unavailable', issue: 'timedOut' },
   };
@@ -92,9 +92,9 @@ test('Linux package results differentiate partial data and genuinely empty sourc
 test('Linux package inventory bounds the visible table and escapes package metadata', () => {
   const html = renderToStaticMarkup(<LinuxPackages inventory={{
     sampledAt,
-    rpm: { status: 'ready', packages: Array.from({ length: 101 }, (_, index) => ({
+    native: { source: 'dpkg', reading: { status: 'ready', packages: Array.from({ length: 101 }, (_, index) => ({
       name: `<package-${index}>`, version: '1-1', architecture: 'x86_64', branch: null,
-    })) },
+    })) } },
     flatpakUser: { status: 'ready', packages: [] },
     flatpakSystem: { status: 'ready', packages: [] },
   }} />);
@@ -102,6 +102,28 @@ test('Linux package inventory bounds the visible table and escapes package metad
   expect(html).toContain('&lt;package-99&gt;');
   expect(html).not.toContain('&lt;package-100&gt;');
   expect(html).not.toContain('<package-99>');
+  expect(html).toContain('value="dpkg"');
+  expect(html).not.toContain('value="rpm"');
+});
+
+test('Linux package inventory shows unknown pacman architecture and an independent native source warning', () => {
+  const inventory: PackageInventory = {
+    sampledAt,
+    native: {
+      source: 'pacman',
+      reading: { status: 'ready', packages: [{ name: 'fixture', version: '2-1', architecture: null, branch: null }] },
+    },
+    flatpakUser: { status: 'ready', packages: [] },
+    flatpakSystem: { status: 'ready', packages: [] },
+  };
+  const arch = renderToStaticMarkup(<LinuxPackages inventory={inventory} />);
+  expect(arch).toContain('value="pacman"');
+  expect(arch).toContain('Unknown');
+  expect(arch).not.toContain('value="rpm"');
+  const unknown = renderToStaticMarkup(<LinuxPackages inventory={{ ...inventory, native: null }} />);
+  expect(unknown).toContain('Native package source unavailable');
+  expect(unknown).toContain('0 packages from available sources');
+  expect(unknown).not.toContain('value="pacman"');
 });
 
 test('systemd unit inventory separates runtime from enablement and escapes descriptions', () => {
