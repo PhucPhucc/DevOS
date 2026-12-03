@@ -1,12 +1,16 @@
 # DevOS
 Your development environment, under control.
 
-DevOS is a local-first Linux desktop application for developer workspaces and local system operations. The roadmap covers project discovery, Git status, localhost services, system monitoring, containers and Linux controls.
+DevOS is a local-first Linux desktop application for developer workspaces and local system operations. The roadmap covers project discovery, Git status, localhost services, system monitoring, containers, Linux controls, and automation profiles.
 
 ## Status
-The v0.4 workbench opens to Overview with registered projects, listening socket counts, CPU and RAM, and settings storage readiness. Workspace supports manual folder registration, stable Btrfs and POSIX root-identity verification with legacy folder reverification, manifest detection by filename, unregistering projects, on-demand Git status, and native editor launch. Services combines read-only TCP and UDP socket attribution with natively approved owned service definitions, `pidfd` and per-run subreaper lifecycle control, bounded `1 MiB`/run in-memory logs, and active loopback HTTP(S) health checks. System monitors CPU, RAM, swap, load average, local storage capacity, whole-disk I/O, non-loopback network throughput, and hardware thermal sensors. Containers provides opt-in local Docker Engine inventory (`/run/docker.sock` with `ENOENT`-only rootless fallback), label-only Compose grouping with read-only Workspace correlation, secret-free inspection, natively confirmed container `start`/`stop`/`restart`, and bounded `1 MiB`/container in-memory logs. See [Overview](docs/modules/01-overview.md), [Workspace](docs/modules/02-workspace.md), [Services](docs/modules/03-services.md), [System](docs/modules/04-system.md), and [Containers](docs/modules/05-containers.md).
+The workbench opens to Overview with registered projects, listening socket counts, CPU and RAM, and settings storage readiness. Workspace supports manual folder registration, stable Btrfs and POSIX root-identity verification with legacy folder reverification, manifest detection by filename, unregistering projects, on-demand Git status, and native editor launch. Services combines read-only TCP and UDP socket attribution with natively approved owned service definitions, `pidfd` and per-run subreaper lifecycle control, bounded `1 MiB`/run in-memory logs, and active loopback HTTP(S) health checks. System monitors CPU, RAM, swap, load average, local storage capacity, whole-disk I/O, non-loopback network throughput, and hardware thermal sensors. Containers provides opt-in local Docker Engine inventory (`/run/docker.sock` with `ENOENT`-only rootless fallback), label-only Compose grouping with read-only Workspace correlation, secret-free inspection, natively confirmed container `start`/`stop`/`restart`, and bounded `1 MiB`/container in-memory logs. See [Overview](docs/modules/01-overview.md), [Workspace](docs/modules/02-workspace.md), [Services](docs/modules/03-services.md), [System](docs/modules/04-system.md), and [Containers](docs/modules/05-containers.md).
 
 Phase 5 adds the Linux workbench with OS details, installed RPM and Flatpak packages, and User and System units. User services support confirmed start, stop, and restart. Dotfiles can preview, privately back up and restore selected Niri and Foot configuration files. [Linux Control Center](docs/modules/06-linux.md)
+
+Phase 6 adds Automation & Profiles with saved ordered profiles (up to 12 steps targeting approved DevOS services or systemd User services), live target previews, native GTK confirmation, sequential execution with cancellation of unclaimed steps, and quit-prompt coordination. [Automation & Profiles](docs/modules/07-automation.md)
+
+The Phase 7 preview adds Debian/Ubuntu and Arch package inventory, native Linux packages, and workspace-aware polling on Niri. See the tested combinations in [Linux distribution adapters](docs/modules/08-integrations.md#verification).
 
 The [roadmap](docs/ROADMAP.md) defers bounded project discovery and favorites beyond Phase 1.
 
@@ -39,6 +43,28 @@ bun run test
 bun run build
 (cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
 ```
+
+## Linux preview packages
+
+Build a package as a regular user with the locked Bun and Cargo dependencies.
+
+```sh
+bun run package:linux deb
+bun run package:linux rpm
+bun run package:linux arch
+```
+
+Use an x86_64 build environment with the target distro's Tauri prerequisites. Build the Debian-family package on the oldest supported runtime. The RPM build requires `rpmbuild` and the Arch build requires `makepkg` from the usual Arch packaging setup. Packages are written under `src-tauri/target/release/bundle/`.
+
+Verify an archive against its supplied SHA-256 before installing it. Run one of the following on the matching distro, then open **DevOS** from the desktop menu as your regular user.
+
+```sh
+sudo apt install ./DevOS_0.6.0_amd64.deb
+sudo dnf install ./DevOS-0.6.0-1.x86_64.rpm
+sudo pacman -U ./devos-0.6.0-1-x86_64.pkg.tar.zst
+```
+
+Remove the application with `sudo apt remove dev-os`, `sudo dnf remove dev-os`, or `sudo pacman -R devos`, respectively. DevOS keeps user data under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.phucphucc.devos/`. See the [Phase 7 verification notes](docs/modules/08-integrations.md#verification) for tested distro and desktop combinations.
 
 ## Documentation
 Start with [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Database](docs/DATABASE.md), [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md). Module specifications live in `docs/modules/`.

@@ -1,5 +1,5 @@
 # Roadmap
-All items are planned. Implement in order; each gate requires tests and documentation updates.
+Implement phases in order. Each gate requires tests and documentation updates.
 
 | Phase | Deliverable | Exit gate |
 |---|---|---|
@@ -18,4 +18,6 @@ Phase 1 includes manual project registration. Bounded discovery and favorites ar
 
 Phase 5 reached the `v0.4.0` restore verification gate. [Linux Control Center verification](modules/06-linux.md#checkpoint-5e-verification)
 
-Native Windows support is deferred as a separate future evaluation when needed. Podman and external application integrations (such as LifeOS/OpenDeck) are out of scope so DevOS remains a standalone, isolated project.
+Phase 6 implements saved profiles, ordered service actions, cancellation, and partial results. [Automation verification](modules/07-automation.md#verification)
+
+Phase 7 produced the `v0.6.0` Linux preview. The tested distro and compositor combinations, plus the remaining compatibility checks, are recorded in the [Phase 7 verification](modules/08-integrations.md#verification).

@@ -18,7 +18,7 @@ Rust reads the aggregate CPU line and `cpu[0-9]+` core count from `/proc/stat` (
 
 The shell owns one scheduler and one TanStack Query cache entry (`Overview` consumes `cpu` and `memory` unchanged while `/system` renders all eight subsystems). System samples about every two seconds while focused and every five seconds while WebKit reports visible without focus. Startup-hidden and WebKit-hidden states start zero new adapter reads. Pausing clears scheduled work and discards results from the previous active interval. The cache retains up to 60 CPU/RAM history points and independent last-verified `TimedReading` slots per subsystem in memory.
 
-On Niri, sampling continues at the unfocused cadence when the window moves off-screen and WebKit still reports it as visible. This keeps a visible second-screen monitor current while focus is in another app. Compositor-aware visibility belongs to Phase 7.
+Phase 7 supplements GTK/WebKit visibility on Niri. A bounded read-only event stream pauses unfocused sampling when the verified DevOS window is on a non-active workspace. An active workspace on another output keeps its visible-unfocused cadence. The app uses GTK/WebKit attention on other compositors and whenever Niri workspace visibility cannot be established.
 
 ## Acceptance criteria
 Units and timestamps correct; first CPU sample handled; unavailable sensors not zero; bounded history. Add adapter fixtures, success and failure tests; demonstrate a Fedora smoke test where possible. Document actual results.

@@ -1,0 +1,14 @@
+pkgname=devos
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='Local Linux desktop workbench for developer projects and services'
+arch=('x86_64')
+depends=('gtk3' 'webkit2gtk-4.1')
+options=('!strip' '!debug')
+source=('devos' 'devos.desktop' 'devos.png')
+
+package() {
+  install -Dm755 "$srcdir/devos" "$pkgdir/usr/bin/devos"
+  install -Dm644 "$srcdir/devos.desktop" "$pkgdir/usr/share/applications/devos.desktop"
+  install -Dm644 "$srcdir/devos.png" "$pkgdir/usr/share/icons/hicolor/64x64/apps/devos.png"
+}

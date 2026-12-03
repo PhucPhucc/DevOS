@@ -10,7 +10,7 @@ Overview is the starting view at `/`. It summarizes Workspace, listener counts, 
 
 Workspace shows the registry count, **Register project**, and up to five recently registered projects. Each project opens its Workspace inspector. Listening ports shows separate TCP and UDP counts for IPv4 and IPv6. With incomplete coverage, **At least N** sums the available and partial table counts. An exact **0** requires four complete empty tables. With no usable count, the total is **Unknown**. A failed refresh keeps the last usable counts and timestamp with a **Stale** message. The counts cover DevOS’s network namespace.
 
-CPU and RAM show the last verified reading, independently dated when necessary, with a sparkline and freshness status. Settings-storage readiness uses the SQLite capability. Overview reserves space for feedback and five recent projects so updates do not shift the panels. The toolbar refresh and `Ctrl+R` request another read through the existing interfaces.
+CPU and RAM show the last verified reading, independently dated when necessary, with a sparkline and freshness status. Settings-storage readiness uses the SQLite capability. Recent projects sit directly below the registry count, with registration feedback below the list. The toolbar refresh and `Ctrl+R` request another read through the existing interfaces.
 
 ## Native contract and scheduling
 

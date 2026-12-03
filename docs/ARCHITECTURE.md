@@ -1,12 +1,12 @@
 # Architecture
 ## Boundaries
-The React renderer uses typed Tauri invokes to call Rust handlers. Rust handlers serve Settings, Workspace, Editor, System, Listeners, Owned Services, opt-in Containers, and Linux inventory. They use local OS adapters, `ServiceSupervisor`, the local Docker Unix-socket client, and SQLx repositories. Rust owns validation, authorization, process supervision, and persistence. The renderer owns presentation and the IPC client. The native app serves its bundled assets through Tauri's application protocol.
+The React renderer uses typed Tauri invokes to call Rust handlers. Rust handlers serve Settings, Workspace, Editor, System, Listeners, Owned Services, opt-in Containers, Linux inventory, and Profiles. They use local OS adapters, `ServiceSupervisor`, the local Docker Unix-socket client, and SQLx repositories. Rust owns validation, authorization, process supervision, and persistence. The renderer owns presentation and the IPC client. The native app serves its bundled assets through Tauri's application protocol.
 
 ```
 src/
   app/                 # workbench shell, router, contextual toolbar, status bar, command palette
   components/ui/       # shared renderToStaticMarkup-compatible UI primitives
-  features/            # overview, workspace, services, system, containers, linux, and settings views
+  features/            # overview, workspace, services, system, containers, linux, profiles, and settings views
   ipc/                 # typed Tauri invoke clients and error normalization
   styles/              # bundled Tailwind CSS v4 tokens and workbench styles
 src-tauri/
@@ -14,7 +14,7 @@ src-tauri/
     lib.rs             # crate root
     main.rs            # app entrypoint, Git worker dispatch, and per-run service shim dispatch
     commands.rs        # IPC error codes, webview label check, and Settings/System/Listener/Editor handlers
-    commands/          # Workspace, Owned Services, Containers, and Linux command handlers
+    commands/          # Workspace, Owned Services, Containers, Linux, and Profiles command handlers
     containers/        # opt-in bounded HTTP/1.1 Docker Unix-socket inventory, lifecycle actions, and streaming logs
     editor.rs          # GIO DesktopAppInfo discovery and folder launch handoff (+ editor/)
     git_status/        # Landlock-confined Gitoxide status worker
@@ -24,8 +24,8 @@ src-tauri/
     repositories/      # SQLite settings, project registry, root identity, and service definitions/runs
     services/          # ServiceSupervisor, per-run subreaper shim, bounded logs, loopback health probes
     webview.rs         # navigation policy, hidden-start reveal, and close-confirmation flow
-  capabilities/        # explicit 40-command allowlist for the local main webview
-  migrations/          # embedded SQLx migration files (0001..0008)
+  capabilities/        # explicit 49-command allowlist for the local main webview
+  migrations/          # embedded SQLx migration files (0001..0009)
   tests/               # IPC capability, Landlock Git worker, and real service-shim integration tests
 tests/                 # Bun scaffold policy, IPC normalization, and workbench UI tests
 docs/
@@ -36,7 +36,7 @@ Use SQLx SQLite with transactions, foreign keys and versioned migrations. Use To
 Dotfile confirmations hold the shared modal lock while GTK is open. An approved write keeps a separate operation slot through filesystem and SQLite work. Once DevOS commits to closing, it blocks pending renames and waits up to two seconds for the current write to finish. A rename already in progress is atomic. An interrupted backup can leave private staging or an unindexed archive, and an interrupted restore can leave the displaced file in private staging alongside its durable safety backup.
 ## IPC contract
 
-The build manifest declares 40 application commands across Settings (3), Workspace (5), Editor (4), System (1), Listeners (3), Owned Services (11), Containers (4), and Linux (9). Tauri grants them to the local `main` webview (`core:event:*` and `core:window:*` stay disabled), and the Rust handlers validate its label and the entire request object. The app uses request/response IPC and rejects unknown request fields.
+The build manifest declares 49 application commands across Settings (3), Workspace (5), Editor (4), System (1), Listeners (3), Owned Services (11), Containers (4), Linux (9), Profiles (8), and desktop visibility (1). Tauri grants them to the local `main` webview (`core:event:*` and `core:window:*` stay disabled), and the Rust handlers validate its label and the entire request object. `watch_window_visibility({ onChange })` accepts a typed Tauri channel for a boolean desktop polling hint. The app rejects unknown request fields.
 
 - `get_capabilities({})`, `get_settings({})`, and `update_settings({ motionPreference?, dockerEnabled? })` manage settings-storage readiness and the persisted `motionPreference` (`system` | `reduced`) and `dockerEnabled` (`false` by default) settings. Distribution and desktop session hints are outside this contract.
 - `register_project`, `list_projects`, `reverify_project`, `remove_project`, and `get_git_status` manage registered project roots and Landlock-confined Git status; `list_editor_apps`, `open_editor_once`, `open_editor_and_remember`, and `open_saved_editor` handle GIO folder launch. See [Workspace](modules/02-workspace.md#native-contract).
@@ -45,6 +45,8 @@ The build manifest declares 40 application commands across Settings (3), Workspa
 - `list_containers({})`, `get_container_details({ containerId })`, `container_action({ containerId, action })`, and `get_container_logs({ containerId, sessionId?, afterSequence?, beforeSequence?, limit? })` manage opt-in local Docker socket inventory, label-only Compose grouping, secret-free inspection, natively confirmed container `start`/`stop`/`restart`, and bounded `1 MiB`/container cursor-polled logs. See [Container Manager](modules/05-containers.md#native-contract).
 - `get_os_info({})` reads local OS identity. `list_packages({})` samples the installed RPM, user Flatpak, and default system Flatpak inventories independently. `list_units({ scope })` reads runtime and unit file states from the selected systemd manager. `user_unit_action({ unitName, action })` confirms user service actions in GTK and observes their systemd job results. See [Linux Control Center](modules/06-linux.md#native-contract).
 - `preview_config_change({ target })`, `create_config_backup({ target, expectedSha256 })` and `list_config_backups({})` cover allowlisted dotfile preview, confirmed private backup and backup history. `preview_config_restore({ backupId })` and `restore_config_backup({ backupId, expectedRevision })` compare and restore a verified backup to its allowlisted original path. [Dotfile contract](modules/06-linux.md#native-contract)
+
+- Profile CRUD, preview, run, cancellation and result polling use typed IPC. A Rust worker owns one sequential run independently of the renderer. [Automation & Profiles](modules/07-automation.md#native-contract)
 
 ```ts
 type MotionPreference = 'system' | 'reduced';
@@ -90,7 +92,14 @@ type ErrorCode =
   | 'DOCKER_DISABLED'
   | 'DOCKER_UNAVAILABLE'
   | 'CONTAINER_NOT_FOUND'
-  | 'CONTAINER_ACTION_FAILED';
+  | 'CONTAINER_ACTION_FAILED'
+  | 'PROFILE_NOT_FOUND'
+  | 'PROFILE_NAME_CONFLICT'
+  | 'PROFILE_CHANGED'
+  | 'PROFILE_NOT_RUNNABLE'
+  | 'PROFILE_BUSY'
+  | 'PROFILE_RUN_NOT_FOUND'
+  | 'PROFILE_TARGET_IN_USE';
 
 type IpcError = {
   code: ErrorCode;
@@ -105,4 +114,4 @@ Owned-service logs use the typed `get_service_run_logs` request/response cursor 
 ## State
 TanStack Query caches IPC reads and runs local IPC even when browser network status is offline. After a save, the committed value updates the cache and the settings query is invalidated. A failed save leaves the last confirmed value visible and in effect. React owns transient shell state. The Rust `ServiceSupervisor` owns live service runs and bounded in-memory log buffers.
 ## Testing
-Rust integration suites exercise the generated capability and 40-command IPC contract over isolated SQLite files and Tauri's mock runtime (`settings_ipc.rs`), Landlock-confined Git status workers (`git_status.rs`), and real `--devos-service-shim` subprocess supervision (`service_shim.rs`), alongside crate unit tests and Bun scaffold, IPC, and UI suites (`tests/`). Desktop smoke tests use temporary XDG directories. See the [Foundation release gate](modules/00-foundation.md) for the verified runtime and compositor results.
+Rust integration suites exercise the generated capability and 49-command IPC contract over isolated SQLite files and Tauri's mock runtime (`settings_ipc.rs`), Landlock-confined Git status workers (`git_status.rs`), and real `--devos-service-shim` subprocess supervision (`service_shim.rs`), alongside crate unit tests and Bun scaffold, IPC, and UI suites (`tests/`). Desktop smoke tests use temporary XDG directories. See the [Foundation release gate](modules/00-foundation.md) for the verified runtime and compositor results.

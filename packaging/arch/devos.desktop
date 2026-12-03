@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DevOS
+Comment=Manage local developer projects and services
+Exec=devos
+Icon=devos
+Terminal=false
+Categories=Development;

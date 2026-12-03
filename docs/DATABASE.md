@@ -27,7 +27,7 @@ Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` 
 
 ## Implemented and planned entities
 
-### Implemented tables (`0001`–`0008`)
+### Implemented tables (`0001`–`0009`)
 | Table | Fields | Constraints & indexes |
 |---|---|---|
 | settings | key, value_json, updated_at | `STRICT`; `key` PK; `CHECK (json_valid(value_json))`; typed validation in Rust |
@@ -36,15 +36,18 @@ Migration `0005_create_services.sql` adds `STRICT` tables `service_definitions` 
 | service_definitions | id, project_id, name, executable, args_json, relative_cwd, health_url, manifest_source, manifest_script_name, approved_script_sha256, approved_script_preview, approval_digest, approved_at, created_at, updated_at | `STRICT`; FK `projects(id) ON DELETE CASCADE`; `UNIQUE(project_id, name)`; manifest coupling `CHECK` |
 | service_runs | id, service_id, state, started_at, ended_at, exit_code, signal, outcome_reason | `STRICT`; FK `service_definitions(id) ON DELETE CASCADE`; `idx_service_runs_service_started (service_id, started_at DESC)`, `idx_service_runs_started (started_at DESC, id DESC)`, partial `idx_service_runs_active_started`; never persists PIDs |
 | config_backups | id, target, original_path, backup_path, checksum, size_bytes, created_at | `STRICT`; target allowlist; unique relative backup path tied to ID; SHA-256 and byte bounds; newest-first index |
+| profiles | id, name, revision, created_at, updated_at | `STRICT`; UUID v4; bounded name unique under ASCII case folding; optimistic revision |
+| profile_steps | id, profile_id, position, action_kind, service_id, unit_name | `STRICT`; typed target checks; unique position and target within a profile; profile FK cascades; owned-service FK restricts deletion; partial service reference index |
 
 ### Deferred later-phase entities
 | Table | Fields (logical) | Constraints |
 |---|---|---|
 | workspace_roots | id, canonical_path, scan_depth, created_at | unique path; bounded auto-discovery depth (deferred) |
-| profiles | id, name, created_at | Phase 6 automation |
-| profile_steps | id, profile_id, position, action_kind, config_json | unique profile/position; validated action; index `(profile_id, position)` |
 
 All IDs stable; timestamps UTC ISO 8601; JSON arrays validated by Rust. Define deletion semantics explicitly; removing a project registry row never deletes project files on disk. Historical runs cascade-delete with their service definition or project after explicit confirmation. Do not add future tables until needed.
+
+Phase 6 stores up to 100 profiles with at most 12 contiguous steps each. Create, update, and reorder commit as a single transaction. Profile deletion cascades only to its steps. Project unregister and service deletion are refused while a profile references an affected service. Profile run results remain in the app session. The existing owned-service run table continues to record supervised runs.
+
 ## Migration and backup
 Applied migrations are immutable. Put schema and data changes in a new versioned migration file.
 
