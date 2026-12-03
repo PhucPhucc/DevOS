@@ -81,7 +81,7 @@ fn acquire_close_gate(
     CloseGate::RunFlow(modal_guard)
 }
 
-pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
+pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri::Result<()> {
     let config = app
         .config()
         .app
@@ -91,7 +91,18 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         .ok_or(tauri::Error::WindowNotFound)?;
 
     let (loaded, mut page_load) = async_runtime::channel(1);
-    let window = WebviewWindowBuilder::from_config(app, config)?
+    let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+    if !storage_ready {
+        // Tauri requires a writable data directory even for an incognito WebView.
+        let scratch = tempfile::Builder::new()
+            .prefix("devos-webview-")
+            .tempdir()?;
+        builder = builder
+            .incognito(true)
+            .data_directory(scratch.path().to_path_buf());
+        app.manage(scratch);
+    }
+    let window = builder
         .on_navigation(|url| allows_navigation(url, cfg!(dev)))
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_page_load(move |_, page| {

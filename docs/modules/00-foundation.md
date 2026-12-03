@@ -16,6 +16,8 @@ The local `main` webview can invoke `get_capabilities`, `get_settings`, and `upd
 ## Data and dependencies
 SQLx stores the motion preference in an owner-only app-local SQLite database. See [Database](../DATABASE.md#phase-0-storage) for the file layout and migration policy.
 
+When DevOS cannot prepare its private storage directory, Tauri uses a private temporary directory for an incognito WebView. This lets the desktop report storage unavailability. SQLite still opens only at the configured app-local path.
+
 ## Release gate
 
 - **Build and tests.** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `bun run lint`, `bun run typecheck`, `bun run test`, and `bun run build` passed. Cargo ran 13 tests and Bun ran eight. `bun run tauri build --no-bundle` built the optimized `src-tauri/target/release/devos` executable.

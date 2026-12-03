@@ -1,6 +1,7 @@
 # Changelog
 ## Unreleased
 ### Fixed
+- Keep the desktop window available when the XDG data parent is unwritable. Use a private temporary WebView directory in incognito mode and report the original SQLite storage failure.
 - Keep Services and Containers table statuses readable at narrow widths, separate owned services from listening ports, space out the Recent runs log controls, and align Overview projects directly under the registry count.
 - Harden Phase 6 (`v0.5.0`) Profiles and shutdown checks after review: isolate test storage subdirectories so all 236 Rust tests pass under `umask` `0000`, `0002`, and `0022`; enforce single-scroll-owner layout on `/profiles` with fixed-layout table wrapping and `.tabular` numeric/timestamp cells; stop `ProfileRunMonitor` permanently when runs settle and sync `latestRun` state; keep `Delete` and `Retry preview` available when `preview_profile` fails; validate and trim systemd user unit names in `ProfileEditor`; map systemd unit drift during profile revalidation/dispatch to `PROFILE_CHANGED`; enforce plain-text rendering (`.use_markup(false)` and `set_secondary_use_markup(false)`) on native GTK close dialogs; and expand frontend tests to cover all 8 profile IPC wrappers, all 36 `ErrorCode`s, `ProfileRunMonitor`, `ProfileEditor` validation, and `ProfilesScreen` error recovery (`108` Bun tests / `3,223` assertions).
 - Pause pending profile steps during quit confirmation, show unconfirmed service launches with their run ID when exec acknowledgement is lost, and include canonical project paths in the owned-service picker.

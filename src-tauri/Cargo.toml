@@ -19,6 +19,7 @@ serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 tauri = { version = "2", features = [] }
+tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["io-util", "net", "process", "sync", "time"] }
@@ -27,7 +28,6 @@ zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
-tempfile = "3"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

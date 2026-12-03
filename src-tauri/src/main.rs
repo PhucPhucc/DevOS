@@ -49,9 +49,9 @@ fn main() -> ExitCode {
     commands::register(tauri::Builder::default())
         .setup(|app| {
             let app_data_dir = app.path().app_local_data_dir();
-            if let Ok(ref directory) = app_data_dir {
-                let _ = storage_path::ensure_storage_dir(directory);
-            }
+            let storage_ready = app_data_dir
+                .as_ref()
+                .is_ok_and(|directory| storage_path::ensure_storage_dir(directory).is_ok());
             let handle = app.handle().clone();
 
             tauri::async_runtime::spawn(async move {
@@ -89,7 +89,7 @@ fn main() -> ExitCode {
                 handle.manage(storage);
             });
 
-            webview::build_main_window(app)?;
+            webview::build_main_window(app, storage_ready)?;
             Ok(())
         })
         .run(context)

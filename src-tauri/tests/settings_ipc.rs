@@ -22,7 +22,7 @@ fn app(temporary: &tempfile::TempDir) -> App<MockRuntime> {
         temporary.path().join("webview-data"),
     ));
     let app = commands::register(mock_builder()).build(context).unwrap();
-    webview::build_main_window(&app).unwrap();
+    webview::build_main_window(&app, true).unwrap();
     app
 }
 
