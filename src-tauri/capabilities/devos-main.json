@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "devos-main",
-  "description": "Settings, Workspace, System, Services, Containers, and Linux IPC for the local main webview",
+  "description": "Settings, Workspace, System, Services, Containers, Linux, and Profiles IPC for the local main webview",
   "local": true,
   "webviews": ["main"],
   "permissions": [
@@ -44,6 +44,14 @@
     "allow-list-config-backups",
     "allow-create-config-backup",
     "allow-preview-config-restore",
-    "allow-restore-config-backup"
+    "allow-restore-config-backup",
+    "allow-list-profiles",
+    "allow-create-profile",
+    "allow-update-profile",
+    "allow-delete-profile",
+    "allow-preview-profile",
+    "allow-run-profile",
+    "allow-get-profile-run",
+    "allow-cancel-profile"
   ]
 }

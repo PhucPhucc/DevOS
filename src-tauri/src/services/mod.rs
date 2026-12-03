@@ -55,7 +55,7 @@ use self::{
 };
 use crate::repositories::{
     projects::Probe,
-    services::{ServiceError, ServiceRepository, env::ExecutionEnv},
+    services::{AutomationReview, ServiceError, ServiceRepository, env::ExecutionEnv},
     settings::storage_path::{ensure_storage_dir, validate_file},
 };
 
@@ -249,6 +249,12 @@ pub enum SupervisorError {
     ServiceRunning,
     #[error("service process failed to spawn")]
     SpawnFailed,
+    #[error("the service launch could not be verified")]
+    AutomationUnconfirmed(String),
+    #[error("service launch preflight timed out")]
+    AutomationTimeout,
+    #[error("the reviewed service launch changed")]
+    AutomationChanged,
     #[error("service process failed to stop")]
     StopFailed,
     #[error("force stop is only available after graceful stop times out")]
@@ -954,6 +960,44 @@ impl ServiceSupervisor {
         service_id: Uuid,
         exec_env: ExecutionEnv,
     ) -> Result<ServiceRunDto, SupervisorError> {
+        self.start_with_review(service_id, exec_env, None).await
+    }
+
+    pub(crate) async fn review_automation_start(
+        &self,
+        service_id: Uuid,
+        env: &ExecutionEnv,
+    ) -> Result<AutomationReview, SupervisorError> {
+        if self
+            .has_active_run_for_service(&service_id.to_string())
+            .await
+        {
+            return Err(SupervisorError::ServiceAlreadyRunning);
+        }
+        let repository = ServiceRepository::with_probe(&self.inner.pool, self.inner.probe.clone());
+        let (_, review) = repository
+            .prepare_automation_launch(service_id, env)
+            .await?;
+        Ok(review)
+    }
+
+    pub(crate) async fn start_automation_service(
+        &self,
+        service_id: Uuid,
+        review: &AutomationReview,
+    ) -> Result<ServiceRunDto, SupervisorError> {
+        let env = tokio::time::timeout(Duration::from_secs(3), ExecutionEnv::from_process_async())
+            .await
+            .map_err(|_| SupervisorError::AutomationTimeout)??;
+        self.start_with_review(service_id, env, Some(review)).await
+    }
+
+    async fn start_with_review(
+        &self,
+        service_id: Uuid,
+        exec_env: ExecutionEnv,
+        expected: Option<&AutomationReview>,
+    ) -> Result<ServiceRunDto, SupervisorError> {
         let _admission = self.acquire_start_admission()?;
 
         #[cfg(test)]
@@ -965,20 +1009,44 @@ impl ServiceSupervisor {
 
         let service_repo =
             ServiceRepository::with_probe(&self.inner.pool, self.inner.probe.clone());
-        let project_id = service_repo.project_id_for_service(service_id).await?;
-        let project_lock = self.project_lock(&project_id.to_string());
-        let _project_guard = project_lock.lock().await;
+        let preflight = async {
+            let project_id = service_repo.project_id_for_service(service_id).await?;
+            let project_guard = self
+                .project_lock(&project_id.to_string())
+                .lock_owned()
+                .await;
+            let service_guard = self
+                .service_lock(&service_id.to_string())
+                .lock_owned()
+                .await;
+            if self
+                .has_active_run_for_service(&service_id.to_string())
+                .await
+            {
+                return Err(SupervisorError::ServiceAlreadyRunning);
+            }
+            let spec = if let Some(expected) = expected {
+                let (spec, current) = service_repo
+                    .prepare_automation_launch(service_id, &exec_env)
+                    .await?;
+                if &current != expected {
+                    return Err(SupervisorError::AutomationChanged);
+                }
+                spec
+            } else {
+                service_repo.prepare_launch(service_id, &exec_env).await?
+            };
+            Ok((spec, project_guard, service_guard))
+        };
+        let (spec, _project_guard, _svc_guard) = if expected.is_some() {
+            tokio::time::timeout(Duration::from_secs(5), preflight)
+                .await
+                .map_err(|_| SupervisorError::AutomationTimeout)??
+        } else {
+            preflight.await?
+        };
 
         let service_id_str = service_id.to_string();
-        let service_lock = self.service_lock(&service_id_str);
-        let _svc_guard = service_lock.lock().await;
-
-        if self.has_active_run_for_service(&service_id_str).await {
-            return Err(SupervisorError::ServiceAlreadyRunning);
-        }
-
-        let spec = service_repo.prepare_launch(service_id, &exec_env).await?;
-
         if PidFd::verify_kernel_support().is_err() {
             return Err(SupervisorError::SpawnFailed);
         }
@@ -1455,6 +1523,9 @@ impl ServiceSupervisor {
                         done_rx.wait_for(|&done| done),
                     )
                     .await;
+                    if expected.is_some() {
+                        return Err(SupervisorError::AutomationUnconfirmed(run_id));
+                    }
                     return Err(SupervisorError::SpawnFailed);
                 }
             };
@@ -1580,6 +1651,9 @@ impl ServiceSupervisor {
             let _ =
                 tokio::time::timeout(PENDING_RECONCILIATION_WAIT, done_rx.wait_for(|&done| done))
                     .await;
+            if expected.is_some() {
+                return Err(SupervisorError::AutomationUnconfirmed(run_id));
+            }
             return Err(SupervisorError::Database(err));
         }
 

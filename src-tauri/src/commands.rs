@@ -1,3 +1,5 @@
+mod profiles;
+pub(crate) use profiles::ProfileRunner;
 mod containers;
 mod dotfiles;
 mod linux;
@@ -31,7 +33,7 @@ const SQLITE_READONLY: u32 = 8;
 const SQLITE_AUTH: u32 = 23;
 const SQLITE_PRIMARY_CODE_MASK: u32 = 0xff;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum ErrorCode {
     InvalidInput,
@@ -63,6 +65,13 @@ enum ErrorCode {
     DockerUnavailable,
     ContainerNotFound,
     ContainerActionFailed,
+    ProfileNotFound,
+    ProfileNameConflict,
+    ProfileChanged,
+    ProfileNotRunnable,
+    ProfileBusy,
+    ProfileRunNotFound,
+    ProfileTargetInUse,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,6 +153,7 @@ struct UpdateRequest {
 
 pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
+        .manage(std::sync::Arc::new(ProfileRunner::new()))
         .manage(workspace::ProjectDialogs::default())
         .manage(Metrics::default())
         .manage(crate::listeners::Listeners::default())
@@ -193,7 +203,15 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             dotfiles::list_config_backups,
             dotfiles::create_config_backup,
             dotfiles::preview_config_restore,
-            dotfiles::restore_config_backup
+            dotfiles::restore_config_backup,
+            profiles::list_profiles,
+            profiles::create_profile,
+            profiles::update_profile,
+            profiles::delete_profile,
+            profiles::preview_profile,
+            profiles::run_profile,
+            profiles::get_profile_run,
+            profiles::cancel_profile,
         ])
 }
 

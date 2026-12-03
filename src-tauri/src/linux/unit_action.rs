@@ -156,19 +156,37 @@ impl PreparedUnitAction {
         )
     }
 
+    pub(crate) fn review_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{:?}:{:?}", self.owner, self.before))
+        )
+    }
+
+    async fn check_current(&mut self) -> Result<(), UnitActionError> {
+        if resolve_manager_owner(&self.bus).await? != self.owner {
+            return Err(UnitActionError::Changed);
+        }
+        let after = read_target(&self.bus, &self.owner, &self.name).await?;
+        if after != self.before || reload_observed(&mut self.reloads).await {
+            return Err(UnitActionError::Changed);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn revalidate(&mut self) -> Result<(), UnitActionError> {
+        timeout(PREFLIGHT_DEADLINE, self.check_current())
+            .await
+            .map_err(|_| InventoryIssue::TimedOut)?
+    }
+
     pub(crate) async fn execute(mut self) -> Result<UnitActionResult, UnitActionError> {
         let mut jobs = timeout(PREFLIGHT_DEADLINE, async {
             let jobs = watch_jobs(&self.bus, &self.owner, &self.name).await?;
-            if resolve_manager_owner(&self.bus).await? != self.owner {
-                return Err(UnitActionError::Changed);
-            }
-            let after = read_target(&self.bus, &self.owner, &self.name).await?;
-            // Replies and reload signals from this manager arrive on the same connection.
-            // Check after the final property reply so any reload during GTK has been queued.
-            if after != self.before || reload_observed(&mut self.reloads).await {
-                return Err(UnitActionError::Changed);
-            }
-            Ok(jobs)
+            // The final manager reply orders reload signals on the same connection.
+            self.check_current().await?;
+            Ok::<_, UnitActionError>(jobs)
         })
         .await
         .map_err(|_| InventoryIssue::TimedOut)??;

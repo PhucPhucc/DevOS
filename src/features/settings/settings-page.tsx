@@ -13,10 +13,10 @@ const dockerModes = [
 ] as const;
 const shortcuts = [
   ['Ctrl+K', 'Open commands'],
-  ['Ctrl+1…7', 'Switch views in sidebar order'],
+  ['Ctrl+1…8', 'Switch views in sidebar order'],
   ['/', 'Focus search in the current view'],
   ['Ctrl+R', 'Refresh the current view'],
-  ['↑ / ↓', 'Move between commands, project rows, socket rows, container rows, or unit rows'],
+  ['↑ / ↓', 'Move between commands, project rows, socket rows, container rows, unit rows, or profile rows'],
   ['Esc', 'Dismiss the open dialog or inspector'],
 ];
 

@@ -172,7 +172,7 @@ fn versioned_upgrade_preserves_preference() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(upgraded.get().await.unwrap(), saved);
         assert!(upgraded.projects().list().await.unwrap().is_empty());
         assert!(upgraded.services().list().await.unwrap().is_empty());
@@ -279,7 +279,7 @@ fn v4_to_v5_upgrade_preserves_projects_and_adds_service_tables() {
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(upgraded.get().await.unwrap(), saved_pref);
         assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
         assert_eq!(
@@ -364,7 +364,7 @@ fn v5_to_v6_upgrade_preserves_projects_services_runs_and_legacy_null_root_identi
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         let root_identity: Option<String> =
             sqlx::query_scalar("SELECT root_identity FROM projects WHERE id = ?")
@@ -530,7 +530,7 @@ fn v6_to_v7_upgrade_preserves_active_and_terminal_service_runs_and_uses_indexes(
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT id, state, started_at FROM service_runs ORDER BY started_at DESC, id DESC",
@@ -908,7 +908,7 @@ fn v7_to_v8_upgrade_preserves_docker_settings_and_enforces_config_backup_constra
             .fetch_one(&upgraded.pool)
             .await
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(upgraded.get().await.unwrap(), saved_settings);
         assert!(upgraded.get().await.unwrap().docker_enabled);
         assert_eq!(upgraded.projects().list().await.unwrap().len(), 1);
@@ -981,5 +981,65 @@ fn v7_to_v8_upgrade_preserves_docker_settings_and_enforces_config_backup_constra
         .unwrap();
 
         upgraded.pool.close().await;
+    });
+}
+
+#[test]
+fn automation_profiles_upgrade_preserves_all_eight_checksum_rows() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let migrations = fixture.path().join("through-v8");
+        fs::create_dir(&migrations).unwrap();
+        for file in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")).unwrap()
+        {
+            let file = file.unwrap();
+            let name = file.file_name();
+            let version = name
+                .to_str()
+                .and_then(|name| name.split_once('_'))
+                .and_then(|(version, _)| version.parse::<u8>().ok());
+            if matches!(version, Some(1..=8)) {
+                fs::copy(file.path(), migrations.join(file.file_name())).unwrap();
+            }
+        }
+        let migrator = Migrator::new(migrations).await.unwrap();
+        let app_data = isolated_app_data(&fixture);
+        let old = SettingsRepository::open_with_migrator(&app_data, &migrator)
+            .await
+            .unwrap();
+        let checksum_sql = "SELECT version, hex(checksum) FROM _sqlx_migrations WHERE version <= 8 ORDER BY version";
+        let checksums: Vec<(i64, String)> = sqlx::query_as(checksum_sql)
+            .fetch_all(&old.pool)
+            .await
+            .unwrap();
+        assert_eq!(checksums.len(), 8);
+        old.pool.close().await;
+        let upgraded = SettingsRepository::open(&app_data).await.unwrap();
+        let after: Vec<(i64, String)> = sqlx::query_as(checksum_sql)
+            .fetch_all(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(after, checksums);
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_table_list WHERE name IN ('profiles','profile_steps') AND strict = 1"
+        ).fetch_one(&upgraded.pool).await.unwrap();
+        assert_eq!(table_count, 2);
+        let profile = crate::repositories::profiles::save(
+            &upgraded.pool,
+            None,
+            "Retained draft".into(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        upgraded.pool.close().await;
+        let reopened = SettingsRepository::open(&app_data).await.unwrap();
+        assert_eq!(
+            crate::repositories::profiles::list(&reopened.pool)
+                .await
+                .unwrap()[0]
+                .id,
+            profile.summary.id
+        );
     });
 }

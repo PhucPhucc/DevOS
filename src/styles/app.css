@@ -1423,3 +1423,35 @@ kbd {
     grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
   }
 }
+
+.route-content[data-view='/profiles'] { overflow: hidden; }
+.profile-workbench { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.profile-workbench .split-pane-primary { scrollbar-gutter: stable; }
+.profile-workbench .data-table { table-layout: fixed; }
+.profile-workbench .data-table :is(th, td) { overflow-wrap: anywhere; }
+.profile-workbench .data-table th:last-child { width: 84px; }
+.profile-workbench .inspector-pane { display: block; overflow-wrap: anywhere; }
+.profile-delete-button { color: var(--color-danger); }
+.profile-form [role='alert'] { color: var(--color-danger); }
+.profile-workbench .inspector-pane h2 { margin-block-end: 8px; }
+.profile-workbench .profile-meta { color: var(--color-muted); font-size: 12px; }
+.profile-workbench .profile-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px; }
+.profile-form, .profile-form label, .profile-form fieldset { display: grid; gap: 6px; min-width: 0; }
+.profile-form label { color: var(--color-muted); font-size: 13px; font-weight: 600; }
+.profile-form input, .profile-form select {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--interaction-border);
+  border-radius: var(--radius-control);
+  background: var(--color-canvas);
+  color: var(--color-foreground);
+  font-size: 13px;
+  font-weight: 400;
+}
+.profile-form fieldset { border: 1px solid var(--color-border); border-radius: var(--radius-control); padding: var(--space-2); }
+.profile-form fieldset legend { padding-inline: 4px; color: var(--color-muted); font-size: 12px; }
+.profile-steps { list-style: decimal; padding-left: 21px; margin-block: 10px; }
+.profile-steps li { padding-block: 6px; }
+.profile-steps li + li { border-top: 1px solid var(--color-border-subtle); }
+.profile-steps p { margin-block: 4px; }

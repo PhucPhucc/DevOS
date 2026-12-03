@@ -5,7 +5,7 @@ import { ContainerProvider } from '../features/containers/container-provider';
 import { ListenerProvider } from '../features/services/listener-provider';
 import { SettingsProvider, useSettingsStorage } from '../features/settings/settings-storage';
 import { SystemMonitorProvider } from '../features/system/system-provider';
-import { routes, usesSystemMonitor } from './navigation';
+import { formatNavShortcutTitle, routes, usesSystemMonitor } from './navigation';
 import { StatusBar } from './status-bar';
 import { ToolbarProvider } from './toolbar-context';
 import type { WindowAttention } from './window-attention';
@@ -92,7 +92,7 @@ function ShellLayout() {
           <nav id="primary-nav" className="primary-nav" aria-label="Primary">
             {routes.map(({ to, label, icon: Icon }, index) => (
               <Link key={to} to={to} className={`nav-link${to === '/settings' ? ' settings-link' : ''}`}
-                activeOptions={{ exact: true }} title={label} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
+                activeOptions={{ exact: true }} title={formatNavShortcutTitle(label, index)} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
                 <Icon size={16} aria-hidden="true" />
                 <span className="nav-label">{label}</span>
               </Link>

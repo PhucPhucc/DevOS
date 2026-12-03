@@ -236,6 +236,26 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
             "restore_config_backup",
             json!({"backupId": uuid::Uuid::nil(), "expectedRevision": "a".repeat(64)}),
         ),
+        ("list_profiles", json!({})),
+        ("create_profile", json!({"name": "Fixture", "steps": []})),
+        (
+            "update_profile",
+            json!({"profileId": uuid::Uuid::new_v4(), "expectedRevision": 1, "name": "Fixture", "steps": []}),
+        ),
+        (
+            "delete_profile",
+            json!({"profileId": uuid::Uuid::new_v4(), "expectedRevision": 1}),
+        ),
+        (
+            "preview_profile",
+            json!({"profileId": uuid::Uuid::new_v4()}),
+        ),
+        (
+            "run_profile",
+            json!({"profileId": uuid::Uuid::new_v4(), "expectedRevision": 1, "previewToken": "b".repeat(64)}),
+        ),
+        ("get_profile_run", json!({"runId": uuid::Uuid::new_v4()})),
+        ("cancel_profile", json!({"runId": uuid::Uuid::new_v4()})),
     ] {
         for (view, url) in [
             (&ungranted, APP_ORIGIN),
@@ -1494,5 +1514,113 @@ fn containers_ipc_defaults_disabled_and_validates_requests() {
         )
         .unwrap_err()["code"],
         "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn profile_ipc_rejects_nested_shell_and_extra_fields_and_checks_ownership() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+    let id = uuid::Uuid::new_v4();
+    for (command, body) in [
+        ("list_profiles", json!({"profileId": id})),
+        (
+            "create_profile",
+            json!({"name": "Bad", "steps": [{"kind": "shell", "command": "fixture"}]}),
+        ),
+        (
+            "create_profile",
+            json!({"name": "Bad", "steps": [{"kind": "startOwnedService", "serviceId": id, "argv": []}]}),
+        ),
+        (
+            "create_profile",
+            json!({"name": "Bad", "steps": [{"kind": "stopUserUnit", "unitName": "demo.service", "scope": "system"}]}),
+        ),
+        (
+            "preview_profile",
+            json!({"profileId": id.simple().to_string()}),
+        ),
+        (
+            "run_profile",
+            json!({"profileId": id, "expectedRevision": 0, "previewToken": "b".repeat(64)}),
+        ),
+        ("get_profile_run", json!({"runId": id, "step": 0})),
+        ("cancel_profile", json!({"runId": "invalid"})),
+    ] {
+        assert_eq!(
+            invoke(&main, command, APP_ORIGIN, body).unwrap_err()["code"],
+            "INVALID_INPUT",
+            "{command}"
+        );
+    }
+
+    main.show().unwrap();
+    assert_eq!(
+        invoke(
+            &main,
+            "create_profile",
+            APP_ORIGIN,
+            json!({"name":"Fixture","steps":[]})
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    let app_data = temporary.path().join("profile-store");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let supervisor = block_on(ServiceSupervisor::open(
+        &app_data,
+        repository.pool().clone(),
+    ));
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    assert!(app.manage(supervisor));
+
+    let saved = invoke(
+        &main,
+        "create_profile",
+        APP_ORIGIN,
+        json!({"name":"Fixture","steps":[]}),
+    )
+    .unwrap();
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["steps"], json!([]));
+    let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(list["profiles"][0]["id"], saved["id"]);
+    assert!(list["latestRun"].is_null());
+    let preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": saved["id"]}),
+    )
+    .unwrap();
+    assert!(preview["previewToken"].is_null());
+    assert_eq!(
+        invoke(
+            &main,
+            "run_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": saved["id"], "expectedRevision": 1, "previewToken":"b".repeat(64)
+            })
+        )
+        .unwrap_err()["code"],
+        "PROFILE_NOT_RUNNABLE"
+    );
+    assert_eq!(
+        invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+        "PROFILE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "update_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": saved["id"], "expectedRevision": 2, "name":"Stale", "steps":[]
+            })
+        )
+        .unwrap_err()["code"],
+        "PROFILE_CHANGED"
     );
 }

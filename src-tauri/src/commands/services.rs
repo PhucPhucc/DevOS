@@ -263,7 +263,9 @@ pub(super) async fn delete_service_definition<R: Runtime>(
         .acquire_service_mutation_guard(input.service_id)
         .await
         .map_err(supervisor_error)?;
-    let repository = state.inner().as_ref().map_err(startup_error)?.services();
+    let storage = state.inner().as_ref().map_err(startup_error)?;
+    let repository = storage.services();
+    super::profiles::ensure_target_unused(storage.pool(), input.service_id, false).await?;
 
     let target = repository
         .delete_target(input.service_id)
@@ -295,7 +297,12 @@ pub(super) async fn delete_service_definition<R: Runtime>(
     repository
         .delete(input.service_id)
         .await
-        .map_err(service_error)?;
+        .map_err(|err| match err {
+            ServiceError::Database(ref db) if super::profiles::is_target_constraint(db) => {
+                super::profiles::target_in_use()
+            }
+            err => service_error(err),
+        })?;
     supervisor.purge_service_logs(input.service_id);
     Ok(ServiceDeleteResult::Deleted)
 }
@@ -877,6 +884,21 @@ pub(super) fn supervisor_error(error: SupervisorError) -> IpcError {
         SupervisorError::SpawnFailed => IpcError::new(
             ErrorCode::ServiceSpawnFailed,
             "DevOS could not start the service process.",
+            false,
+        ),
+        SupervisorError::AutomationUnconfirmed(_) => IpcError::new(
+            ErrorCode::Unavailable,
+            "The service launch could not be verified.",
+            false,
+        ),
+        SupervisorError::AutomationTimeout => IpcError::new(
+            ErrorCode::Timeout,
+            "Checking the service launch took too long.",
+            true,
+        ),
+        SupervisorError::AutomationChanged => IpcError::new(
+            ErrorCode::ProfileChanged,
+            "The reviewed service launch changed.",
             false,
         ),
         SupervisorError::StopFailed => IpcError::new(

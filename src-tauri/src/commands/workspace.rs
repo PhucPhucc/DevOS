@@ -221,6 +221,7 @@ pub(super) async fn remove_project<R: Runtime>(
     let storage = state.inner().as_ref().map_err(startup_error)?;
     let repository = storage.projects();
     let services_repo = storage.services();
+    super::profiles::ensure_target_unused(storage.pool(), input.project_id, true).await?;
 
     let target = repository
         .registered_path(input.project_id)
@@ -280,7 +281,12 @@ pub(super) async fn remove_project<R: Runtime>(
     repository
         .remove_checked(input.project_id, service_count)
         .await
-        .map_err(project_error)?;
+        .map_err(|err| match err {
+            ProjectError::Database(ref db) if super::profiles::is_target_constraint(db) => {
+                super::profiles::target_in_use()
+            }
+            err => project_error(err),
+        })?;
     supervisor.purge_project_state(input.project_id, &service_ids);
     Ok(RemoveResult::Removed)
 }

@@ -4071,11 +4071,23 @@ fn shim_handshake_failures_before_and_after_target_exec_preserve_ownership_and_u
             .vars
             .push((OsString::from("APP_SHIM_TEST_MODE"), OsString::from("eof")));
         assert!(matches!(
-            supervisor.start_service_with_env(ok_svc, eof_env).await,
+            supervisor
+                .start_service_with_env(ok_svc, eof_env.clone())
+                .await,
             Err(SupervisorError::SpawnFailed)
         ));
         let eof_shim_pid = supervisor.last_shim_pid_for_test();
         assert!(!pid_alive(eof_shim_pid));
+        let review = supervisor
+            .review_automation_start(ok_svc, &eof_env)
+            .await
+            .unwrap();
+        assert!(matches!(
+            supervisor
+                .start_with_review(ok_svc, eof_env, Some(&review))
+                .await,
+            Err(SupervisorError::SpawnFailed)
+        ));
 
         // 1b. Bounded handshake timeout before barrier release -> SpawnFailed promptly, hung shim killed & reaped.
         supervisor.set_handshake_timeout_for_test(Duration::from_millis(120));
@@ -4095,12 +4107,25 @@ fn shim_handshake_failures_before_and_after_target_exec_preserve_ownership_and_u
         // 1c. Real shim receives barrier release `b'1'`, then target `execv` fails (`TAG_EXEC_ERR`) -> SpawnFailed, shim reaped.
         supervisor.set_shim_executable_for_test(real_shim);
         supervisor.set_handshake_timeout_for_test(Duration::from_secs(5));
-        assert!(matches!(
-            supervisor
-                .start_service_with_env(bad_exec_svc, test_exec_env(&bin_dir))
-                .await,
-            Err(SupervisorError::SpawnFailed)
-        ));
+        let exec_env = test_exec_env(&bin_dir);
+        for automation in [false, true] {
+            let review = if automation {
+                Some(
+                    supervisor
+                        .review_automation_start(bad_exec_svc, &exec_env)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            assert!(matches!(
+                supervisor
+                    .start_with_review(bad_exec_svc, exec_env.clone(), review.as_ref())
+                    .await,
+                Err(SupervisorError::SpawnFailed)
+            ));
+        }
         let exec_err_shim_pid = supervisor.last_shim_pid_for_test();
         let reap_wait = tokio::time::Instant::now() + Duration::from_secs(1);
         while pid_alive(exec_err_shim_pid) {
@@ -4108,7 +4133,7 @@ fn shim_handshake_failures_before_and_after_target_exec_preserve_ownership_and_u
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // Verify all 3 pre-exec failures recorded `spawn_failed` with no fabricated exit code or signal.
+        // Verify definite failures recorded `spawn_failed` without an exit code or signal.
         let pre_runs: Vec<_> = supervisor
             .list_runs()
             .await
@@ -4119,7 +4144,7 @@ fn shim_handshake_failures_before_and_after_target_exec_preserve_ownership_and_u
                 r.service_id == ok_svc.to_string() || r.service_id == bad_exec_svc.to_string()
             })
             .collect();
-        assert_eq!(pre_runs.len(), 3);
+        assert_eq!(pre_runs.len(), 5);
         for r in &pre_runs {
             assert_eq!(r.state, ServiceRunState::Failed);
             assert_eq!(r.outcome_reason.as_deref(), Some("spawn_failed"));
@@ -4523,29 +4548,29 @@ fn lost_exec_ok_after_gate_release_preserves_supervision_across_sigkill_esrch_an
         .await;
         supervisor.set_shim_executable_for_test(fake_shim_bin);
 
-        // Execute Case 1: Normal SIGKILL rollback
+        // Execute Case 1: Profiles receives the owned run ID after normal SIGKILL rollback.
         let mut lost_env_1 = lost_env.clone();
         lost_env_1.vars.push((
             OsString::from("APP_SHIM_WAIT_FILE"),
             l1.as_os_str().to_owned(),
         ));
-        assert!(matches!(
-            supervisor.start_service_with_env(svc1, lost_env_1).await,
-            Err(SupervisorError::SpawnFailed)
-        ));
+        let review = supervisor
+            .review_automation_start(svc1, &lost_env_1)
+            .await
+            .unwrap();
+        let Err(SupervisorError::AutomationUnconfirmed(run_id)) = supervisor
+            .start_with_review(svc1, lost_env_1, Some(&review))
+            .await
+        else {
+            panic!("lost acknowledgement must return an unconfirmed automation launch");
+        };
         let shim_pid_1 = supervisor.last_shim_pid_for_test();
         let leader_pid_1: u32 = wait_for_file(&l1).await.trim().parse().unwrap();
         let group_pid_1: u32 = wait_for_file(&g1).await.trim().parse().unwrap();
         let escaped_pid_1: u32 = wait_for_file(&e1).await.trim().parse().unwrap();
 
-        let settled_1 = {
-            let runs = supervisor.list_runs().await.unwrap().runs;
-            let r = runs
-                .into_iter()
-                .find(|r| r.service_id == svc1.to_string())
-                .unwrap();
-            wait_for_run_terminal(&supervisor, &r.run_id).await
-        };
+        let settled_1 = wait_for_run_terminal(&supervisor, &run_id).await;
+        assert_eq!(settled_1.service_id, svc1.to_string());
         assert!(!pid_alive(leader_pid_1));
         assert!(!pid_alive(group_pid_1));
         assert_eq!(settled_1.state, ServiceRunState::Unknown);
@@ -6790,5 +6815,53 @@ fn post_leader_group_child_waits_via_pidfd_without_proc_spin_and_wraparound_neve
             dto.health.map(|h| h.status),
             Some(super::ServiceHealthStatus::Checking)
         );
+    });
+}
+
+#[test]
+fn automation_launch_binds_the_reviewed_executable_identity_under_service_admission() {
+    block_on(async {
+        let fixture = tempdir().unwrap();
+        let app_data = fixture.path().join("data");
+        let project_dir = fixture.path().join("project");
+        let store = SettingsRepository::open(&app_data).await.unwrap();
+        let executable = fixture.path().join("approved-fixture");
+        fs::copy(fixture_binary(), &executable).unwrap();
+        let (_, id) = setup_project_and_service(
+            &store,
+            &project_dir,
+            fixture.path(),
+            "Automation Fixture",
+            executable.to_str().unwrap(),
+            vec!["exit-0".into()],
+            "",
+        )
+        .await;
+        let supervisor = ServiceSupervisor::open_for_test(
+            &app_data,
+            store.pool().clone(),
+            Duration::from_millis(300),
+            Probe::Linux,
+        )
+        .await;
+        let env = test_exec_env(fixture.path());
+        let stale = supervisor.review_automation_start(id, &env).await.unwrap();
+        let next = fixture.path().join("replacement");
+        fs::copy(fixture_binary(), &next).unwrap();
+        fs::rename(&next, &executable).unwrap();
+        assert!(matches!(
+            supervisor
+                .start_with_review(id, env.clone(), Some(&stale))
+                .await,
+            Err(SupervisorError::AutomationChanged)
+        ));
+        assert!(supervisor.list_runs().await.unwrap().runs.is_empty());
+        let current = supervisor.review_automation_start(id, &env).await.unwrap();
+        let run = supervisor
+            .start_with_review(id, env, Some(&current))
+            .await
+            .unwrap();
+        let finished = wait_for_run_terminal(&supervisor, &run.run_id).await;
+        assert_eq!(finished.exit_code, Some(0));
     });
 }

@@ -74,6 +74,8 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-create-config-backup',
     'allow-preview-config-restore',
     'allow-restore-config-backup',
+    'allow-list-profiles', 'allow-create-profile', 'allow-update-profile', 'allow-delete-profile',
+    'allow-preview-profile', 'allow-run-profile', 'allow-get-profile-run', 'allow-cancel-profile',
   ]);
 });
 

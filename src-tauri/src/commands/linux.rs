@@ -18,7 +18,7 @@ pub(super) struct LinuxReads {
     packages: Semaphore,
     user_units: Semaphore,
     system_units: Semaphore,
-    unit_action: Semaphore,
+    pub(super) unit_action: std::sync::Arc<Semaphore>,
 }
 
 impl Default for LinuxReads {
@@ -28,7 +28,7 @@ impl Default for LinuxReads {
             packages: Semaphore::new(1),
             user_units: Semaphore::new(1),
             system_units: Semaphore::new(1),
-            unit_action: Semaphore::new(1),
+            unit_action: std::sync::Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -190,7 +190,7 @@ fn action_window_error() -> IpcError {
     )
 }
 
-fn action_error(error: UnitActionError) -> IpcError {
+pub(super) fn action_error(error: UnitActionError) -> IpcError {
     let (code, message, retryable) = match error {
         UnitActionError::InvalidName => (
             ErrorCode::InvalidInput,

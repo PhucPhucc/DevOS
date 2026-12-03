@@ -8,7 +8,7 @@ use std::{
 
 use gtk::{
     ButtonsType, MessageDialog, MessageType, ResponseType,
-    prelude::{DialogExt, GtkWindowExt, WidgetExt},
+    prelude::{DialogExt, GtkWindowExt, MessageDialogExt, WidgetExt},
 };
 use tauri::{
     App, Manager, Runtime, Url, WebviewWindowBuilder, WindowEvent, async_runtime,
@@ -16,8 +16,8 @@ use tauri::{
 };
 
 use crate::{
-    linux::dotfiles::DotfileWriteGate, listeners::Listeners, metrics::Metrics,
-    services::ServiceSupervisor,
+    commands::ProfileRunner, linux::dotfiles::DotfileWriteGate, listeners::Listeners,
+    metrics::Metrics, services::ServiceSupervisor,
 };
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
@@ -150,10 +150,32 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             let dotfile_writes = app_handle
                 .try_state::<Arc<DotfileWriteGate>>()
                 .map(|state| state.inner().clone());
+            let profiles = app_handle
+                .try_state::<Arc<ProfileRunner>>()
+                .map(|state| state.inner().clone());
             let window_for_prompt = close_window.clone();
             let allow_close = Arc::clone(&allow_close);
             let closing_prompt_open = Arc::clone(&closing_prompt_open);
             async_runtime::spawn(async move {
+                if let Some(profiles) = &profiles
+                    && let Some(run_id) = profiles.pause_for_close()
+                {
+                    if !profile_close_dialog(&window_for_prompt, false).await {
+                        profiles.reopen();
+                        closing_prompt_open.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    profiles.cancel_for_close(run_id);
+                    if tokio::time::timeout(Duration::from_secs(15), profiles.wait_idle())
+                        .await
+                        .is_err()
+                    {
+                        profile_close_dialog(&window_for_prompt, true).await;
+                        profiles.reopen();
+                        closing_prompt_open.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
                 let win_close = window_for_prompt.clone();
                 let win_prompt = window_for_prompt.clone();
                 let win_stop_err = window_for_prompt.clone();
@@ -176,6 +198,11 @@ pub fn build_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
                     },
                 )
                 .await;
+                if !allow_close.load(Ordering::SeqCst)
+                    && let Some(profiles) = profiles
+                {
+                    profiles.reopen();
+                }
             });
         }
         _ => {}
@@ -256,6 +283,39 @@ async fn run_close_request_flow(
     closing_prompt_open.store(false, Ordering::SeqCst);
 }
 
+async fn profile_close_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>, stalled: bool) -> bool {
+    let (sender, mut receiver) = async_runtime::channel(1);
+    let target = window.clone();
+    if window.run_on_main_thread(move || {
+        let Ok(parent) = target.gtk_window() else {
+            let _ = sender.try_send(false);
+            return;
+        };
+        let (title, primary, detail) = if stalled {
+            ("Profile still settling", "The current profile step is still settling.",
+             "DevOS will stay open. Remaining steps are cancelled. Try closing again after the current step has settled.")
+        } else {
+            ("Profile running", "Cancel this profile before quitting?",
+             "The current step may finish and earlier changes will stay applied. DevOS will skip remaining steps.")
+        };
+        let dialog = MessageDialog::builder()
+            .transient_for(&parent).modal(true).title(title)
+            .message_type(MessageType::Warning).buttons(ButtonsType::None)
+            .use_markup(false)
+            .text(primary).secondary_text(detail).build();
+        dialog.set_secondary_use_markup(false);
+        dialog.add_button(if stalled { "OK" } else { "Keep app open" }, ResponseType::Cancel);
+        if !stalled {
+            dialog.add_button("Cancel profile and continue quitting", ResponseType::Accept);
+        }
+        dialog.set_default_response(ResponseType::Cancel);
+        let accepted = dialog.run() == ResponseType::Accept;
+        dialog.close();
+        let _ = sender.try_send(accepted);
+    }).is_err() { return false; }
+    receiver.recv().await.unwrap_or(false)
+}
+
 fn format_close_prompt_description(active_count: usize) -> String {
     let count = active_count.max(1);
     let plural = if count == 1 {
@@ -289,10 +349,12 @@ async fn prompt_close_with_running_services<R: Runtime>(
                 .modal(true)
                 .message_type(MessageType::Warning)
                 .buttons(ButtonsType::None)
+                .use_markup(false)
                 .title("Running services")
                 .text("Stop running services before quitting?")
                 .secondary_text(description)
                 .build();
+            dialog.set_secondary_use_markup(false);
             dialog.add_button("Cancel", ResponseType::Cancel);
             dialog.add_button(
                 "Leave running & quit",
@@ -331,12 +393,14 @@ async fn show_stop_all_failed_dialog<R: Runtime>(window: &tauri::WebviewWindow<R
                     .modal(true)
                     .message_type(MessageType::Warning)
                     .buttons(ButtonsType::Close)
+                    .use_markup(false)
                     .title("Services still running")
                     .text("DevOS stayed open because services did not stop in time")
                     .secondary_text(
                         "One or more owned services did not exit within the 5-second SIGTERM timeout or could not be signaled. Open Services to Force stop stubborn runs, or close again and choose Leave running & quit.",
                     )
                     .build();
+                dialog.set_secondary_use_markup(false);
                 dialog.run();
                 dialog.close();
             }
@@ -363,12 +427,14 @@ async fn show_leave_running_failed_dialog<R: Runtime>(
                     .modal(true)
                     .message_type(MessageType::Error)
                     .buttons(ButtonsType::Close)
+                    .use_markup(false)
                     .title("Could not release running services")
                     .text("DevOS stayed open to keep supervision")
                     .secondary_text(format!(
                         "DevOS could not record running services as unknown in local storage ({detail}). Ownership was retained and the window remains open."
                     ))
                     .build();
+                dialog.set_secondary_use_markup(false);
                 dialog.run();
                 dialog.close();
             }
@@ -426,9 +492,10 @@ mod tests {
 
         tauri::async_runtime::block_on(async {
             let data = tempfile::tempdir().unwrap();
-            let store = SettingsRepository::open(data.path()).await.unwrap();
+            let app_data = data.path().join("app-data");
+            let store = SettingsRepository::open(&app_data).await.unwrap();
             let supervisor = ServiceSupervisor::open_for_test(
-                data.path(),
+                &app_data,
                 store.pool().clone(),
                 Duration::from_millis(150),
                 Probe::Linux,

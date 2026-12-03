@@ -57,7 +57,7 @@ test('a save updates the shared preference only after native confirmation', asyn
   client.clear();
 });
 
-test('SettingsPage shortcuts list reflects all 7 primary views including Linux units', () => {
+test('SettingsPage shortcuts list reflects all 8 primary views including Profiles', () => {
   const client = new QueryClient();
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -66,8 +66,9 @@ test('SettingsPage shortcuts list reflects all 7 primary views including Linux u
       </SettingsProvider>
     </QueryClientProvider>,
   );
-  expect(html).toContain('Ctrl+1…7');
-  expect(html).not.toContain('Ctrl+1…6');
+  expect(html).toContain('Ctrl+1…8');
+  expect(html).not.toContain('Ctrl+1…7');
   expect(html).toContain('unit rows');
+  expect(html).toContain('profile rows');
   client.clear();
 });

@@ -203,8 +203,19 @@ pub struct LaunchSpec {
     pub resolved_executable: String,
     pub args: Vec<String>,
     pub cwd_fd: OwnedFd,
+    verified_cwd: String,
+    approval_digest: String,
     pub env_pairs: Vec<(OsString, OsString)>,
     pub health_url: Option<String>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct AutomationReview {
+    pub(crate) target: String,
+    pub(crate) executable: String,
+    pub(crate) cwd: String,
+    pub(crate) argument_count: usize,
+    pub(crate) fingerprint: String,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -877,6 +888,81 @@ impl<'a> ServiceRepository<'a> {
         .map_err(|_| ServiceError::Task)?
     }
 
+    pub(crate) async fn prepare_automation_launch(
+        &self,
+        id: Uuid,
+        env: &ExecutionEnv,
+    ) -> Result<(LaunchSpec, AutomationReview), ServiceError> {
+        let row = self.fetch_stored_row(&id.to_string()).await?;
+        let env = env.clone();
+        let probe = self.probe.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            use sha2::{Digest, Sha256};
+            use std::os::unix::fs::MetadataExt;
+
+            let spec = prepare_launch_blocking(row, &env, &probe)?;
+            let executable = std::path::Path::new(&spec.resolved_executable);
+            if matches!(
+                executable.file_name().and_then(|name| name.to_str()),
+                Some(
+                    "sh" | "bash"
+                        | "dash"
+                        | "ash"
+                        | "zsh"
+                        | "fish"
+                        | "ksh"
+                        | "mksh"
+                        | "csh"
+                        | "tcsh"
+                        | "busybox"
+                        | "nu"
+                )
+            ) {
+                return Err(ServiceError::InvalidInput(
+                    "Profiles cannot directly launch a shell.",
+                ));
+            }
+            let metadata =
+                std::fs::metadata(executable).map_err(|_| ServiceError::ExecutableNotFound)?;
+            let cwd_stat =
+                rustix::fs::fstat(&spec.cwd_fd).map_err(|_| ServiceError::CwdUnavailable)?;
+            let target = format!(
+                "{} / {}",
+                display_text(&spec.project_name),
+                display_text(&spec.service_name)
+            );
+            let fingerprint = Sha256::digest(
+                serde_json::json!([
+                    spec.approval_digest,
+                    target,
+                    cwd_stat.st_dev,
+                    cwd_stat.st_ino,
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.len(),
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                ])
+                .to_string(),
+            );
+            let review = AutomationReview {
+                target,
+                executable: display_text(&spec.resolved_executable),
+                cwd: display_text(&spec.verified_cwd),
+                argument_count: spec.args.len(),
+                fingerprint: format!("{fingerprint:x}"),
+            };
+            Ok((spec, review))
+        })
+        .await
+        .map_err(|_| ServiceError::Task)?
+    }
+
     async fn ensure_name_available(
         &self,
         project_id: Uuid,
@@ -1460,6 +1546,8 @@ fn prepare_launch_blocking(
         resolved_executable,
         args,
         cwd_fd,
+        verified_cwd,
+        approval_digest: digest,
         env_pairs: exec_env.filtered_env_pairs(),
         health_url: row.health_url,
     })
@@ -1480,7 +1568,7 @@ fn parse_manifest_source(raw: Option<&str>) -> Result<Option<ManifestSource>, Se
     }
 }
 
-fn project_display_name(canonical_path: &str) -> String {
+pub(super) fn project_display_name(canonical_path: &str) -> String {
     std::path::Path::new(canonical_path)
         .file_name()
         .and_then(|name| name.to_str())

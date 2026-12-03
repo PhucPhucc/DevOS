@@ -41,6 +41,14 @@ fn main() {
         "create_config_backup",
         "preview_config_restore",
         "restore_config_backup",
+        "list_profiles",
+        "create_profile",
+        "update_profile",
+        "delete_profile",
+        "preview_profile",
+        "run_profile",
+        "get_profile_run",
+        "cancel_profile",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the DevOS Tauri manifest");

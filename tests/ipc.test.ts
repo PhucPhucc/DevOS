@@ -31,6 +31,20 @@ import {
   type UserUnitActionResult,
 } from '../src/ipc/linux';
 import {
+  cancelProfile,
+  createProfile,
+  deleteProfile,
+  getProfileRun,
+  listProfiles,
+  previewProfile,
+  runProfile,
+  updateProfile,
+  type Profile,
+  type ProfileList,
+  type ProfilePreview,
+  type ProfileRun,
+} from '../src/ipc/profiles';
+import {
   getListenerCounts,
   getListenerProcesses,
   listListeners,
@@ -345,7 +359,7 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
   }
 });
 
-test('normalizeIpcError preserves all 29 declared ErrorCode variants and rejects malformed envelopes', () => {
+test('normalizeIpcError preserves all 36 declared ErrorCode variants and rejects malformed envelopes', () => {
   const allCodes: IpcError['code'][] = [
     'INVALID_INPUT',
     'PERMISSION_DENIED',
@@ -372,6 +386,13 @@ test('normalizeIpcError preserves all 29 declared ErrorCode variants and rejects
     'SERVICE_SPAWN_FAILED',
     'SERVICE_STOP_FAILED',
     'FORCE_STOP_NOT_READY',
+    'PROFILE_NOT_FOUND',
+    'PROFILE_NAME_CONFLICT',
+    'PROFILE_CHANGED',
+    'PROFILE_NOT_RUNNABLE',
+    'PROFILE_BUSY',
+    'PROFILE_RUN_NOT_FOUND',
+    'PROFILE_TARGET_IN_USE',
     'DOCKER_DISABLED',
     'DOCKER_UNAVAILABLE',
     'CONTAINER_NOT_FOUND',
@@ -1183,6 +1204,184 @@ test('linux and dotfile IPC wrappers cover all 9 commands, enforce visibility ga
         retryable: false,
       });
     }
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('profiles IPC wrappers cover all 8 commands, enforce visibility gate, and normalize errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const page = { visibilityState: 'hidden' };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+
+  const calls: { cmd: string; payload: unknown }[] = [];
+  const token = 'c'.repeat(64);
+  const profile: Profile = {
+    id: 'p1',
+    name: 'Morning',
+    revision: 1,
+    stepCount: 1,
+    createdAt: '2026-11-30T10:00:00Z',
+    updatedAt: '2026-11-30T10:00:00Z',
+    steps: [{ id: 's1', position: 0, action: { kind: 'startUserUnit', unitName: 'demo.service' } }],
+  };
+  const listResult: ProfileList = {
+    profiles: [profile],
+    ownedServices: [{ id: 'svc1', label: 'API — /tmp/api' }],
+    latestRun: null,
+  };
+  const previewResult: ProfilePreview = {
+    profile,
+    sampledAt: '2026-11-30T10:00:01Z',
+    previewToken: token,
+    steps: [{
+      id: 's1',
+      position: 0,
+      target: 'demo.service',
+      executable: null,
+      cwd: null,
+      argumentCount: null,
+      state: 'ready',
+    }],
+  };
+  const runResult: ProfileRun = {
+    runId: 'r1',
+    profileId: 'p1',
+    state: 'running',
+    profileName: 'Morning',
+    revision: 1,
+    startedAt: '2026-11-30T10:00:02Z',
+    endedAt: null,
+    cancelRequestedAt: null,
+    steps: [{
+      ...profile.steps[0],
+      target: 'demo.service',
+      state: 'running',
+      startedAt: '2026-11-30T10:00:02Z',
+      endedAt: null,
+      reason: null,
+      serviceRunId: null,
+      queued: null,
+    }],
+  };
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      throw new Error(`Should not invoke ${cmd} while hidden`);
+    });
+
+    for (const run of [
+      () => listProfiles(),
+      () => createProfile({ name: 'Morning', steps: [] }),
+      () => updateProfile({ profileId: 'p1', expectedRevision: 1, name: 'Morning', steps: [] }),
+      () => deleteProfile({ profileId: 'p1', expectedRevision: 1 }),
+      () => previewProfile('p1'),
+      () => runProfile({ profileId: 'p1', expectedRevision: 1, previewToken: token }),
+      () => getProfileRun('r1'),
+      () => cancelProfile('r1'),
+    ]) {
+      await expect(run()).rejects.toEqual({
+        code: 'UNAVAILABLE',
+        message: 'Profile access is paused while the window is hidden.',
+        retryable: true,
+      });
+    }
+    expect(calls).toEqual([]);
+
+    page.visibilityState = 'visible';
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      switch (cmd) {
+        case 'list_profiles':
+          return listResult;
+        case 'create_profile':
+        case 'update_profile':
+          return profile;
+        case 'delete_profile':
+          return { outcome: 'deleted' };
+        case 'preview_profile':
+          return previewResult;
+        case 'run_profile':
+          return { outcome: 'accepted', runId: 'r1' };
+        case 'get_profile_run':
+        case 'cancel_profile':
+          return runResult;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    expect(await listProfiles()).toEqual(listResult);
+    expect(await createProfile({ name: 'Morning', steps: [profile.steps[0].action] })).toEqual(profile);
+    expect(await updateProfile({
+      profileId: 'p1',
+      expectedRevision: 1,
+      name: 'Morning',
+      steps: [profile.steps[0].action],
+    })).toEqual(profile);
+    expect(await deleteProfile({ profileId: 'p1', expectedRevision: 1 })).toEqual({ outcome: 'deleted' });
+    expect(await previewProfile('p1')).toEqual(previewResult);
+    expect(await runProfile({ profileId: 'p1', expectedRevision: 1, previewToken: token })).toEqual({
+      outcome: 'accepted',
+      runId: 'r1',
+    });
+    expect(await getProfileRun('r1')).toEqual(runResult);
+    expect(await cancelProfile('r1')).toEqual(runResult);
+
+    expect(calls).toEqual([
+      { cmd: 'list_profiles', payload: {} },
+      { cmd: 'create_profile', payload: { name: 'Morning', steps: [profile.steps[0].action] } },
+      {
+        cmd: 'update_profile',
+        payload: { profileId: 'p1', expectedRevision: 1, name: 'Morning', steps: [profile.steps[0].action] },
+      },
+      { cmd: 'delete_profile', payload: { profileId: 'p1', expectedRevision: 1 } },
+      { cmd: 'preview_profile', payload: { profileId: 'p1' } },
+      { cmd: 'run_profile', payload: { profileId: 'p1', expectedRevision: 1, previewToken: token } },
+      { cmd: 'get_profile_run', payload: { runId: 'r1' } },
+      { cmd: 'cancel_profile', payload: { runId: 'r1' } },
+    ]);
+
+    mockIPC((cmd) => {
+      if (cmd === 'run_profile') {
+        return Promise.reject({
+          code: 'PROFILE_CHANGED',
+          message: 'The profile or one of its targets changed. Refresh the preview.',
+          retryable: true,
+        });
+      }
+      if (cmd === 'delete_profile') {
+        return Promise.reject({
+          code: 'PROFILE_TARGET_IN_USE',
+          message: 'Remove references to this service from Profiles first.',
+          retryable: false,
+        });
+      }
+      return Promise.reject('raw sqlite /home/user/.local/share/devos/storage error');
+    });
+
+    await expect(runProfile({ profileId: 'p1', expectedRevision: 1, previewToken: token })).rejects.toEqual({
+      code: 'PROFILE_CHANGED',
+      message: 'The profile or one of its targets changed. Refresh the preview.',
+      retryable: true,
+    });
+    await expect(deleteProfile({ profileId: 'p1', expectedRevision: 1 })).rejects.toEqual({
+      code: 'PROFILE_TARGET_IN_USE',
+      message: 'Remove references to this service from Profiles first.',
+      retryable: false,
+    });
+    await expect(listProfiles()).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not complete the profile request.',
+      retryable: false,
+    });
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
