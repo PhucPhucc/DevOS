@@ -216,6 +216,10 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ),
         ("get_container_logs", json!({"containerId": "abcdef012345"})),
         ("get_os_info", json!({})),
+        (
+            "watch_window_visibility",
+            json!({"onChange": "__CHANNEL__:1"}),
+        ),
         ("list_packages", json!({})),
         ("list_units", json!({"scope": "user"})),
         (

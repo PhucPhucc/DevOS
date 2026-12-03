@@ -14,6 +14,7 @@ fn main() {
         "open_editor_and_remember",
         "open_saved_editor",
         "get_system_snapshot",
+        "watch_window_visibility",
         "list_listeners",
         "get_listener_counts",
         "get_listener_processes",

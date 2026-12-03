@@ -1,4 +1,5 @@
 pub(crate) mod dotfiles;
+pub(crate) mod niri_visibility;
 mod os;
 mod packages;
 mod unit_action;

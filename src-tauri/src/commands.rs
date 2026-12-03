@@ -12,11 +12,12 @@ use std::{borrow::Cow, io::ErrorKind};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tauri::{
     Manager, Runtime, State, Webview,
-    ipc::{InvokeBody, Request},
+    ipc::{InvokeBody, JavaScriptChannelId, Request},
 };
 
 use crate::{
     containers::Containers,
+    linux::niri_visibility::NiriVisibility,
     metrics::{Metrics, SampleError, SystemSnapshot},
     repositories::settings::{
         MotionPreference, Settings, SettingsError, SettingsPatch, SettingsRepository,
@@ -146,6 +147,12 @@ struct EmptyRequest {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct VisibilityRequest {
+    on_change: JavaScriptChannelId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct UpdateRequest {
     motion_preference: Option<MotionPreference>,
     docker_enabled: Option<bool>,
@@ -156,6 +163,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         .manage(std::sync::Arc::new(ProfileRunner::new()))
         .manage(workspace::ProjectDialogs::default())
         .manage(Metrics::default())
+        .manage(std::sync::Arc::new(NiriVisibility::default()))
         .manage(crate::listeners::Listeners::default())
         .manage(Containers::default())
         .manage(std::sync::Arc::new(linux::LinuxReads::default()))
@@ -177,6 +185,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             editor::open_editor_and_remember,
             editor::open_saved_editor,
             get_system_snapshot,
+            watch_window_visibility,
             listeners::list_listeners,
             listeners::get_listener_counts,
             listeners::get_listener_processes,
@@ -213,6 +222,28 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             profiles::get_profile_run,
             profiles::cancel_profile,
         ])
+}
+
+#[tauri::command]
+fn watch_window_visibility<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+) -> Result<(), IpcError> {
+    let VisibilityRequest { on_change } = validate_request(
+        &webview,
+        request,
+        "This window cannot subscribe to desktop visibility.",
+        "The desktop visibility request is invalid.",
+    )?;
+    let visibility = webview
+        .state::<std::sync::Arc<NiriVisibility>>()
+        .inner()
+        .clone();
+    let app_id = webview.config().identifier.clone();
+    if visibility.subscribe(on_change.channel_on(webview)) {
+        tauri::async_runtime::spawn(async move { visibility.watch(&app_id).await });
+    }
+    Ok(())
 }
 
 #[tauri::command]
