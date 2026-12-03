@@ -42,4 +42,4 @@ Foundation required. Persist configuration only using DATABASE.md; obtain live s
 Read-only package inventory works across Fedora (`rpm`), Debian/Ubuntu (`dpkg`), Arch (`pacman`), and Flatpak; missing tools report clean unavailable states without crashing; packaged builds install and run on Fedora, Ubuntu/Debian, and Arch Wayland sessions. Add adapter fixtures, success and failure tests; document actual results.
 
 ## Out of scope
-External application integrations (LifeOS, OpenDeck), Podman parity, and unapproved remote control are out of scope. Native Windows support is outside the Linux preview.
+External application integrations (LifeOS, OpenDeck), Podman parity, and unapproved remote control are out of scope. Native Windows support belongs to the proposed Phase 8.
