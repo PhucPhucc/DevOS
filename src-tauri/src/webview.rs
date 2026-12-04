@@ -32,6 +32,7 @@ fn stop_system_monitor<R: Runtime>(manager: &impl Manager<R>) {
         manager.try_state::<Metrics>(),
     ) {
         metrics.select_gpu(false);
+        metrics.select_processes(false);
         session.stop(&metrics);
     }
 }

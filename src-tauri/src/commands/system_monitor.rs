@@ -26,10 +26,17 @@ struct GpuSelection {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProcessesSelection {
+    processes_selected: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum MonitoringRequest {
     Session(SessionRequest),
     Gpu(GpuSelection),
+    Processes(ProcessesSelection),
 }
 
 #[derive(Deserialize)]
@@ -58,6 +65,13 @@ pub(super) async fn set_system_monitoring<R: Runtime>(
                 return Err(paused());
             }
             metrics.select_gpu(gpu_selected);
+            return Ok(());
+        }
+        MonitoringRequest::Processes(ProcessesSelection { processes_selected }) => {
+            if processes_selected && !matches!(webview.window().is_visible(), Ok(true)) {
+                return Err(paused());
+            }
+            metrics.select_processes(processes_selected);
             return Ok(());
         }
     };

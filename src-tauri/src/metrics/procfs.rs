@@ -193,6 +193,12 @@ pub(super) struct LoadAverageSample {
     pub(super) logical_cores: u32,
 }
 
+pub(super) fn read_logical_cores(proc_root: &Path) -> Option<u32> {
+    read_stat(&proc_root.join("stat"))
+        .1
+        .or_else(fallback_online_cores)
+}
+
 fn read_stat(path: &Path) -> (Result<CpuCounters, IssueCode>, Option<u32>) {
     let mut bytes = Vec::new();
     if let Err(error) =

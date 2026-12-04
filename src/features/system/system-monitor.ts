@@ -7,6 +7,7 @@ import {
   readSystemMonitor,
   setSystemMonitoring,
   setSystemGpuSelection,
+  setSystemProcessesSelection,
   type DiskIoMetric,
   type LoadAverageMetric,
   type NetworkInterface,
@@ -17,6 +18,7 @@ import {
   type ThermalsMetric,
 } from '../../ipc/system';
 import { emptyGpu, recordGpu, type GpuMonitorData } from './gpu-readings';
+import { emptyProcesses, recordProcesses, type ProcessMonitorData } from './process-readings';
 
 const FOCUSED_INTERVAL_MS = 2_000;
 const UNFOCUSED_INTERVAL_MS = 5_000;
@@ -66,6 +68,7 @@ export type MonitorData = {
   networkInterfaces: TimedReading<NetworkInterface[]> | null;
   thermals: TimedReading<ReadyThermals> | null;
   gpu: GpuMonitorData;
+  processes: ProcessMonitorData;
   history: HistoryPoint[];
   now: number;
 };
@@ -87,12 +90,24 @@ export const emptyMonitor: MonitorData = {
   networkInterfaces: null,
   thermals: null,
   gpu: emptyGpu,
+  processes: emptyProcesses,
   history: [],
   now: 0,
 };
 
 type Clock = PollClock & { now: () => number };
 const clock: Clock = { ...pollClock, now: () => Date.now() };
+
+type DemandChannel = {
+  selectedAt: number | null;
+  armed: boolean;
+  revision: number;
+  transition: Promise<void>;
+};
+
+const newDemand = (): DemandChannel => ({
+  selectedAt: null, armed: false, revision: 0, transition: Promise.resolve(),
+});
 
 export class SystemMonitor {
   private readonly poll: AttentionPoll;
@@ -108,11 +123,9 @@ export class SystemMonitor {
   private revision = 0;
   private sequence: number | null = null;
   private manual = false;
-  private gpuSelectedAt: number | null = null;
-  private gpuArmed = false;
-  private gpuRevision = 0;
-  private gpuTransition = Promise.resolve();
   private gpuGap = true;
+  private readonly gpuDemand = newDemand();
+  private readonly processesDemand = newDemand();
 
   constructor(
     private readonly client: QueryClient,
@@ -122,7 +135,13 @@ export class SystemMonitor {
       configure: typeof setSystemMonitoring;
       read: typeof readSystemMonitor;
       selectGpu?: typeof setSystemGpuSelection;
-    } = { configure: setSystemMonitoring, read: readSystemMonitor, selectGpu: setSystemGpuSelection },
+      selectProcesses?: typeof setSystemProcessesSelection;
+    } = {
+      configure: setSystemMonitoring,
+      read: readSystemMonitor,
+      selectGpu: setSystemGpuSelection,
+      selectProcesses: setSystemProcessesSelection,
+    },
   ) {
     this.poll = new AttentionPoll({
       interval: FOCUSED_INTERVAL_MS,
@@ -136,6 +155,7 @@ export class SystemMonitor {
           ...data, active: active || this.nativeReady, fetching: false,
           awaitingFresh: data.snapshot !== null && (!this.nativeReady || active),
           gpu: !active && !this.nativeReady ? { ...data.gpu, awaitingFresh: true } : data.gpu,
+          processes: !active && !this.nativeReady ? { ...data.processes, awaitingFresh: true } : data.processes,
         }));
       },
     }, time);
@@ -148,33 +168,47 @@ export class SystemMonitor {
 
   setRequested(requested: boolean) {
     this.requested = requested;
-    if (!requested) this.setGpuSelected(false);
+    if (!requested) {
+      this.setGpuSelected(false);
+      this.setProcessesSelected(false);
+    }
     this.sync();
   }
 
   setGpuSelected = (selected: boolean) => {
-    if (selected === (this.gpuSelectedAt !== null)) return;
-    this.gpuSelectedAt = selected ? this.time.now() : null;
+    if (selected === (this.gpuDemand.selectedAt !== null)) return;
+    this.gpuDemand.selectedAt = selected ? this.time.now() : null;
     this.gpuGap = true;
-    this.syncGpuDemand();
+    this.syncDemand('gpu', this.gpuDemand, this.native.selectGpu, 'DevOS could not start GPU monitoring.');
   };
 
-  private syncGpuDemand() {
-    const selected = this.requested && this.gpuSelectedAt !== null
-      && (this.attention !== 'hidden' || (this.mode === 'continuous' && this.nativeInterval !== null && this.gpuArmed));
-    if (selected === this.gpuArmed) return;
-    this.gpuArmed = selected;
-    const revision = ++this.gpuRevision;
-    this.update((data) => ({ ...data, gpu: { ...data.gpu, awaitingFresh: true, failure: null } }));
-    this.gpuTransition = this.gpuTransition.then(async () => {
-      if (selected && this.gpuRevision !== revision) return;
+  setProcessesSelected = (selected: boolean) => {
+    if (selected === (this.processesDemand.selectedAt !== null)) return;
+    this.processesDemand.selectedAt = selected ? this.time.now() : null;
+    this.syncDemand('processes', this.processesDemand, this.native.selectProcesses, 'DevOS could not start process monitoring.');
+  };
+
+  private syncDemand(
+    kind: 'gpu' | 'processes',
+    demand: DemandChannel,
+    select: ((selected: boolean) => Promise<void>) | undefined,
+    errorText: string,
+  ) {
+    const selected = this.requested && demand.selectedAt !== null
+      && (this.attention !== 'hidden' || (this.mode === 'continuous' && this.nativeInterval !== null && demand.armed));
+    if (selected === demand.armed) return;
+    demand.armed = selected;
+    const revision = ++demand.revision;
+    this.update((data) => ({ ...data, [kind]: { ...data[kind], awaitingFresh: true, failure: null } }));
+    demand.transition = demand.transition.then(async () => {
+      if (selected && demand.revision !== revision) return;
       try {
-        await this.native.selectGpu?.(selected);
-        if (selected && this.gpuRevision === revision) void this.poll.refresh();
+        await select?.(selected);
+        if (selected && demand.revision === revision) void this.poll.refresh();
       } catch (error) {
-        if (selected && this.gpuRevision === revision) {
-          const failure = normalizeIpcError(error, 'DevOS could not start GPU monitoring.').message;
-          this.update((data) => ({ ...data, gpu: { ...data.gpu, failure } }));
+        if (selected && demand.revision === revision) {
+          const failure = normalizeIpcError(error, errorText).message;
+          this.update((data) => ({ ...data, [kind]: { ...data[kind], failure } }));
         }
       }
     });
@@ -219,7 +253,8 @@ export class SystemMonitor {
   }
 
   private syncPoll() {
-    this.syncGpuDemand();
+    this.syncDemand('gpu', this.gpuDemand, this.native.selectGpu, 'DevOS could not start GPU monitoring.');
+    this.syncDemand('processes', this.processesDemand, this.native.selectProcesses, 'DevOS could not start process monitoring.');
     const visible = this.requested && this.attention !== 'hidden';
     const continuous = this.mode === 'continuous';
     const interval = !continuous && this.attention === 'unfocused'
@@ -273,10 +308,19 @@ export class SystemMonitor {
   }
 
   private record(snapshot: SystemSnapshot) {
-    const { cpu, memory, swap, loadAverage, storage, diskIo, network, thermals, sampledAt, gpu } = snapshot;
+    const { cpu, memory, swap, loadAverage, storage, diskIo, network, thermals, sampledAt, gpu, processes } = snapshot;
     const current = this.client.getQueryData<MonitorData>(systemMonitorKey);
-    const recordGpuSample = gpu && this.gpuArmed && this.gpuSelectedAt !== null
-      && Date.parse(gpu.sampledAt) >= this.gpuSelectedAt && gpu.sampledAt !== current?.gpu.snapshot?.sampledAt;
+    const accept = <T extends { sampledAt: string }>(
+      incoming: T | undefined,
+      demand: DemandChannel,
+      prior?: string,
+    ): T | undefined =>
+      incoming && demand.armed && demand.selectedAt !== null
+        && Date.parse(incoming.sampledAt) >= demand.selectedAt && incoming.sampledAt !== prior
+        ? incoming
+        : undefined;
+    const acceptedGpu = accept(gpu, this.gpuDemand, current?.gpu.snapshot?.sampledAt);
+    const acceptedProcesses = accept(processes, this.processesDemand, current?.processes.snapshot?.sampledAt);
     const isNew = current?.snapshot?.sampledAt !== sampledAt;
     this.update((data) => ({
       ...data,
@@ -298,7 +342,8 @@ export class SystemMonitor {
       networkInterfaces: network?.interfaces
         ? { reading: network.interfaces, sampledAt }
         : data.networkInterfaces,
-      gpu: recordGpuSample ? recordGpu(data.gpu, gpu, this.gpuGap || this.gapBefore, HISTORY_LIMIT) : data.gpu,
+      gpu: acceptedGpu ? recordGpu(data.gpu, acceptedGpu, this.gpuGap || this.gapBefore, HISTORY_LIMIT) : data.gpu,
+      processes: acceptedProcesses ? recordProcesses(data.processes, acceptedProcesses) : data.processes,
       thermals: thermals?.status === 'ready' ? { reading: thermals, sampledAt } : data.thermals,
       history: isNew ? appendPoint(data.history, {
         sampledAt,
@@ -308,7 +353,7 @@ export class SystemMonitor {
         network: network ? networkHistory(network) : undefined,
       }) : data.history,
     }));
-    if (gpu && recordGpuSample) this.gpuGap = false;
+    if (acceptedGpu) this.gpuGap = false;
     if (isNew) this.gapBefore = false;
     return isNew;
   }

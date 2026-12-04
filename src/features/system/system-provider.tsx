@@ -33,7 +33,12 @@ export function SystemMonitorProvider({ requested, onAttention, children }: {
 export function useSystemMonitor() {
   const monitor = useContext(MonitorContext);
   if (!monitor) throw new Error('Missing SystemMonitorProvider.');
-  return { data: useMonitorQuery() ?? emptyMonitor, refresh: monitor.refresh, selectGpu: monitor.setGpuSelected };
+  return {
+    data: useMonitorQuery() ?? emptyMonitor,
+    refresh: monitor.refresh,
+    selectGpu: monitor.setGpuSelected,
+    selectProcesses: monitor.setProcessesSelected,
+  };
 }
 
 function useMonitorQuery<T = MonitorData>(select?: (monitor: MonitorData) => T) {

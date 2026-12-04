@@ -35,6 +35,8 @@ export function formatSubsystemIssue(
         return 'Storage mount could not be found.';
       case 'network':
         return 'No active non-loopback network interfaces.';
+      case 'processes':
+        return 'Process table is missing from kernel data.';
       default:
         return issueText.SOURCE_MISSING;
     }
@@ -42,6 +44,7 @@ export function formatSubsystemIssue(
   if (code === 'COUNTERS_RESET') {
     if (source === 'diskIo') return 'Disk I/O counters reset.';
     if (source === 'network') return 'Network counters reset.';
+    if (source === 'processes') return 'Process CPU counters reset.';
   }
   if (code === 'UNSUPPORTED_FS' && source === 'storage' && partial) {
     return 'Home folder uses an unsupported network or virtual filesystem.';

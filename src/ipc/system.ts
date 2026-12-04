@@ -20,7 +20,8 @@ export type SystemSource =
   | 'storage'
   | 'diskIo'
   | 'network'
-  | 'thermals';
+  | 'thermals'
+  | 'processes';
 
 export type SystemDataIssue = {
   source: SystemSource;
@@ -118,6 +119,26 @@ export type GpuDevice = {
 };
 export type GpuSnapshot = { sampledAt: string; devices: GpuDevice[]; issue: GpuIssue | null; truncated: boolean };
 
+export type ProcessCpuStatus = 'ready' | 'initializing' | 'unavailable';
+
+export type SystemProcess = {
+  id: string;
+  pid: number;
+  name: string;
+  cpuStatus: ProcessCpuStatus;
+  cpuPercent: number | null;
+  cpuIssue: SystemIssueCode | null;
+  memoryBytes: number;
+};
+
+export type ProcessesSnapshot = {
+  sampledAt: string;
+  status: 'ready' | 'unavailable';
+  processes: SystemProcess[] | null;
+  truncated: boolean;
+  issue: SystemDataIssue | null;
+};
+
 export type SystemSnapshot = {
   sampledAt: string;
   cpu: Cpu;
@@ -129,6 +150,7 @@ export type SystemSnapshot = {
   network: NetworkMetric;
   thermals: ThermalsMetric;
   gpu?: GpuSnapshot;
+  processes?: ProcessesSnapshot;
 };
 
 export async function getSystemSnapshot(): Promise<SystemSnapshot> {
@@ -150,6 +172,10 @@ export async function setSystemMonitoring(active: boolean): Promise<void> {
 
 export async function setSystemGpuSelection(gpuSelected: boolean): Promise<void> {
   await invoke('set_system_monitoring', { gpuSelected });
+}
+
+export async function setSystemProcessesSelection(processesSelected: boolean): Promise<void> {
+  await invoke('set_system_monitoring', { processesSelected });
 }
 
 export async function readSystemMonitor(refresh: boolean, afterSequence: number | null): Promise<MonitorSample[]> {

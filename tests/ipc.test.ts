@@ -84,7 +84,7 @@ import {
   type Settings,
   type SettingsCapability,
 } from '../src/ipc/settings';
-import { getSystemSnapshot, type SystemSnapshot } from '../src/ipc/system';
+import { getSystemSnapshot, setSystemProcessesSelection, type SystemSnapshot } from '../src/ipc/system';
 import {
   getGitStatus,
   listEditorApps,
@@ -335,6 +335,23 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
       ],
       issue: null,
     },
+    processes: {
+      sampledAt: '2026-11-25T03:00:00.000Z',
+      status: 'ready',
+      processes: [
+        {
+          id: '4200:1000',
+          pid: 4200,
+          name: 'devos-worker',
+          cpuStatus: 'ready',
+          cpuPercent: 12.5,
+          cpuIssue: null,
+          memoryBytes: 64 * 1024 ** 2,
+        },
+      ],
+      truncated: false,
+      issue: null,
+    },
   };
 
   try {
@@ -345,16 +362,27 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
     });
 
     page.visibilityState = 'visible';
+    const seen: { cmd: string; payload: unknown }[] = [];
     mockIPC((cmd, payload) => {
+      seen.push({ cmd, payload });
       if (cmd === 'get_system_snapshot') {
         expect(payload).toEqual({});
         return fullSnapshot;
+      }
+      if (cmd === 'set_system_monitoring') {
+        return null;
       }
       throw new Error(`Unexpected command: ${cmd}`);
     });
 
     const result = await getSystemSnapshot();
     expect(result).toEqual(fullSnapshot);
+    await setSystemProcessesSelection(true);
+    await setSystemProcessesSelection(false);
+    expect(seen.slice(1)).toEqual([
+      { cmd: 'set_system_monitoring', payload: { processesSelected: true } },
+      { cmd: 'set_system_monitoring', payload: { processesSelected: false } },
+    ]);
   } finally {
     clearMocks();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);

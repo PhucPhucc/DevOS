@@ -1441,3 +1441,77 @@ test('inactive or zero-interface network never renders Ready with 0 B/s', async 
     zeroIfaceShowsFakeZeroRate: false,
   });
 });
+
+test('process demand follows tab selection and retains last verified inventory across unavailable reads', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  const selections: boolean[] = [];
+  let processes: SystemSnapshot['processes'] = {
+    sampledAt: new Date(start).toISOString(),
+    status: 'ready',
+    processes: [
+      {
+        id: '101:55',
+        pid: 101,
+        name: 'worker',
+        cpuStatus: 'initializing',
+        cpuPercent: null,
+        cpuIssue: null,
+        memoryBytes: 8 * 1024 ** 2,
+      },
+    ],
+    truncated: false,
+    issue: null,
+  };
+  const monitor = new SystemMonitor(
+    client,
+    async () => {
+      const sampledAt = new Date(time.now()).toISOString();
+      return { ...makeSnap(sampledAt, cpu, memory), processes: processes ? { ...processes, sampledAt } : undefined };
+    },
+    time,
+    {
+      configure: async () => {},
+      read: async () => [],
+      selectProcesses: async (selected) => { selections.push(selected); },
+    },
+  );
+  const data = () => client.getQueryData<MonitorData>(systemMonitorKey)!;
+
+  monitor.setAttention('focused');
+  await monitor.refresh();
+  expect(data().processes.verified).toBeNull();
+
+  monitor.setProcessesSelected(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  await monitor.refresh();
+  expect(selections).toEqual([true]);
+  expect(data().processes.verified?.processes).toHaveLength(1);
+  const firstStamp = data().processes.verified?.sampledAt;
+
+  // Next sample fails with PermissionDenied -> snapshot unavailable, verified list retained with original timestamp.
+  processes = {
+    sampledAt: new Date(start + 2_000).toISOString(),
+    status: 'unavailable',
+    processes: null,
+    truncated: false,
+    issue: { source: 'processes', code: 'PERMISSION_DENIED', affectedCount: 1 },
+  };
+  time.advance(2_000);
+  await monitor.refresh();
+  expect(data().processes.snapshot?.status).toBe('unavailable');
+  expect(data().processes.verified?.sampledAt).toBe(firstStamp);
+  expect(data().processes.verified?.processes[0]?.id).toBe('101:55');
+
+  monitor.setAttention('hidden');
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(selections).toEqual([true, false]);
+  monitor.setAttention('focused');
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(selections).toEqual([true, false, true]);
+  monitor.setRequested(false);
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(selections).toEqual([true, false, true, false]);
+  client.clear();
+});

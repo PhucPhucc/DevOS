@@ -1,4 +1,5 @@
 mod gpu;
+mod processes;
 mod procfs;
 pub(crate) mod session;
 mod storage;
@@ -61,6 +62,7 @@ enum Source {
     DiskIo,
     Network,
     Thermals,
+    Processes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -111,6 +113,8 @@ pub(crate) struct SystemSnapshot {
     thermals: Thermals,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu: Option<gpu::GpuSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    processes: Option<processes::ProcessesSnapshot>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -206,6 +210,7 @@ pub(crate) struct Metrics {
     storage_gate: Arc<Semaphore>,
     thermals_gate: Arc<Semaphore>,
     gpu: Arc<gpu::GpuSampler>,
+    processes: Arc<processes::ProcessSampler>,
     hidden: Arc<AtomicBool>,
     background: Arc<AtomicBool>,
     visibility_generation: Arc<AtomicU64>,
@@ -218,6 +223,7 @@ impl Default for Metrics {
             storage_gate: Arc::new(Semaphore::new(1)),
             thermals_gate: Arc::new(Semaphore::new(1)),
             gpu: Arc::new(gpu::GpuSampler::default()),
+            processes: Arc::new(processes::ProcessSampler::default()),
             hidden: Arc::new(AtomicBool::new(false)),
             background: Arc::new(AtomicBool::new(false)),
             visibility_generation: Arc::new(AtomicU64::new(0)),
@@ -261,8 +267,20 @@ impl Metrics {
         }
     }
 
+    #[cfg(test)]
+    fn with_process_probe(probe: Arc<dyn processes::ProcessProbe>) -> Self {
+        Self {
+            processes: Arc::new(processes::ProcessSampler::with_probe(probe)),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn select_gpu(&self, selected: bool) {
         self.gpu.select(selected);
+    }
+
+    pub(crate) fn select_processes(&self, selected: bool) {
+        self.processes.select(selected);
     }
 
     pub(crate) async fn snapshot(&self) -> Result<SystemSnapshot, SampleError> {
@@ -273,13 +291,18 @@ impl Metrics {
         if self.hidden.load(Ordering::SeqCst) && !self.background.load(Ordering::SeqCst) {
             return Err(SampleError::Paused);
         }
-        let (snapshot, gpu) = zip(
-            self.snapshot_procfs(now, Procfs::default()),
-            self.gpu.sample(now),
+        let generation = self.visibility_generation.load(Ordering::SeqCst);
+        let ((snapshot, gpu), processes) = zip(
+            zip(
+                self.snapshot_procfs(now, Procfs::default()),
+                self.gpu.sample(now),
+            ),
+            self.processes.sample(now, generation),
         )
         .await;
         let mut snapshot = snapshot?;
         snapshot.gpu = gpu;
+        snapshot.processes = processes;
         Ok(snapshot)
     }
 
@@ -593,6 +616,7 @@ impl SamplingState {
             network,
             thermals: sample.thermals,
             gpu: None,
+            processes: None,
         }
     }
 }

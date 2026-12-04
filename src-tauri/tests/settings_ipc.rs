@@ -184,6 +184,21 @@ fn continuous_monitoring_requires_opt_in_and_strict_requests() {
             "INVALID_INPUT",
         ),
         (
+            "set_system_monitoring",
+            json!({"processesSelected": true, "command": "ps"}),
+            "INVALID_INPUT",
+        ),
+        (
+            "set_system_monitoring",
+            json!({"processesSelected": "all"}),
+            "INVALID_INPUT",
+        ),
+        (
+            "set_system_monitoring",
+            json!({"active": false, "processesSelected": false}),
+            "INVALID_INPUT",
+        ),
+        (
             "read_system_monitor",
             json!({"refresh": true, "sequence": 1}),
             "INVALID_INPUT",
@@ -217,6 +232,16 @@ fn continuous_monitoring_requires_opt_in_and_strict_requests() {
         .unwrap(),
         Value::Null
     );
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"processesSelected": false})
+        )
+        .unwrap(),
+        Value::Null
+    );
 }
 
 #[test]
@@ -233,6 +258,7 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("get_system_snapshot", json!({})),
         ("set_system_monitoring", json!({"active": true})),
         ("set_system_monitoring", json!({"gpuSelected": true})),
+        ("set_system_monitoring", json!({"processesSelected": true})),
         ("read_system_monitor", json!({"refresh": false})),
         ("list_listeners", json!({})),
         ("get_listener_counts", json!({})),

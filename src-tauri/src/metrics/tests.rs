@@ -1785,3 +1785,59 @@ fn u64_and_safe_integer_counter_wrap_and_reset_boundaries_recover_cleanly() {
     assert_eq!(s4.network.status, Status::Unavailable);
     assert_eq!(s4.network.issue.unwrap().code, IssueCode::MalformedData);
 }
+
+#[test]
+fn hung_process_probe_degrades_only_processes_without_blocking_system_snapshot() {
+    async_runtime::block_on(async {
+        struct BlockedProcessProbe {
+            gate: Arc<Barrier>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl processes::ProcessProbe for BlockedProcessProbe {
+            fn scan(
+                &self,
+                _deadline: Instant,
+                _cancelled: &dyn Fn() -> bool,
+            ) -> Result<processes::RawProcessInventory, DataIssue> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.gate.wait();
+                }
+                Ok(processes::RawProcessInventory {
+                    host: processes::HostConstants {
+                        clk_tck: 100,
+                        page_size: 4096,
+                        logical_cores: 2,
+                    },
+                    samples: Vec::new(),
+                    truncated: false,
+                    issue: None,
+                })
+            }
+        }
+
+        let gate = Arc::new(Barrier::new(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let metrics = Metrics::with_process_probe(Arc::new(BlockedProcessProbe {
+            gate: Arc::clone(&gate),
+            calls: Arc::clone(&calls),
+        }));
+
+        // Unselected process sampler omits `processes` completely.
+        let baseline = metrics.observed_snapshot(Instant::now()).await.unwrap();
+        assert!(baseline.processes.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        metrics.select_processes(true);
+        let degraded = metrics.observed_snapshot(Instant::now()).await.unwrap();
+        assert_ne!(degraded.memory.status, Status::Unavailable);
+        let proc_snap = degraded
+            .processes
+            .expect("processes should be present when selected");
+        assert_eq!(proc_snap.status, Status::Unavailable);
+        assert_eq!(proc_snap.processes, None);
+        assert_eq!(proc_snap.issue.unwrap().code, IssueCode::ReadFailed);
+
+        gate.wait();
+        metrics.select_processes(false);
+    });
+}
