@@ -1,4 +1,4 @@
-import { Activity, ArrowDownUp, Cpu, Gpu, HardDrive, LayoutDashboard, MemoryStick } from 'lucide-react';
+import { Activity, ArrowDownUp, Cpu, Gpu, HardDrive, LayoutDashboard, ListTree, MemoryStick } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { ToolbarSlot } from '../../app/toolbar-context';
 import { RefreshButton } from '../../components/ui/refresh-button';
@@ -6,6 +6,7 @@ import { StatusIndicator } from '../../components/ui/status-indicator';
 import { formatBytes, HistoryChart, metricFeedback, resolveSubsystem, SampleFeedback } from './system-display';
 import { GpuPanel, hasIntelSetupIssue } from './system-gpu';
 import { NetworkPanel } from './system-network';
+import { ProcessesPanel } from './system-processes';
 import type { MonitorData } from './system-monitor';
 import { useSystemMonitor } from './system-provider';
 import { NetworkCard, StorageDiskCard, SwapLoadCard, ThermalsCard } from './system-subsystems';
@@ -49,9 +50,19 @@ function MetricChartPane({ title, feedback, children }: {
 }
 
 export function SystemPage() {
-  const { data, refresh, selectGpu } = useSystemMonitor();
-  useEffect(() => () => selectGpu(false), [selectGpu]);
-  return <SystemScreen data={data} refresh={refresh} onGpuSelected={selectGpu} />;
+  const { data, refresh, selectGpu, selectProcesses } = useSystemMonitor();
+  useEffect(() => () => {
+    selectGpu(false);
+    selectProcesses(false);
+  }, [selectGpu, selectProcesses]);
+  return (
+    <SystemScreen
+      data={data}
+      refresh={refresh}
+      onGpuSelected={selectGpu}
+      onProcessesSelected={selectProcesses}
+    />
+  );
 }
 
 const tabs = [
@@ -60,24 +71,47 @@ const tabs = [
   { id: 'network', label: 'Network', icon: ArrowDownUp },
   { id: 'storage', label: 'Storage', icon: HardDrive },
   { id: 'gpu', label: 'GPU', icon: Gpu },
+  { id: 'processes', label: 'Processes', icon: ListTree },
 ] as const;
-type SystemTab = (typeof tabs)[number]['id'];
+export type SystemTab = (typeof tabs)[number]['id'];
 
-export function SystemScreen({ data, refresh, cadence = data.cadence, onGpuSelected }: {
+export function applySystemTabSelection(
+  id: SystemTab,
+  callbacks?: {
+    onGpuSelected?: (selected: boolean) => void;
+    onProcessesSelected?: (selected: boolean) => void;
+  },
+): number {
+  const index = Math.max(0, tabs.findIndex((item) => item.id === id));
+  callbacks?.onGpuSelected?.(id === 'gpu');
+  callbacks?.onProcessesSelected?.(id === 'processes');
+  return index;
+}
+
+export function SystemScreen({
+  data,
+  refresh,
+  cadence = data.cadence,
+  onGpuSelected,
+  onProcessesSelected,
+  initialTab = 'overview',
+}: {
   data: MonitorData;
   refresh: () => Promise<void>;
   cadence?: string;
   onGpuSelected?: (selected: boolean) => void;
+  onProcessesSelected?: (selected: boolean) => void;
+  initialTab?: SystemTab;
 }) {
-  const [selected, setSelected] = useState(0);
-  const [focused, setFocused] = useState(0);
+  const initialIndex = Math.max(0, tabs.findIndex((item) => item.id === initialTab));
+  const [selected, setSelected] = useState(initialIndex);
+  const [focused, setFocused] = useState(initialIndex);
   const buttons = useRef<Array<HTMLButtonElement | null>>([]);
   const selectTab = useCallback((id: SystemTab) => {
-    const index = tabs.findIndex((item) => item.id === id);
+    const index = applySystemTabSelection(id, { onGpuSelected, onProcessesSelected });
     setSelected(index);
     setFocused(index);
-    onGpuSelected?.(id === 'gpu');
-  }, [onGpuSelected]);
+  }, [onGpuSelected, onProcessesSelected]);
   const openDetails = useCallback((id: SystemTab) => {
     buttons.current[tabs.findIndex((item) => item.id === id)]?.focus();
     selectTab(id);
@@ -153,43 +187,50 @@ export function SystemScreen({ data, refresh, cadence = data.cadence, onGpuSelec
           ))}
         </div>
         {tabs.map(({ id }) => (
-          <div key={id} id={`system-panel-${id}`} className="system-tab-panel" role="tabpanel" aria-labelledby={`system-tab-${id}`}
+          <div key={id} id={`system-panel-${id}`} className="system-tab-panel" data-system-tab={id}
+            role="tabpanel" aria-labelledby={`system-tab-${id}`}
             tabIndex={id === tab ? 0 : undefined} hidden={id !== tab}>
-            {id === tab && <div className="system-panel-body">
-              {tab === 'overview' && (
-                <div className="system-overview-metrics">
-                  {metrics.map(({ field, chartLabel, summary }) => (
-                    <MetricSummary key={field} {...summary}>
-                      <HistoryChart history={data.history} field={field} label={chartLabel} />
-                      <SampleFeedback {...summary.feedback} />
-                    </MetricSummary>
-                  ))}
+            {id === tab && (
+              id === 'processes' ? (
+                <ProcessesPanel data={data} />
+              ) : (
+                <div className="system-panel-body">
+                  {tab === 'overview' && (
+                    <div className="system-overview-metrics">
+                      {metrics.map(({ field, chartLabel, summary }) => (
+                        <MetricSummary key={field} {...summary}>
+                          <HistoryChart history={data.history} field={field} label={chartLabel} />
+                          <SampleFeedback {...summary.feedback} />
+                        </MetricSummary>
+                      ))}
+                    </div>
+                  )}
+                  {tab === 'cpu-memory' && <>
+                    <div className="system-kpis">
+                      {metrics.map(({ field, summary }) => (
+                        <MetricSummary key={field} {...summary} />
+                      ))}
+                    </div>
+                    <div className="system-charts">
+                      {metrics.map(({ field, chartLabel, summary }) => (
+                        <MetricChartPane key={field} title={summary.title} feedback={summary.feedback}>
+                          <HistoryChart history={data.history} field={field} label={chartLabel} />
+                        </MetricChartPane>
+                      ))}
+                    </div>
+                  </>}
+                  {tab === 'gpu' && <GpuPanel data={data} />}
+                  {tab === 'network' && <NetworkPanel data={data} />}
+                  {tab !== 'network' && tab !== 'gpu' && <div className="system-subsystems" data-system-view={tab}>
+                    {tab === 'overview' && <NetworkCard network={network} history={data.history} onOpenDetails={openNetwork} />}
+                    {(tab === 'overview' || tab === 'storage') && <StorageDiskCard storage={storage} diskIo={diskIo}
+                      onOpenDetails={tab === 'overview' ? openStorage : undefined} />}
+                    {showCpuMemory && <SwapLoadCard swap={swap} loadAverage={loadAverage} />}
+                    {showCpuMemory && <ThermalsCard thermals={thermals} />}
+                  </div>}
                 </div>
-              )}
-              {tab === 'cpu-memory' && <>
-                <div className="system-kpis">
-                  {metrics.map(({ field, summary }) => (
-                    <MetricSummary key={field} {...summary} />
-                  ))}
-                </div>
-                <div className="system-charts">
-                  {metrics.map(({ field, chartLabel, summary }) => (
-                    <MetricChartPane key={field} title={summary.title} feedback={summary.feedback}>
-                      <HistoryChart history={data.history} field={field} label={chartLabel} />
-                    </MetricChartPane>
-                  ))}
-                </div>
-              </>}
-              {tab === 'gpu' && <GpuPanel data={data} />}
-              {tab === 'network' && <NetworkPanel data={data} />}
-              {tab !== 'network' && tab !== 'gpu' && <div className="system-subsystems" data-system-view={tab}>
-                {tab === 'overview' && <NetworkCard network={network} history={data.history} onOpenDetails={openNetwork} />}
-                {(tab === 'overview' || tab === 'storage') && <StorageDiskCard storage={storage} diskIo={diskIo}
-                  onOpenDetails={tab === 'overview' ? openStorage : undefined} />}
-                {showCpuMemory && <SwapLoadCard swap={swap} loadAverage={loadAverage} />}
-                {showCpuMemory && <ThermalsCard thermals={thermals} />}
-              </div>}
-            </div>}
+              )
+            )}
           </div>
         ))}
       </div>

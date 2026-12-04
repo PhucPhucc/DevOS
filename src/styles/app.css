@@ -336,6 +336,11 @@ kbd {
   container: system-panel / inline-size;
 }
 .system-tab-panel:focus-visible { outline-offset: -2px; }
+.system-tab-panel[data-system-tab='processes']:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 .system-panel-body { display: grid; gap: var(--space-3); padding: var(--space-3); }
 .motion-options { display: grid; grid-template-columns: max-content minmax(0, 1fr); }
 .motion-options legend { float: inline-start; align-self: center; margin-inline-end: var(--space-2); }
@@ -845,6 +850,172 @@ kbd {
 .gpu-setup-details p { overflow-wrap: anywhere; }
 .gpu-setup-distro { display: grid; gap: var(--space-1); }
 .gpu-setup-distro select { min-width: 0; max-width: 100%; }
+
+.processes-panel {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+
+.processes-selected-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-selected);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+  font-size: 13px;
+}
+
+.processes-selected-bar[data-exited='true'] {
+  border-color: color-mix(in srgb, var(--color-warning) 55%, var(--color-border));
+  background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
+}
+
+.processes-selected-summary {
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-2);
+}
+
+.processes-selected-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-elevated);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.processes-selected-bar[data-exited='true'] .processes-selected-badge {
+  border-color: color-mix(in srgb, var(--color-warning) 60%, var(--color-border));
+  color: var(--color-warning);
+}
+
+.processes-selected-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.process-bar-button {
+  min-height: 26px;
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.processes-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 26px;
+  font-size: 12px;
+}
+
+.processes-status-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.processes-status-note {
+  margin: 0;
+  color: var(--color-warning);
+  overflow-wrap: anywhere;
+}
+
+.processes-pages {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 12px;
+}
+
+.processes-results {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+}
+
+.processes-results:focus-visible { outline-offset: -2px; }
+.processes-results .data-table { table-layout: fixed; }
+.processes-results .data-table :is(th, td) { vertical-align: middle; }
+.processes-results .data-table th[data-column='name'] { width: auto; }
+.processes-results .data-table th[data-column='pid'] { width: 92px; }
+.processes-results .data-table th[data-column='cpu'] { width: 108px; }
+.processes-results .data-table th[data-column='memory'] { width: 120px; }
+.processes-results .data-table :is(th, td)[data-column='pid'],
+.processes-results .data-table :is(th, td)[data-column='cpu'],
+.processes-results .data-table :is(th, td)[data-column='memory'] { text-align: end; }
+.processes-results .data-table td[data-column='name'] { min-width: 0; }
+.processes-results .data-table-select { display: block; width: 100%; min-width: 0; }
+
+.process-name-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.processes-mono {
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+}
+
+.process-sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.process-sort-button[data-active='true'],
+.process-sort-button:hover {
+  color: var(--color-foreground);
+}
+
+.processes-results .data-table th:is([data-column='pid'], [data-column='cpu'], [data-column='memory']) .process-sort-button {
+  justify-content: flex-end;
+}
+
+@container system-panel (max-width: 560px) {
+  .processes-panel { padding: var(--space-2); }
+  .processes-results .data-table th[data-column='pid'] { width: 68px; }
+  .processes-results .data-table th[data-column='cpu'] { width: 82px; }
+  .processes-results .data-table th[data-column='memory'] { width: 94px; }
+}
 
 @container system-panel (min-width: 520px) {
   .system-overview-metrics, .system-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }

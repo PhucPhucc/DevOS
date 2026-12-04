@@ -3,6 +3,8 @@ import type { KeyboardEvent, ReactNode } from 'react';
 export type DataColumn<Row> = {
   id: string;
   label: string;
+  header?: ReactNode;
+  ariaSort?: 'ascending' | 'descending' | 'none';
   render: (row: Row) => ReactNode;
 };
 
@@ -35,7 +37,7 @@ export function DataTable<Row>({ label, columns, rows, getRowId, selection }: {
 
   return (
     <table className="data-table" data-selectable={Boolean(selection) || undefined} aria-label={label}>
-      <thead><tr>{columns.map(({ id, label: heading }) => <th key={id} scope="col" data-column={id}>{heading}</th>)}</tr></thead>
+      <thead><tr>{columns.map(({ id, label: heading, header, ariaSort }) => <th key={id} scope="col" data-column={id} aria-sort={ariaSort}>{header ?? heading}</th>)}</tr></thead>
       <tbody>
         {rows.map((row, index) => {
           const rowId = getRowId(row);

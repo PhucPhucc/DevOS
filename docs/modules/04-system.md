@@ -1,12 +1,12 @@
 # System Monitor
 
-Status: System Monitoring checkpoint S4.1. System includes read-only GPU monitoring, optional Intel GPU companion support (verified across five distro package-manager baselines and installed hardware on Fedora 44), and native demand-gated read-only process inventory.
+Status: System Monitoring checkpoint S4.2. System includes read-only GPU monitoring, optional Intel GPU companion support (verified across five distro package-manager baselines and installed hardware on Fedora 44), and a read-only demand-gated **Processes** tab backed by the native process inventory.
 
 ## Scope
-CPU and RAM KPIs and bounded history, plus swap, load average, local storage capacity (`/` and `$HOME` with Btrfs pool deduplication), whole-disk I/O rates, non-loopback network RX/TX rates, hardware thermal sensors, optional per-device GPU metrics, and native demand-gated read-only process inventory (with the Processes tab UI scheduled for S4.2).
+CPU and RAM KPIs and bounded history, plus swap, load average, local storage capacity (`/` and `$HOME` with Btrfs pool deduplication), whole-disk I/O rates, non-loopback network RX/TX rates, hardware thermal sensors, optional per-device GPU metrics, and a read-only demand-gated **Processes** tab backed by the native process inventory.
 
 ## UX
-The System **Overview** tab pairs each CPU and RAM reading with a compact history chart. Network and Storage summaries sit beside each other when the pane is wide enough. Swap & Load and Thermal Sensors follow below. **CPU & Memory** pairs larger histories with swap, load and thermals. **Network** shows throughput, traffic history and an interface table. **Storage** separates filesystem capacity from disk throughput. **GPU** shows per-device readings and history. The tab strip stays visible while the active panel scrolls. Arrow keys, Home and End move tab focus. Enter and Space open the focused tab. The toolbar shows the current cadence and most recent UTC sample time. The refresh button and `Ctrl+R` share the same request.
+The System **Overview** tab pairs each CPU and RAM reading with a compact history chart. Network and Storage summaries sit beside each other when the pane is wide enough. Swap & Load and Thermal Sensors follow below. **CPU & Memory** pairs larger histories with swap, load and thermals. **Network** shows throughput, traffic history and an interface table. **Storage** separates filesystem capacity from disk throughput. **GPU** shows per-device readings and history. **Processes** shows a read-only, demand-gated inventory of running processes. The tab strip stays visible while the active panel scrolls. Arrow keys, Home and End move tab focus. Enter and Space open the focused tab. The toolbar shows the current cadence and most recent UTC sample time. The refresh button and `Ctrl+R` share the same request.
 
 A **Live** badge marks a fresh reading. When a reading is stale, the card shows the reason and its last successful sample time.
 
@@ -23,6 +23,8 @@ The **GPU** tab shows detected devices together. Each device card aligns utiliza
 On Intel `i915`, **Clock** shows the actual GT frequency in MHz when the driver exposes it. **Engine utilization** shows a 0–100% bar and a numeric reading for each measured engine. Engines without a measurement show the reason. The card shows shared system memory as a memory type and gives a reason for missing sensor data or denied reads. Historical values retain their source timestamp when marked stale.
 
 When a fresh Intel `i915` sample reports a companion access issue, **Setup guide** explains whether the helper is missing, the account needs enrollment, or the installed helper could not be used. The missing-helper guide reads the distribution on demand and offers a manual package-family selector when the OS ID is unfamiliar. Package installation and account enrollment take place outside DevOS. **Check again** uses the toolbar's normal refresh action and shares its request with `Ctrl+R`. Setup status changes when a fresh GPU sample arrives.
+
+The **Processes** tab displays a read-only four-column table (`Process`, `PID`, `CPU`, `Memory`) paginated at `100` rows per page, with search by name or PID (`/` shortcut) and keyboard-accessible column sorting (`CPU` descending by default). Measured `0.0%` CPU renders distinctly from `Sampling` (missing baseline) and `Unknown` (unavailable CPU stat), and missing CPU readings remain below measured values in both sort directions. Row selection follows the `(pid, starttime)` identity across refreshes and keeps a **Selected process** summary bar above the table with a **Show page** jump when sorting moves the selected process onto another page; if the selected process exits, the bar marks it **Exited** (and calls out PID reuse without selecting the replacement process). Leaving **Processes** releases process observation demand; process termination remains exclusively in the authorized **Services** workflow.
 
 ## Install the optional Intel GPU companion
 
@@ -81,6 +83,12 @@ When process observation is selected, `ProcessSampler` enumerates up to `16,384`
 
 ## Acceptance criteria
 Units and timestamps correct; first CPU sample handled; unavailable sensors not zero; bounded history. Add adapter fixtures, success and failure tests; demonstrate a Fedora smoke test where possible. Document actual results.
+
+## S4.2 verification
+
+- Added the read-only 6th **Processes** tab in `src/features/system/system-page.tsx`, implemented `ProcessesPanel` (`PROCESS_PAGE_SIZE = 100`) and selection/sort/filter helpers in `src/features/system/system-processes.tsx`, extended `DataTable` sortable headers in `src/components/ui/data-table.tsx`, and added layout/table styles in `src/styles/app.css`.
+- Frontend checks passed after final edits: `bun run lint`, `bun run typecheck`, `bun test ./tests/` (`130` passed, `0` failed across `11` files; full `bun run test` passed `350` across `33` files including `target/pre-phase8` copies), and `bun run build`.
+- Rust checks passed cleanly (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --workspace`: `271` passed, `0` failed, `6` ignored across `devos` and `intel-gpu-perf`, plus the spawned `service_shim` child test). Live Fedora/Niri UI and sampling soak checks are scheduled for S4.3.
 
 ## S4.1 verification
 

@@ -7,14 +7,26 @@ import { GpuPanel, hasIntelSetupIssue } from '../src/features/system/system-gpu'
 import { intelCompanionFamily } from '../src/features/system/system-gpu-setup';
 import { emptyGpu, recordGpu } from '../src/features/system/gpu-readings';
 import { NetworkPanel } from '../src/features/system/system-network';
-import { SystemScreen } from '../src/features/system/system-page';
+import { applySystemTabSelection, SystemScreen } from '../src/features/system/system-page';
+import { emptyProcesses, recordProcesses } from '../src/features/system/process-readings';
+import {
+  areProcessesPanelPropsEqual,
+  defaultProcessSort,
+  filterProcesses,
+  nextProcessSort,
+  PROCESS_PAGE_SIZE,
+  ProcessesPanel,
+  processesSampleIsStale,
+  resolveProcessSelection,
+  sortProcesses,
+} from '../src/features/system/system-processes';
 import {
   emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
 } from '../src/features/system/system-monitor';
 import {
   NetworkCard, StorageDiskCard, SwapLoadCard, ThermalsCard,
 } from '../src/features/system/system-subsystems';
-import type { GpuDevice, SystemSnapshot } from '../src/ipc/system';
+import type { GpuDevice, ProcessesSnapshot, SystemProcess, SystemSnapshot } from '../src/ipc/system';
 import { monitoringIntervals } from '../src/ipc/settings';
 
 const memory: SystemSnapshot['memory'] = {
@@ -1514,4 +1526,359 @@ test('process demand follows tab selection and retains last verified inventory a
   for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   expect(selections).toEqual([true, false, true, false]);
   client.clear();
+});
+
+function makeProcess(
+  pid: number,
+  name: string,
+  overrides: Partial<SystemProcess> = {},
+): SystemProcess {
+  return {
+    id: overrides.id ?? `${pid}:1000`,
+    pid,
+    name,
+    cpuStatus: 'ready',
+    cpuPercent: 0,
+    cpuIssue: null,
+    memoryBytes: 0,
+    ...overrides,
+  };
+}
+
+function makeProcessSnapshot(
+  sampledAt: string,
+  processes: SystemProcess[] | null,
+  overrides: Partial<ProcessesSnapshot> = {},
+): ProcessesSnapshot {
+  return {
+    sampledAt,
+    status: processes === null ? 'unavailable' : 'ready',
+    processes,
+    truncated: false,
+    issue: null,
+    ...overrides,
+  };
+}
+
+test('SystemScreen exposes six tabs, mounts ProcessesPanel only when active, and toggles process demand on tab changes', () => {
+  const sampledAt = '2026-04-16T08:00:00.000Z';
+  const processesSnapshot = makeProcessSnapshot(sampledAt, [
+    makeProcess(42, 'cargo', { cpuPercent: 18.4, memoryBytes: 256 * 1024 * 1024 }),
+  ]);
+  const data: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: Date.parse(sampledAt),
+    processes: recordProcesses(emptyProcesses, processesSnapshot),
+  };
+
+  const overviewMarkup = renderToStaticMarkup(
+    <SystemScreen data={data} refresh={async () => {}} />,
+  );
+  const tabCount = overviewMarkup.match(/class="system-tab"/g)?.length ?? 0;
+  expect(tabCount).toBe(6);
+  expect(overviewMarkup).toContain('id="system-tab-processes"');
+  expect(overviewMarkup).toContain('id="system-panel-processes" class="system-tab-panel" data-system-tab="processes" role="tabpanel" aria-labelledby="system-tab-processes" hidden=""');
+  expect(overviewMarkup).not.toContain('class="processes-panel"');
+
+  const processesMarkup = renderToStaticMarkup(
+    <SystemScreen data={data} refresh={async () => {}} initialTab="processes" />,
+  );
+  expect(processesMarkup).toContain('id="system-tab-processes" type="button" role="tab" class="system-tab" aria-selected="true"');
+  expect(processesMarkup).toContain('class="processes-panel"');
+  expect(processesMarkup).toContain('cargo');
+
+  const gpuCalls: boolean[] = [];
+  const procCalls: boolean[] = [];
+  expect(
+    applySystemTabSelection('processes', {
+      onGpuSelected: (value) => gpuCalls.push(value),
+      onProcessesSelected: (value) => procCalls.push(value),
+    }),
+  ).toBe(5);
+  expect(
+    applySystemTabSelection('gpu', {
+      onGpuSelected: (value) => gpuCalls.push(value),
+      onProcessesSelected: (value) => procCalls.push(value),
+    }),
+  ).toBe(4);
+  expect(
+    applySystemTabSelection('overview', {
+      onGpuSelected: (value) => gpuCalls.push(value),
+      onProcessesSelected: (value) => procCalls.push(value),
+    }),
+  ).toBe(0);
+  expect(gpuCalls).toEqual([false, true, false]);
+  expect(procCalls).toEqual([true, false, false]);
+});
+
+test('filterProcesses, nextProcessSort, sortProcesses, and table markup handle CPU states, zero memory, and aria-sort', () => {
+  const highCpu = makeProcess(200, 'rustc', { cpuPercent: 48.5, memoryBytes: 512 * 1024 * 1024 });
+  const lowCpu = makeProcess(120, 'Alpha', { cpuPercent: 12.0, memoryBytes: 128 * 1024 * 1024 });
+  const measuredZero = makeProcess(80, 'idle-daemon', { cpuPercent: 0, memoryBytes: 0 });
+  const initializing = makeProcess(50, 'warmup-task', {
+    cpuStatus: 'initializing',
+    cpuPercent: null,
+    memoryBytes: 64 * 1024 * 1024,
+  });
+  const unavailable = makeProcess(90, 'restricted-task', {
+    cpuStatus: 'unavailable',
+    cpuPercent: null,
+    cpuIssue: 'PERMISSION_DENIED',
+    memoryBytes: 16 * 1024 * 1024,
+  });
+  const list = [unavailable, measuredZero, lowCpu, initializing, highCpu];
+
+  expect(filterProcesses(list, 'alpha').map((item) => item.pid)).toEqual([120]);
+  expect(filterProcesses(list, '80').map((item) => item.pid)).toEqual([80]);
+  expect(filterProcesses(list, '   ').length).toBe(5);
+
+  const cpuAsc = nextProcessSort(defaultProcessSort, 'cpu');
+  expect(cpuAsc).toEqual({ field: 'cpu', direction: 'asc' });
+  const pidAsc = nextProcessSort(defaultProcessSort, 'pid');
+  expect(pidAsc).toEqual({ field: 'pid', direction: 'asc' });
+  expect(nextProcessSort(pidAsc, 'pid')).toEqual({ field: 'pid', direction: 'desc' });
+  expect(nextProcessSort(pidAsc, 'memory')).toEqual({ field: 'memory', direction: 'desc' });
+  expect(nextProcessSort(pidAsc, 'name')).toEqual({ field: 'name', direction: 'asc' });
+
+  // Measured 0.0% sorts above Sampling and Unknown even in ascending CPU order.
+  expect(sortProcesses(list, defaultProcessSort).map((item) => item.pid)).toEqual([200, 120, 80, 50, 90]);
+  expect(sortProcesses(list, cpuAsc).map((item) => item.pid)).toEqual([80, 120, 200, 50, 90]);
+  expect(sortProcesses(list, { field: 'memory', direction: 'desc' }).map((item) => item.pid)).toEqual([200, 120, 50, 90, 80]);
+  expect(sortProcesses(list, { field: 'pid', direction: 'asc' }).map((item) => item.pid)).toEqual([50, 80, 90, 120, 200]);
+  expect(sortProcesses(list, { field: 'name', direction: 'asc' }).map((item) => item.name)).toEqual([
+    'Alpha',
+    'idle-daemon',
+    'restricted-task',
+    'rustc',
+    'warmup-task',
+  ]);
+
+  const sampledAt = '2026-04-16T08:00:00.000Z';
+  const data: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: Date.parse(sampledAt),
+    processes: recordProcesses(emptyProcesses, makeProcessSnapshot(sampledAt, list)),
+  };
+
+  const defaultMarkup = renderToStaticMarkup(<ProcessesPanel data={data} />);
+  expect(defaultMarkup).toContain('data-column="cpu" aria-sort="descending"');
+  expect(defaultMarkup).toContain('data-column="name" aria-sort="none"');
+  expect(defaultMarkup).toContain('data-column="pid" aria-sort="none"');
+  expect(defaultMarkup).toContain('data-column="memory" aria-sort="none"');
+  expect(defaultMarkup).toContain('48.5%');
+  expect(defaultMarkup).toContain('0.0%');
+  expect(defaultMarkup).toContain('0 B');
+  expect(defaultMarkup).toContain('Sampling');
+  expect(defaultMarkup).toContain('Unknown');
+  expect(defaultMarkup.indexOf('rustc')).toBeLessThan(defaultMarkup.indexOf('Alpha'));
+  expect(defaultMarkup.indexOf('idle-daemon')).toBeLessThan(defaultMarkup.indexOf('warmup-task'));
+  expect(defaultMarkup.indexOf('warmup-task')).toBeLessThan(defaultMarkup.indexOf('restricted-task'));
+  // Processes tab must stay strictly read-only.
+  expect(defaultMarkup).not.toContain('Kill');
+  expect(defaultMarkup).not.toContain('Terminate');
+
+  const pidMarkup = renderToStaticMarkup(<ProcessesPanel data={data} initialSort={pidAsc} />);
+  expect(pidMarkup).toContain('data-column="pid" aria-sort="ascending"');
+  expect(pidMarkup).toContain('data-column="cpu" aria-sort="none"');
+  expect(pidMarkup.indexOf('warmup-task')).toBeLessThan(pidMarkup.indexOf('rustc'));
+
+  const noMatchMarkup = renderToStaticMarkup(<ProcessesPanel data={data} initialQuery="not-running" />);
+  expect(noMatchMarkup).toContain('No matching processes');
+  expect(noMatchMarkup).toContain('Clear search');
+  expect(noMatchMarkup).toContain('0 of 5 processes');
+});
+
+test('process selection tracks identity across refreshes, handles cross-page jumps, and flags PID reuse without selecting the replacement', () => {
+  const firstBatch = Array.from({ length: 120 }, (_, index) =>
+    makeProcess(1000 + index, `worker-${index}`, {
+      id: `${1000 + index}:500`,
+      cpuPercent: 120 - index,
+      memoryBytes: (120 - index) * 1024 * 1024,
+    }),
+  );
+  const sampledAt = '2026-04-16T08:00:00.000Z';
+  const pageData: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: Date.parse(sampledAt),
+    processes: recordProcesses(emptyProcesses, makeProcessSnapshot(sampledAt, firstBatch)),
+  };
+
+  const pageOneMarkup = renderToStaticMarkup(<ProcessesPanel data={pageData} />);
+  expect(pageOneMarkup).toContain('120 processes');
+  expect(pageOneMarkup).toContain('Page 1 of 2');
+  expect(pageOneMarkup).toContain('disabled=""');
+  expect(pageOneMarkup.match(/data-table-row-button="true"/g)?.length).toBe(PROCESS_PAGE_SIZE);
+
+  const pageTwoMarkup = renderToStaticMarkup(<ProcessesPanel data={pageData} initialPage={1} />);
+  expect(pageTwoMarkup).toContain('Page 2 of 2');
+  expect(pageTwoMarkup.match(/data-table-row-button="true"/g)?.length).toBe(20);
+
+  const targetOnPageTwo = { id: '1105:500', pid: 1105, name: 'worker-105' };
+  const resolvedPageTwo = resolveProcessSelection(targetOnPageTwo, firstBatch, true, firstBatch, 0, PROCESS_PAGE_SIZE);
+  expect(resolvedPageTwo.status).toBe('active');
+  expect(resolvedPageTwo.targetPage).toBe(1);
+  expect(resolvedPageTwo.tableSelectedId).toBe('');
+
+  const crossPageMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={pageData} initialPage={0} initialSelection={targetOnPageTwo} />,
+  );
+  expect(crossPageMarkup).toContain('aria-label="Selected process"');
+  expect(crossPageMarkup).toContain('worker-105');
+  expect(crossPageMarkup).toContain('Show page 2');
+  expect(crossPageMarkup).toContain('Clear');
+  expect(crossPageMarkup).not.toContain('data-selected="true"');
+
+  const hiddenBySearchMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={pageData} initialQuery="worker-0" initialSelection={targetOnPageTwo} />,
+  );
+  expect(hiddenBySearchMarkup).toContain('Hidden by search');
+
+  // Target process exits and OS reuses its PID 1105 with a new starttime.
+  const replaced = makeProcess(1105, 'new-worker', {
+    id: '1105:9999',
+    cpuPercent: 95,
+    memoryBytes: 64 * 1024 * 1024,
+  });
+  const afterReuse = firstBatch.map((item) => (item.pid === 1105 ? replaced : item));
+  const resolvedAfterExit = resolveProcessSelection(
+    targetOnPageTwo,
+    afterReuse,
+    true,
+    afterReuse,
+    0,
+    PROCESS_PAGE_SIZE,
+  );
+  expect(resolvedAfterExit.status).toBe('exited');
+  expect(resolvedAfterExit.tableSelectedId).toBe('');
+  expect(resolvedAfterExit.reusedPidProcess?.id).toBe('1105:9999');
+
+  const reuseData: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: Date.parse(sampledAt),
+    processes: recordProcesses(emptyProcesses, makeProcessSnapshot(sampledAt, afterReuse)),
+  };
+  const exitedMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={reuseData} initialSelection={targetOnPageTwo} />,
+  );
+  expect(exitedMarkup).toContain('data-exited="true"');
+  expect(exitedMarkup).toContain('Exited');
+  expect(exitedMarkup).toContain('Process worker-105 (PID 1105) exited.');
+  expect(exitedMarkup).toContain('PID 1105 is now assigned to new-worker.');
+  expect(exitedMarkup).toContain('Dismiss');
+  expect(exitedMarkup).not.toContain('data-selected="true"');
+});
+
+test('ProcessesPanel renders Sampling, Paused, Unavailable, Stale, and Partial/Truncated states accurately', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const baseTime = Date.parse(t0);
+
+  const samplingMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={{ ...emptyMonitor, active: true, now: baseTime }} />,
+  );
+  expect(samplingMarkup).toContain('>Sampling</span>');
+  expect(samplingMarkup).toContain('Sampling running processes');
+
+  const pausedMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={{ ...emptyMonitor, active: false, now: baseTime }} />,
+  );
+  expect(pausedMarkup).toContain('>Paused</span>');
+  expect(pausedMarkup).toContain('Process monitoring paused');
+
+  const unavailableSnap = makeProcessSnapshot(t0, null, {
+    status: 'unavailable',
+    issue: { source: 'processes', code: 'PERMISSION_DENIED', affectedCount: 1 },
+  });
+  const unavailableMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{
+        ...emptyMonitor,
+        active: true,
+        now: baseTime,
+        processes: recordProcesses(emptyProcesses, unavailableSnap),
+      }}
+    />,
+  );
+  expect(unavailableMarkup).toContain('>Unavailable</span>');
+  expect(unavailableMarkup).toContain('Process list unavailable');
+
+  const partialSnap = makeProcessSnapshot(t0, [makeProcess(11, 'systemd', { cpuPercent: 1.5, memoryBytes: 8192 })], {
+    truncated: true,
+    issue: { source: 'processes', code: 'PERMISSION_DENIED', affectedCount: 1 },
+  });
+  const partialData: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: baseTime,
+    processes: recordProcesses(emptyProcesses, partialSnap),
+  };
+  const partialMarkup = renderToStaticMarkup(<ProcessesPanel data={partialData} />);
+  expect(partialMarkup).toContain('>Partial</span>');
+  expect(partialMarkup).toContain('Process list reached the read cap.');
+  expect(partialMarkup).toContain('systemd');
+
+  const staleData: MonitorData = {
+    ...partialData,
+    now: baseTime + 15_000,
+  };
+  expect(processesSampleIsStale(staleData)).toBe(true);
+  const staleMarkup = renderToStaticMarkup(<ProcessesPanel data={staleData} />);
+  expect(staleMarkup).toContain('>Stale</span>');
+  expect(staleMarkup).toContain('Last sample 08:00:00 UTC');
+  expect(staleMarkup).toContain('systemd');
+});
+
+test('ProcessesPanel memo comparator ignores unrelated telemetry updates and wakes on process or staleness transitions', () => {
+  expect((ProcessesPanel as unknown as { compare?: unknown }).compare).toBe(areProcessesPanelPropsEqual);
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const baseTime = Date.parse(t0);
+  const processes = recordProcesses(
+    emptyProcesses,
+    makeProcessSnapshot(t0, [makeProcess(7, 'bash', { cpuPercent: 0.5, memoryBytes: 4096 })]),
+  );
+  const base: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: baseTime,
+    processes,
+  };
+
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: base },
+      { data: { ...base, now: baseTime + 2_000, cpu: { sampledAt: t0, reading: { status: 'ready', usagePercent: 55, intervalMs: 1_000, issue: null } } } },
+    ),
+  ).toBe(true);
+
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: base },
+      { data: { ...base, active: false } },
+    ),
+  ).toBe(false);
+
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: base },
+      { data: { ...base, now: baseTime + 15_000 } },
+    ),
+  ).toBe(false);
+
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: base },
+      {
+        data: {
+          ...base,
+          processes: recordProcesses(
+            processes,
+            makeProcessSnapshot('2026-04-16T08:00:02.000Z', [makeProcess(7, 'bash', { cpuPercent: 1.2, memoryBytes: 4096 })]),
+          ),
+        },
+      },
+    ),
+  ).toBe(false);
 });
