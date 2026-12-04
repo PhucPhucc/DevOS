@@ -1882,3 +1882,773 @@ test('ProcessesPanel memo comparator ignores unrelated telemetry updates and wak
     ),
   ).toBe(false);
 });
+
+for (const interval of [1_000, 5_000, 10_000] as const) {
+  test(`continuous mode (${interval}ms) keeps processesSelected while hidden only when armed, clears on deselect/exit, and drops stale buffered samples`, async () => {
+    const time = timer();
+    const client = new QueryClient();
+    const actions: boolean[] = [];
+    const selections: boolean[] = [];
+    const reads: Array<{ refresh: boolean; cursor: number | null }> = [];
+    const samples: Array<{ sequence: number; snapshot: SystemSnapshot | null }> = [];
+
+    const makeProcSnap = (sampledAt: string, pid: number, name: string): ProcessesSnapshot =>
+      makeProcessSnapshot(sampledAt, [makeProcess(pid, name, { cpuPercent: 4.5, memoryBytes: 16 * 1024 ** 2 })]);
+
+    const monitor = new SystemMonitor(
+      client,
+      async () => {
+        throw new Error('Continuous mode should read from the native buffer.');
+      },
+      time,
+      {
+        configure: async (active) => {
+          actions.push(active);
+        },
+        read: async (refresh, cursor) => {
+          reads.push({ refresh, cursor });
+          return samples.filter(({ sequence }) => cursor === null || sequence > cursor);
+        },
+        selectProcesses: async (selected) => {
+          selections.push(selected);
+        },
+      },
+    );
+    const data = () => client.getQueryData<MonitorData>(systemMonitorKey)!;
+
+    monitor.setPreferences('continuous', interval);
+    monitor.setAttention('focused');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(actions).toEqual([true]);
+    expect(data().cadence).toBe(`Continuous · ${interval / 1_000}s`);
+
+    // While Processes is unselected, hiding never arms or emits processesSelected.
+    samples.push({
+      sequence: 1,
+      snapshot: {
+        ...makeSnap(new Date(time.now()).toISOString(), cpu, memory),
+        processes: makeProcSnap(new Date(time.now()).toISOString(), 10, 'pre-select-ignored'),
+      },
+    });
+    await monitor.refresh();
+    expect(selections).toEqual([]);
+    expect(data().processes.verified).toBeNull();
+
+    monitor.setAttention('hidden');
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([]);
+
+    // Selecting while already hidden cannot arm Processes until visible (demand.armed stays false).
+    monitor.setProcessesSelected(true);
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([]);
+    monitor.setProcessesSelected(false);
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([]);
+
+    monitor.setAttention('focused');
+    await monitor.refresh();
+    time.advance(interval);
+    await monitor.refresh();
+
+    // Arm Processes at t = start + interval; buffered sample older than selectedAt must be dropped by accept().
+    const selectedAt = time.now();
+    monitor.setProcessesSelected(true);
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([true]);
+
+    const olderStamp = new Date(selectedAt - 1).toISOString();
+    samples.push({
+      sequence: 2,
+      snapshot: {
+        ...makeSnap(olderStamp, cpu, memory),
+        processes: makeProcSnap(olderStamp, 11, 'stale-buffered'),
+      },
+    });
+    await monitor.refresh();
+    expect(data().processes.snapshot).toBeNull();
+    expect(data().processes.verified).toBeNull();
+
+    const initialStamp = new Date(selectedAt).toISOString();
+    samples.push({
+      sequence: 3,
+      snapshot: {
+        ...makeSnap(initialStamp, cpu, memory),
+        processes: makeProcSnap(initialStamp, 12, 'live-worker'),
+      },
+    });
+    await monitor.refresh();
+    expect(data().processes.verified?.processes[0]?.name).toBe('live-worker');
+
+    // Continuous keeps exact configured interval when unfocused (never stretched to 5s).
+    monitor.setAttention('unfocused');
+    expect(data().cadence).toBe(`Continuous · ${interval / 1_000}s`);
+    const readsBeforeAdvance = reads.length;
+    time.advance(interval - 1);
+    expect(reads).toHaveLength(readsBeforeAdvance);
+    time.advance(1);
+    await monitor.refresh();
+    expect(reads).toHaveLength(readsBeforeAdvance + 1);
+
+    // Hiding while demand.armed === true keeps processesSelected true without calling selectProcesses(false).
+    monitor.setAttention('hidden');
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([true]);
+    expect(data().active).toBe(true);
+    expect(data().cadence).toBe(`Continuous · ${interval / 1_000}s`);
+
+    const readsWhileHidden = reads.length;
+    time.advance(interval * 2);
+    expect(reads).toHaveLength(readsWhileHidden);
+    const hiddenStamp = new Date(time.now()).toISOString();
+    samples.push({
+      sequence: 4,
+      snapshot: {
+        ...makeSnap(hiddenStamp, cpu, memory),
+        processes: makeProcSnap(hiddenStamp, 13, 'hidden-sample-worker'),
+      },
+    });
+
+    monitor.setAttention('focused');
+    await monitor.refresh();
+    expect(data().processes.verified?.processes[0]?.name).toBe('hidden-sample-worker');
+
+    // Leaving Processes while hidden immediately clears processesSelected; re-entry drops older buffered samples.
+    monitor.setAttention('hidden');
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    monitor.setProcessesSelected(false);
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([true, false]);
+
+    time.advance(interval);
+    const deselectedStamp = new Date(time.now()).toISOString();
+    samples.push({
+      sequence: 5,
+      snapshot: {
+        ...makeSnap(deselectedStamp, cpu, memory),
+        processes: makeProcSnap(deselectedStamp, 14, 'during-deselect-worker'),
+      },
+    });
+    monitor.setAttention('focused');
+    await monitor.refresh();
+    expect(data().processes.verified?.processes[0]?.name).toBe('hidden-sample-worker');
+
+    time.advance(interval);
+    const reselectedAt = time.now();
+    monitor.setProcessesSelected(true);
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([true, false, true]);
+
+    const preReselectStamp = new Date(reselectedAt - 500).toISOString();
+    const postReselectStamp = new Date(reselectedAt).toISOString();
+    samples.push(
+      {
+        sequence: 6,
+        snapshot: {
+          ...makeSnap(preReselectStamp, cpu, memory),
+          processes: makeProcSnap(preReselectStamp, 15, 'stale-pre-reselect'),
+        },
+      },
+      {
+        sequence: 7,
+        snapshot: {
+          ...makeSnap(postReselectStamp, cpu, memory),
+          processes: makeProcSnap(postReselectStamp, 16, 'fresh-reselect'),
+        },
+      },
+    );
+    await monitor.refresh();
+    expect(data().processes.verified?.processes[0]?.name).toBe('fresh-reselect');
+
+    // setRequested(false) while hidden immediately clears processesSelected and stops Continuous monitoring.
+    monitor.setAttention('hidden');
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    monitor.setRequested(false);
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+    expect(selections).toEqual([true, false, true, false]);
+    expect(actions).toEqual([true, false]);
+    expect(data().cadence).toBe('Paused');
+    expect(data().active).toBe(false);
+    expect(time.pending()).toBe(0);
+    client.clear();
+  });
+}
+
+test('large process inventories (1,000 and 4,096 rows) filter, sort with ascending-PID tie-breaks, paginate, select, and memoize cleanly', () => {
+  const buildLargeList = (count: number, stride: number): SystemProcess[] => {
+    const rows = Array.from({ length: count }, (_, index) => {
+      const permuted = (index * stride) % count;
+      const pid = 20_000 + permuted;
+      const cpuStatus: SystemProcess['cpuStatus'] =
+        index === count - 1
+          ? 'unavailable'
+          : index === count - 2
+            ? 'initializing'
+            : 'ready';
+      const cpuPercent =
+        cpuStatus === 'ready'
+          ? index === count - 3
+            ? 0
+            : Number((((permuted * 7) % 900) / 10 + 0.1).toFixed(1))
+          : null;
+      return makeProcess(pid, `proc-${String(count - 1 - permuted).padStart(4, '0')}`, {
+        id: `${pid}:1000`,
+        cpuStatus,
+        cpuPercent,
+        cpuIssue: cpuStatus === 'unavailable' ? 'PERMISSION_DENIED' : null,
+        memoryBytes: ((permuted * 13) % count + 1) * 1024 * 1024,
+      });
+    });
+
+    // Inject explicit primary-key ties across cpu, memory, and name (exact + case-insensitive) with reversed PIDs.
+    rows[0] = makeProcess(950, 'Alpha-tie', {
+      id: '950:1000',
+      cpuPercent: 55.5,
+      memoryBytes: 512 * 1024 * 1024,
+    });
+    rows[1] = makeProcess(450, 'alpha-tie', {
+      id: '450:1000',
+      cpuPercent: 55.5,
+      memoryBytes: 512 * 1024 * 1024,
+    });
+    rows[2] = makeProcess(960, 'tie-exact', {
+      id: '960:1000',
+      cpuPercent: 33.3,
+      memoryBytes: 256 * 1024 * 1024,
+    });
+    rows[3] = makeProcess(460, 'tie-exact', {
+      id: '460:1000',
+      cpuPercent: 33.3,
+      memoryBytes: 256 * 1024 * 1024,
+    });
+    return rows;
+  };
+
+  const sampledAt = '2026-04-16T08:00:00.000Z';
+  const baseTime = Date.parse(sampledAt);
+
+  // 1,000-row validation.
+  const rows1000 = buildLargeList(1_000, 1009);
+  expect(filterProcesses(rows1000, '   ')).toHaveLength(1_000);
+  expect(filterProcesses(rows1000, 'alpha-tie').map((item) => item.pid)).toEqual([950, 450]);
+  expect(filterProcesses(rows1000, '20042').map((item) => item.pid)).toEqual([20_042]);
+
+  const sorted1000CpuDesc = sortProcesses(rows1000, { field: 'cpu', direction: 'desc' });
+  expect(sorted1000CpuDesc).toHaveLength(1_000);
+  expect(sorted1000CpuDesc.slice(-3).map((item) => item.cpuStatus)).toEqual(['ready', 'initializing', 'unavailable']);
+  expect(sorted1000CpuDesc[sorted1000CpuDesc.length - 3]?.cpuPercent).toBe(0);
+  expect(
+    sorted1000CpuDesc.filter((item) => item.pid === 460 || item.pid === 960).map((item) => item.pid),
+  ).toEqual([460, 960]);
+
+  const sorted1000CpuAsc = sortProcesses(rows1000, { field: 'cpu', direction: 'asc' });
+  expect(sorted1000CpuAsc[0]?.cpuPercent).toBe(0);
+  expect(sorted1000CpuAsc.slice(-2).map((item) => item.cpuStatus)).toEqual(['initializing', 'unavailable']);
+  expect(
+    sorted1000CpuAsc.filter((item) => item.pid === 460 || item.pid === 960).map((item) => item.pid),
+  ).toEqual([460, 960]);
+
+  const sorted1000MemoryDesc = sortProcesses(rows1000, { field: 'memory', direction: 'desc' });
+  expect(
+    sorted1000MemoryDesc.filter((item) => item.pid === 450 || item.pid === 950).map((item) => item.pid),
+  ).toEqual([450, 950]);
+  expect(sorted1000MemoryDesc[0]!.memoryBytes >= sorted1000MemoryDesc[999]!.memoryBytes).toBe(true);
+
+  const sorted1000NameAsc = sortProcesses(rows1000, { field: 'name', direction: 'asc' });
+  expect(
+    sorted1000NameAsc.filter((item) => item.pid === 460 || item.pid === 960).map((item) => item.pid),
+  ).toEqual([460, 960]);
+  expect(
+    sorted1000NameAsc.filter((item) => item.pid === 450 || item.pid === 950).map((item) => item.name),
+  ).toEqual(['alpha-tie', 'Alpha-tie']);
+
+  const sorted1000PidAsc = sortProcesses(rows1000, { field: 'pid', direction: 'asc' });
+  expect(sorted1000PidAsc[0]?.pid).toBe(450);
+  expect(sorted1000PidAsc[sorted1000PidAsc.length - 1]?.pid).toBe(20_999);
+
+  const last1000 = sorted1000CpuDesc[999]!;
+  const resolved1000 = resolveProcessSelection(
+    { id: last1000.id, pid: last1000.pid, name: last1000.name },
+    rows1000,
+    true,
+    sorted1000CpuDesc,
+    0,
+    PROCESS_PAGE_SIZE,
+  );
+  expect(resolved1000.status).toBe('active');
+  expect(resolved1000.targetPage).toBe(9);
+
+  const data1000: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: baseTime,
+    processes: recordProcesses(emptyProcesses, makeProcessSnapshot(sampledAt, rows1000)),
+  };
+  const markup1000Page1 = renderToStaticMarkup(<ProcessesPanel data={data1000} />);
+  expect(markup1000Page1).toContain('1000 processes');
+  expect(markup1000Page1).toContain('Page 1 of 10');
+  expect(markup1000Page1.match(/data-table-row-button="true"/g)?.length).toBe(100);
+  const markup1000Page10 = renderToStaticMarkup(<ProcessesPanel data={data1000} initialPage={9} />);
+  expect(markup1000Page10).toContain('Page 10 of 10');
+  expect(markup1000Page10.match(/data-table-row-button="true"/g)?.length).toBe(100);
+
+  // 4,096-row validation.
+  const rows4096 = buildLargeList(4_096, 1009);
+  expect(filterProcesses(rows4096, '   ')).toHaveLength(4_096);
+  expect(filterProcesses(rows4096, 'tie-exact').map((item) => item.pid)).toEqual([960, 460]);
+  expect(filterProcesses(rows4096, '24090').map((item) => item.pid)).toEqual([24_090]);
+  expect(filterProcesses(rows4096, 'nonexistent-process-name')).toHaveLength(0);
+
+  for (const direction of ['desc', 'asc'] as const) {
+    const byCpu = sortProcesses(rows4096, { field: 'cpu', direction });
+    expect(byCpu).toHaveLength(4_096);
+    expect(byCpu.slice(-2).map((item) => item.cpuStatus)).toEqual(['initializing', 'unavailable']);
+    const readyRows = byCpu.slice(0, -2);
+    expect(readyRows.every((item) => item.cpuStatus === 'ready' && item.cpuPercent !== null)).toBe(true);
+    expect((direction === 'desc' ? readyRows[readyRows.length - 1] : readyRows[0])?.cpuPercent).toBe(0);
+    for (let index = 1; index < readyRows.length; index++) {
+      const prev = readyRows[index - 1]!.cpuPercent!;
+      const curr = readyRows[index]!.cpuPercent!;
+      expect(direction === 'asc' ? prev <= curr : prev >= curr).toBe(true);
+    }
+    expect(byCpu.filter((item) => item.pid === 450 || item.pid === 950).map((item) => item.pid)).toEqual([450, 950]);
+    expect(byCpu.filter((item) => item.pid === 460 || item.pid === 960).map((item) => item.pid)).toEqual([460, 960]);
+
+    const byMemory = sortProcesses(rows4096, { field: 'memory', direction });
+    expect(byMemory).toHaveLength(4_096);
+    expect(byMemory.filter((item) => item.pid === 450 || item.pid === 950).map((item) => item.pid)).toEqual([450, 950]);
+    expect(byMemory.filter((item) => item.pid === 460 || item.pid === 960).map((item) => item.pid)).toEqual([460, 960]);
+    for (let index = 1; index < byMemory.length; index++) {
+      const prev = byMemory[index - 1]!;
+      const curr = byMemory[index]!;
+      const cmp = direction === 'asc' ? prev.memoryBytes <= curr.memoryBytes : prev.memoryBytes >= curr.memoryBytes;
+      expect(cmp).toBe(true);
+    }
+
+    const byName = sortProcesses(rows4096, { field: 'name', direction });
+    expect(byName).toHaveLength(4_096);
+    expect(byName.filter((item) => item.pid === 460 || item.pid === 960).map((item) => item.pid)).toEqual([460, 960]);
+    const alphaNames = byName.filter((item) => item.pid === 450 || item.pid === 950).map((item) => item.name);
+    expect(alphaNames).toEqual(direction === 'asc' ? ['alpha-tie', 'Alpha-tie'] : ['Alpha-tie', 'alpha-tie']);
+
+    const byPid = sortProcesses(rows4096, { field: 'pid', direction });
+    expect(byPid).toHaveLength(4_096);
+    for (let index = 1; index < byPid.length; index++) {
+      const prev = byPid[index - 1]!;
+      const curr = byPid[index]!;
+      expect(direction === 'asc' ? prev.pid < curr.pid : prev.pid > curr.pid).toBe(true);
+    }
+  }
+
+  const sorted4096Default = sortProcesses(rows4096, defaultProcessSort);
+  const page41Target = sorted4096Default[4_050]!;
+  const targetSelection = { id: page41Target.id, pid: page41Target.pid, name: page41Target.name };
+
+  const resolvedFromPage1 = resolveProcessSelection(
+    targetSelection,
+    rows4096,
+    true,
+    sorted4096Default,
+    0,
+    PROCESS_PAGE_SIZE,
+  );
+  expect(resolvedFromPage1.status).toBe('active');
+  expect(resolvedFromPage1.targetPage).toBe(40);
+  expect(resolvedFromPage1.tableSelectedId).toBe('');
+
+  const resolvedOnPage41 = resolveProcessSelection(
+    targetSelection,
+    rows4096,
+    true,
+    sorted4096Default,
+    40,
+    PROCESS_PAGE_SIZE,
+  );
+  expect(resolvedOnPage41.status).toBe('active');
+  expect(resolvedOnPage41.targetPage).toBe(40);
+  expect(resolvedOnPage41.tableSelectedId).toBe(page41Target.id);
+
+  const resolvedFilteredOut = resolveProcessSelection(
+    targetSelection,
+    rows4096,
+    true,
+    filterProcesses(rows4096, 'Alpha-tie'),
+    0,
+    PROCESS_PAGE_SIZE,
+  );
+  expect(resolvedFilteredOut.status).toBe('active');
+  expect(resolvedFilteredOut.filteredOut).toBe(true);
+  expect(resolvedFilteredOut.targetPage).toBeNull();
+  expect(resolvedFilteredOut.tableSelectedId).toBe('');
+
+  const procData4096 = recordProcesses(emptyProcesses, makeProcessSnapshot(sampledAt, rows4096));
+  const data4096: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: baseTime,
+    processes: procData4096,
+  };
+
+  const page1Markup = renderToStaticMarkup(<ProcessesPanel data={data4096} />);
+  expect(page1Markup).toContain('4096 processes');
+  expect(page1Markup).toContain('Page 1 of 41');
+  const page1Buttons = page1Markup.match(/data-table-row-button="true"/g)?.length ?? 0;
+  expect(page1Buttons).toBe(100);
+  expect(page1Buttons).toBeLessThanOrEqual(PROCESS_PAGE_SIZE);
+
+  const page41Markup = renderToStaticMarkup(<ProcessesPanel data={data4096} initialPage={40} />);
+  expect(page41Markup).toContain('Page 41 of 41');
+  const page41Buttons = page41Markup.match(/data-table-row-button="true"/g)?.length ?? 0;
+  expect(page41Buttons).toBe(96);
+  expect(page41Buttons).toBeLessThanOrEqual(PROCESS_PAGE_SIZE);
+
+  const clampedPageMarkup = renderToStaticMarkup(<ProcessesPanel data={data4096} initialPage={99} />);
+  expect(clampedPageMarkup).toContain('Page 41 of 41');
+  expect(clampedPageMarkup.match(/data-table-row-button="true"/g)?.length).toBe(96);
+
+  const jump41Markup = renderToStaticMarkup(
+    <ProcessesPanel data={data4096} initialPage={0} initialSelection={targetSelection} />,
+  );
+  expect(jump41Markup).toContain('Show page 41');
+  expect(jump41Markup).toContain('Clear');
+  expect(jump41Markup).not.toContain('data-selected="true"');
+
+  // Memo comparator ignores unrelated 4,096-row-external updates and wakes on active/staleness/snapshot changes.
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: data4096 },
+      {
+        data: {
+          ...data4096,
+          now: baseTime + 2_000,
+          cpu: { sampledAt, reading: { status: 'ready', usagePercent: 64.2, intervalMs: 1_000, issue: null } },
+        },
+      },
+    ),
+  ).toBe(true);
+  expect(areProcessesPanelPropsEqual({ data: data4096 }, { data: { ...data4096, active: false } })).toBe(false);
+  expect(areProcessesPanelPropsEqual({ data: data4096 }, { data: { ...data4096, now: baseTime + 15_000 } })).toBe(false);
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: data4096 },
+      {
+        data: {
+          ...data4096,
+          processes: recordProcesses(procData4096, makeProcessSnapshot('2026-04-16T08:00:02.000Z', rows4096)),
+        },
+      },
+    ),
+  ).toBe(false);
+});
+
+test('Selected process bar handles plain exit without PID reuse, pending, stale, and CPU Unknown states', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const baseTime = Date.parse(t0);
+  const deniedRow = makeProcess(777, 'restricted-worker', {
+    id: '777:4200',
+    cpuStatus: 'unavailable',
+    cpuPercent: null,
+    cpuIssue: 'PERMISSION_DENIED',
+    memoryBytes: 32 * 1024 * 1024,
+  });
+  const siblingRow = makeProcess(778, 'sibling-worker', {
+    id: '778:4300',
+    cpuPercent: 5.0,
+    memoryBytes: 16 * 1024 * 1024,
+  });
+  const target = { id: deniedRow.id, pid: deniedRow.pid, name: deniedRow.name };
+
+  // Pending selected bar before any verified processes snapshot exists.
+  expect(resolveProcessSelection(target, [], false, [], 0, PROCESS_PAGE_SIZE)).toEqual({
+    status: 'pending',
+    process: null,
+    tableSelectedId: '',
+    targetPage: null,
+    filteredOut: false,
+    reusedPidProcess: null,
+  });
+  const pendingMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={{ ...emptyMonitor, active: true, now: baseTime }} initialSelection={target} />,
+  );
+  expect(pendingMarkup).toContain('aria-label="Selected process"');
+  expect(pendingMarkup).toContain('>Selected</span>');
+  expect(pendingMarkup).toContain('<strong>restricted-worker</strong>');
+  expect(pendingMarkup).toContain('PID 777 · Waiting for sample');
+  expect(pendingMarkup).toContain('>Clear</button>');
+  expect(pendingMarkup).not.toContain('data-exited="true"');
+  expect(pendingMarkup).not.toContain('data-stale="true"');
+
+  // Active CPU Unknown cell tooltip + Selected process bar reading.
+  const activeData: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: baseTime,
+    processes: recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [deniedRow, siblingRow])),
+  };
+  const unknownMarkup = renderToStaticMarkup(<ProcessesPanel data={activeData} initialSelection={target} />);
+  expect(unknownMarkup).toContain('title="Permission denied.">Unknown</span>');
+  expect(unknownMarkup).toContain('PID 777 · CPU Unknown · RAM 32.0 MiB');
+  expect(unknownMarkup).toContain('>Selected</span>');
+
+  // Stale selected bar (> 12s age).
+  const staleData: MonitorData = { ...activeData, now: baseTime + 15_000 };
+  const staleMarkup = renderToStaticMarkup(<ProcessesPanel data={staleData} initialSelection={target} />);
+  const staleBar = staleMarkup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '';
+  expect(staleBar).toContain('data-stale="true"');
+  expect(staleBar).toContain('>Stale</span>');
+  expect(staleBar).toContain('<strong>restricted-worker</strong>');
+  expect(staleBar).toContain('>Clear</button>');
+
+  // Plain exit without PID reuse (reusedPidProcess === null).
+  const resolvedPlainExit = resolveProcessSelection(target, [siblingRow], true, [siblingRow], 0, PROCESS_PAGE_SIZE);
+  expect(resolvedPlainExit).toEqual({
+    status: 'exited',
+    process: null,
+    tableSelectedId: '',
+    targetPage: null,
+    filteredOut: false,
+    reusedPidProcess: null,
+  });
+  const plainExitedData: MonitorData = {
+    ...emptyMonitor,
+    active: true,
+    now: baseTime + 2_000,
+    processes: recordProcesses(activeData.processes, makeProcessSnapshot('2026-04-16T08:00:02.000Z', [siblingRow])),
+  };
+  const plainExitedMarkup = renderToStaticMarkup(
+    <ProcessesPanel data={plainExitedData} initialSelection={target} />,
+  );
+  expect(plainExitedMarkup).toContain('data-exited="true"');
+  expect(plainExitedMarkup).toContain('>Exited</span>');
+  expect(plainExitedMarkup).toContain('Process restricted-worker (PID 777) exited.');
+  expect(plainExitedMarkup).not.toContain('is now assigned to');
+  expect(plainExitedMarkup).toContain('>Dismiss</button>');
+  expect(plainExitedMarkup).not.toContain('data-selected="true"');
+});
+
+test('ProcessesPanel retains stale inventory on unavailable PERMISSION_DENIED and recovers back to Live', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const t1 = '2026-04-16T08:00:02.000Z';
+  const t2 = '2026-04-16T08:00:04.000Z';
+  const row = makeProcess(404, 'dev-server', { id: '404:1200', cpuPercent: 7.2, memoryBytes: 48 * 1024 ** 2 });
+  const selection = { id: row.id, pid: row.pid, name: row.name };
+
+  const liveState = recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [row]));
+  const liveMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: liveState }}
+      initialSelection={selection}
+    />,
+  );
+  expect(liveMarkup).toContain('>Live</span>');
+  expect(liveMarkup).toContain('Sampled 08:00:00 UTC');
+  expect(liveMarkup).toContain('dev-server');
+
+  const retainedState = recordProcesses(
+    liveState,
+    makeProcessSnapshot(t1, null, {
+      status: 'unavailable',
+      issue: { source: 'processes', code: 'PERMISSION_DENIED', affectedCount: 1 },
+    }),
+  );
+  const staleRetainedMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t1), processes: retainedState }}
+      initialSelection={selection}
+    />,
+  );
+  expect(staleRetainedMarkup).toContain('>Stale</span>');
+  expect(staleRetainedMarkup).not.toContain('>Live</span>');
+  expect(staleRetainedMarkup).toContain('Last sample 08:00:00 UTC');
+  expect(staleRetainedMarkup).toContain(`dateTime="${t0}"`);
+  expect(staleRetainedMarkup).toContain('>Permission denied.</p>');
+  expect(staleRetainedMarkup).toContain('dev-server');
+  expect(staleRetainedMarkup).toContain('data-stale="true"');
+  expect(staleRetainedMarkup).not.toContain('Process list unavailable');
+
+  const recoveredRow = makeProcess(404, 'dev-server', { id: '404:1200', cpuPercent: 9.8, memoryBytes: 50 * 1024 ** 2 });
+  const recoveredState = recordProcesses(retainedState, makeProcessSnapshot(t2, [recoveredRow]));
+  const recoveredMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t2), processes: recoveredState }}
+      initialSelection={selection}
+    />,
+  );
+  expect(recoveredMarkup).toContain('>Live</span>');
+  expect(recoveredMarkup).toContain('Sampled 08:00:04 UTC');
+  expect(recoveredMarkup).toContain(`dateTime="${t2}"`);
+  expect(recoveredMarkup).not.toContain('>Stale</span>');
+  expect(recoveredMarkup).not.toContain('Last sample');
+  expect(recoveredMarkup).not.toContain('Permission denied.');
+  expect(recoveredMarkup).not.toContain('data-stale="true"');
+  expect(recoveredMarkup).toContain('9.8%');
+});
+
+test('ProcessesPanel renders truncated read caps, Process CPU counters reset, initial Permission denied detail, and empty inventory accurately', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const baseTime = Date.parse(t0);
+  const sampleRow = makeProcess(12, 'init-child', { cpuPercent: 1.0, memoryBytes: 4 * 1024 ** 2 });
+
+  const limitMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{
+        ...emptyMonitor,
+        active: true,
+        now: baseTime,
+        processes: recordProcesses(
+          emptyProcesses,
+          makeProcessSnapshot(t0, [sampleRow], {
+            truncated: true,
+            issue: { source: 'processes', code: 'LIMIT_REACHED', affectedCount: 5 },
+          }),
+        ),
+      }}
+    />,
+  );
+  expect(limitMarkup).toContain('>Partial</span>');
+  expect(limitMarkup).toContain('Kernel data exceeded the read limit. Process list reached the read cap.');
+
+  const truncatedOnlyMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{
+        ...emptyMonitor,
+        active: true,
+        now: baseTime,
+        processes: recordProcesses(
+          emptyProcesses,
+          makeProcessSnapshot(t0, [sampleRow], { truncated: true, issue: null }),
+        ),
+      }}
+    />,
+  );
+  expect(truncatedOnlyMarkup).toContain('>Partial</span>');
+  expect(truncatedOnlyMarkup).toContain('Process list reached the read cap; some processes may be omitted.');
+
+  const countersResetMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{
+        ...emptyMonitor,
+        active: true,
+        now: baseTime,
+        processes: recordProcesses(
+          emptyProcesses,
+          makeProcessSnapshot(t0, null, {
+            status: 'unavailable',
+            issue: { source: 'processes', code: 'COUNTERS_RESET', affectedCount: 1 },
+          }),
+        ),
+      }}
+    />,
+  );
+  expect(countersResetMarkup).toContain('>Unavailable</span>');
+  expect(countersResetMarkup).toContain('Process list unavailable');
+  expect(countersResetMarkup).toContain('Process CPU counters reset.');
+
+  const initialDeniedMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{
+        ...emptyMonitor,
+        active: true,
+        now: baseTime,
+        processes: recordProcesses(
+          emptyProcesses,
+          makeProcessSnapshot(t0, null, {
+            status: 'unavailable',
+            issue: { source: 'processes', code: 'PERMISSION_DENIED', affectedCount: 1 },
+          }),
+        ),
+      }}
+    />,
+  );
+  expect(initialDeniedMarkup).toContain('Process list unavailable');
+  expect(initialDeniedMarkup).toContain('Permission denied.');
+
+  const emptyReadyMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{
+        ...emptyMonitor,
+        active: true,
+        now: baseTime,
+        processes: recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [])),
+      }}
+    />,
+  );
+  expect(emptyReadyMarkup).toContain('0 processes');
+  expect(emptyReadyMarkup).toContain('No processes reported');
+});
+
+test('ProcessesPanel escapes HTML-looking and sanitized bidi names and keeps Selected process bars strictly read-only', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const t1 = '2026-04-16T08:00:02.000Z';
+  const htmlName = '<img src=x>';
+  const bidiName = 'my ) \\u{202e}worker';
+
+  const htmlProc = makeProcess(801, htmlName, { id: '801:1000', cpuPercent: 6.4, memoryBytes: 12 * 1024 ** 2 });
+  const bidiProc = makeProcess(802, bidiName, { id: '802:1000', cpuPercent: 3.2, memoryBytes: 8 * 1024 ** 2 });
+  const initialState = recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [htmlProc, bidiProc]));
+
+  const activeHtmlMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: initialState }}
+      initialSelection={{ id: htmlProc.id, pid: htmlProc.pid, name: htmlProc.name }}
+    />,
+  );
+  expect(activeHtmlMarkup).not.toContain('<img');
+  expect(activeHtmlMarkup).toContain('title="&lt;img src=x&gt;"');
+  expect(activeHtmlMarkup).toContain('&lt;img src=x&gt;');
+  expect(activeHtmlMarkup).toContain('my ) \\u{202e}worker');
+  expect(activeHtmlMarkup).not.toContain('\u202e');
+
+  const activeBidiMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: initialState }}
+      initialSelection={{ id: bidiProc.id, pid: bidiProc.pid, name: bidiProc.name }}
+    />,
+  );
+  const activeBar = activeBidiMarkup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '';
+  expect(activeBar).toContain('<strong>my ) \\u{202e}worker</strong>');
+  expect(activeBar).not.toContain('\u202e');
+
+  // Exited Selected process bar (both plain exit and PID reuse) safely escapes names and exposes zero kill/signal actions.
+  const plainExitedState = recordProcesses(initialState, makeProcessSnapshot(t1, [htmlProc]));
+  const plainExitedMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t1), processes: plainExitedState }}
+      initialSelection={{ id: bidiProc.id, pid: bidiProc.pid, name: bidiProc.name }}
+    />,
+  );
+  const plainExitedBar = plainExitedMarkup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '';
+  expect(plainExitedBar).toContain('Process my ) \\u{202e}worker (PID 802) exited.');
+  expect(plainExitedBar).not.toContain('is now assigned to');
+  expect(plainExitedBar).not.toContain('\u202e');
+
+  const reusedHtmlProc = makeProcess(802, htmlName, { id: '802:9999', cpuPercent: 1.0, memoryBytes: 4 * 1024 ** 2 });
+  const exitedState = recordProcesses(initialState, makeProcessSnapshot(t1, [reusedHtmlProc]));
+  const exitedMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t1), processes: exitedState }}
+      initialSelection={{ id: bidiProc.id, pid: bidiProc.pid, name: bidiProc.name }}
+    />,
+  );
+  const exitedBar = exitedMarkup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '';
+  expect(exitedBar).toContain('Process my ) \\u{202e}worker (PID 802) exited.');
+  expect(exitedBar).toContain('PID 802 is now assigned to &lt;img src=x&gt;.');
+  expect(exitedBar).not.toContain('<img');
+  expect(exitedBar).not.toContain('\u202e');
+
+  const forbiddenActions = /\b(Kill|Terminate|Signal|Stop)\b/i;
+  for (const bar of [
+    activeHtmlMarkup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '',
+    activeBar,
+    plainExitedBar,
+    exitedBar,
+  ]) {
+    expect(bar).not.toMatch(forbiddenActions);
+    const buttons = [...bar.matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map((match) => match[1]);
+    expect(buttons.length).toBeGreaterThan(0);
+    for (const label of buttons) {
+      expect(['Clear', 'Dismiss']).toContain(label);
+    }
+  }
+});

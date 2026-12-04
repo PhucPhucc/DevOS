@@ -788,6 +788,89 @@ fn reference_machine_system_snapshot_cost() {
     );
 }
 
+#[test]
+#[ignore = "Run explicitly as a regular user on the reference machine to sample live host process telemetry cost."]
+fn reference_machine_process_snapshot_cost() {
+    let proc_root = Path::new("/proc");
+    let mut baseline = processes::BaselineState::default();
+    let mut cpus = Vec::with_capacity(25);
+    let mut process_count = 0usize;
+    let mut json_bytes = 0usize;
+
+    for idx in 0..25 {
+        let cpu0 = thread_cpu_duration();
+        let host = processes::HostConstants::detect(proc_root).unwrap();
+        let raw = processes::scan_proc_root(
+            proc_root,
+            host,
+            Instant::now() + processes::PROCESS_SCAN_TIMEOUT,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        let snap =
+            baseline.record_inventory(raw, Instant::now(), format!("2026-12-05T00:00:{idx:02}Z"));
+        let bytes = serde_json::to_vec(&snap).unwrap().len();
+        let cpu_ms = (thread_cpu_duration() - cpu0).as_secs_f64() * 1_000.0;
+        assert_eq!(snap.status, Status::Ready);
+        process_count = snap.processes.as_ref().map_or(0, |rows| rows.len());
+        json_bytes = bytes;
+        cpus.push(cpu_ms);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let metrics = Metrics::default();
+    metrics.select_processes(true);
+    let base = Instant::now();
+    let mut walls = Vec::with_capacity(25);
+    let mut observed_process_count = 0usize;
+    let mut observed_json_bytes = 0usize;
+
+    async_runtime::block_on(async {
+        for idx in 0..25 {
+            let wall = Instant::now();
+            let snap = metrics
+                .observed_snapshot(base + Duration::from_secs((idx as u64) * 2))
+                .await
+                .unwrap();
+            let wall_ms = wall.elapsed().as_secs_f64() * 1_000.0;
+            let proc_snap = snap
+                .processes
+                .as_ref()
+                .expect("processes should be present when selected");
+            assert_eq!(proc_snap.status, Status::Ready);
+            assert_ne!(snap.memory.status, Status::Unavailable);
+            observed_process_count = proc_snap.processes.as_ref().map_or(0, |rows| rows.len());
+            observed_json_bytes = serde_json::to_vec(&snap).unwrap().len();
+            walls.push(wall_ms);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    cpus.sort_by(f64::total_cmp);
+    walls.sort_by(f64::total_cmp);
+    println!(
+        "PROCESS_COST {}",
+        serde_json::json!({
+            "cpu_median_ms": cpus[12],
+            "cpu_p95_ms": cpus[23],
+            "cpu_max_ms": cpus[24],
+            "process_count": process_count,
+            "json_bytes": json_bytes,
+            "wall_median_ms": walls[12],
+            "wall_p95_ms": walls[23],
+            "wall_max_ms": walls[24],
+            "observed_process_count": observed_process_count,
+            "observed_json_bytes": observed_json_bytes,
+        })
+    );
+    assert!(
+        walls[24] < 500.0,
+        "expected observed_snapshot wall_max_ms < 500.0, got {:.3}",
+        walls[24]
+    );
+}
+
 fn thread_cpu_duration() -> Duration {
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -1839,5 +1922,150 @@ fn hung_process_probe_degrades_only_processes_without_blocking_system_snapshot()
 
         gate.wait();
         metrics.select_processes(false);
+    });
+}
+
+#[test]
+fn observed_snapshot_process_demand_cancel_omits_processes_and_reselect_resets_baseline() {
+    use std::sync::atomic::AtomicBool;
+
+    async_runtime::block_on(async {
+        struct DemandTestProbe {
+            calls: Arc<AtomicUsize>,
+            cancel_entered: Arc<tokio::sync::Barrier>,
+            saw_cancel: Arc<AtomicBool>,
+        }
+        impl processes::ProcessProbe for DemandTestProbe {
+            fn scan(
+                &self,
+                deadline: Instant,
+                cancelled: &dyn Fn() -> bool,
+            ) -> Result<processes::RawProcessInventory, DataIssue> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 2 {
+                    tokio::runtime::Handle::current().block_on(self.cancel_entered.wait());
+                    let wait_until = deadline + Duration::from_secs(2);
+                    while !cancelled() {
+                        if Instant::now() >= wait_until {
+                            return Err(DataIssue::new(Source::Processes, IssueCode::ReadFailed));
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.saw_cancel.store(true, Ordering::SeqCst);
+                    return Err(DataIssue::new(Source::Processes, IssueCode::ReadFailed));
+                }
+                Ok(processes::RawProcessInventory {
+                    host: processes::HostConstants {
+                        clk_tck: 100,
+                        page_size: 4096,
+                        logical_cores: 2,
+                    },
+                    samples: vec![processes::RawProcessSample {
+                        key: processes::ProcessKey {
+                            pid: 9001,
+                            start_time_ticks: 42,
+                        },
+                        name: "demand-worker".into(),
+                        cpu_ticks: 100 + (call as u64) * 20,
+                        memory_bytes: 8192,
+                    }],
+                    truncated: false,
+                    issue: None,
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cancel_entered = Arc::new(tokio::sync::Barrier::new(2));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let metrics = Metrics::with_process_probe(Arc::new(DemandTestProbe {
+            calls: Arc::clone(&calls),
+            cancel_entered: Arc::clone(&cancel_entered),
+            saw_cancel: Arc::clone(&saw_cancel),
+        }));
+
+        metrics.select_processes(true);
+        let t0 = Instant::now();
+        let s1 = metrics.observed_snapshot(t0).await.unwrap();
+        assert_eq!(s1.memory.status, Status::Ready);
+        let p1 = s1.processes.expect("first selected snapshot has processes");
+        assert_eq!(p1.status, Status::Ready);
+        assert_eq!(
+            p1.processes.as_ref().unwrap()[0].cpu_status,
+            Status::Initializing
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let s2 = metrics
+            .observed_snapshot(t0 + Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(s2.cpu.status, Status::Ready);
+        assert_eq!(s2.memory.status, Status::Ready);
+        let p2 = s2
+            .processes
+            .expect("second selected snapshot has processes");
+        let row2 = &p2.processes.as_ref().unwrap()[0];
+        assert_eq!(row2.cpu_status, Status::Ready);
+        assert!(row2.cpu_percent.is_some());
+
+        // Mid-scan select_processes(false) cancels and omits `processes` while CPU/memory succeed.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mid_task = async_runtime::spawn({
+            let metrics = metrics.clone();
+            async move { metrics.observed_snapshot(t0 + Duration::from_secs(4)).await }
+        });
+        cancel_entered.wait().await;
+        metrics.select_processes(false);
+
+        let s3 = tokio::time::timeout(Duration::from_secs(2), mid_task)
+            .await
+            .expect("observed_snapshot should complete promptly after process cancel")
+            .unwrap()
+            .unwrap();
+        assert!(s3.processes.is_none());
+        assert_eq!(s3.cpu.status, Status::Ready);
+        assert_eq!(s3.memory.status, Status::Ready);
+
+        let wait_limit = Instant::now() + Duration::from_secs(2);
+        while !saw_cancel.load(Ordering::SeqCst) {
+            assert!(Instant::now() < wait_limit, "probe did not observe cancel");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // Subsequent unselected snapshot keeps processes omitted without probing.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let s4 = metrics
+            .observed_snapshot(t0 + Duration::from_secs(6))
+            .await
+            .unwrap();
+        assert!(s4.processes.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(s4.cpu.status, Status::Ready);
+        assert_eq!(s4.memory.status, Status::Ready);
+
+        // Re-selecting resets baseline to Initializing instead of reusing prior ticks.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        metrics.select_processes(true);
+        let s5 = metrics
+            .observed_snapshot(t0 + Duration::from_secs(8))
+            .await
+            .unwrap();
+        assert_eq!(s5.cpu.status, Status::Ready);
+        assert_eq!(s5.memory.status, Status::Ready);
+        let p5 = s5.processes.expect("re-selected snapshot has processes");
+        assert_eq!(p5.status, Status::Ready);
+        let row5 = &p5.processes.as_ref().unwrap()[0];
+        assert_eq!(row5.cpu_status, Status::Initializing);
+        assert_eq!(row5.cpu_percent, None);
+        assert_eq!(row5.cpu_issue, None);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let s6 = metrics
+            .observed_snapshot(t0 + Duration::from_secs(10))
+            .await
+            .unwrap();
+        let p6 = s6.processes.unwrap();
+        assert_eq!(p6.processes.as_ref().unwrap()[0].cpu_status, Status::Ready);
     });
 }

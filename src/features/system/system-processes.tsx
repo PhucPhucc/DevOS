@@ -97,15 +97,18 @@ function cpuAvailabilityRank(process: SystemProcess): number {
   return 2;
 }
 
+const processNameBaseCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+const processNameExactCollator = new Intl.Collator();
+
 function compareProcessNames(a: SystemProcess, b: SystemProcess): number {
-  const insensitive = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  const insensitive = processNameBaseCollator.compare(a.name, b.name);
   if (insensitive !== 0) return insensitive;
-  return a.name.localeCompare(b.name);
+  return processNameExactCollator.compare(a.name, b.name);
 }
 
 function compareTieBreak(a: SystemProcess, b: SystemProcess): number {
   if (a.pid !== b.pid) return a.pid - b.pid;
-  return a.id.localeCompare(b.id);
+  return processNameExactCollator.compare(a.id, b.id);
 }
 
 export function sortProcesses(processes: readonly SystemProcess[], sort: ProcessSort): SystemProcess[] {

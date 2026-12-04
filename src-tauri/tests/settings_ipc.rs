@@ -190,6 +190,11 @@ fn continuous_monitoring_requires_opt_in_and_strict_requests() {
         ),
         (
             "set_system_monitoring",
+            json!({"processesSelected": true, "pid": 1, "signal": "SIGTERM"}),
+            "INVALID_INPUT",
+        ),
+        (
+            "set_system_monitoring",
             json!({"processesSelected": "all"}),
             "INVALID_INPUT",
         ),
@@ -639,6 +644,151 @@ fn snapshot_ipc_returns_typed_metrics_and_rejects_unexpected_fields() {
         other => panic!("unexpected thermals state {other}"),
     }
     assert_eq!(snapshot.as_object().unwrap().len(), 9);
+}
+
+fn assert_process_snapshot_schema(processes: &Value) {
+    assert!(processes["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(processes["status"], "ready");
+    assert!(processes["truncated"].is_boolean());
+    let entries = processes["processes"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    for entry in entries {
+        let obj = entry.as_object().unwrap();
+        assert_eq!(obj.len(), 7);
+        for key in [
+            "id",
+            "pid",
+            "name",
+            "cpuStatus",
+            "cpuPercent",
+            "cpuIssue",
+            "memoryBytes",
+        ] {
+            assert!(obj.contains_key(key), "missing ProcessEntry key {key}");
+        }
+        for forbidden in [
+            "cmdline", "environ", "args", "env", "uid", "gid", "exe", "cwd", "path",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "unexpected ProcessEntry key {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn process_monitoring_ipc_enforces_strict_schema_and_continuous_deselection() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let repository =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"monitoringMode": "continuous", "monitoringIntervalMs": 1000}),
+    )
+    .unwrap();
+
+    // Note: Tauri's MockRuntime hardcodes `is_visible() -> Ok(true)` and makes `hide()`/`show()`
+    // no-ops, so hidden-window `UNAVAILABLE` rejection for `processesSelected: true` is verified
+    // live under GTK/Wayland; `processesSelected: false` always succeeds.
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"processesSelected": false}),
+        )
+        .unwrap(),
+        Value::Null
+    );
+
+    // Visible main window returns exact 7-key ProcessEntry rows in both one-shot and Continuous IPC.
+    main.show().unwrap();
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"processesSelected": true}),
+        )
+        .unwrap(),
+        Value::Null
+    );
+
+    let one_shot = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(one_shot.as_object().unwrap().len(), 10);
+    assert_process_snapshot_schema(&one_shot["processes"]);
+
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"active": true}),
+        )
+        .unwrap(),
+        Value::Null
+    );
+    let samples = invoke(
+        &main,
+        "read_system_monitor",
+        APP_ORIGIN,
+        json!({"refresh": true}),
+    )
+    .unwrap();
+    let samples_arr = samples.as_array().unwrap();
+    assert!(!samples_arr.is_empty());
+    let latest = samples_arr.last().unwrap();
+    let latest_snap = &latest["snapshot"];
+    assert_eq!(latest_snap.as_object().unwrap().len(), 10);
+    assert_process_snapshot_schema(&latest_snap["processes"]);
+    let last_seq = latest["sequence"].as_u64().unwrap();
+
+    // Deselecting omits `processes` again (`len() == 9`) in both one-shot and Continuous reads.
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"processesSelected": false}),
+        )
+        .unwrap(),
+        Value::Null
+    );
+    let after_deselect = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(after_deselect.as_object().unwrap().len(), 9);
+    assert!(after_deselect.get("processes").is_none());
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let next_samples = invoke(
+        &main,
+        "read_system_monitor",
+        APP_ORIGIN,
+        json!({"refresh": true, "afterSequence": last_seq}),
+    )
+    .unwrap();
+    let next_arr = next_samples.as_array().unwrap();
+    assert!(!next_arr.is_empty());
+    let next_snap = &next_arr.last().unwrap()["snapshot"];
+    assert_eq!(next_snap.as_object().unwrap().len(), 9);
+    assert!(next_snap.get("processes").is_none());
+
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"active": false}),
+        )
+        .unwrap(),
+        Value::Null
+    );
 }
 
 #[test]

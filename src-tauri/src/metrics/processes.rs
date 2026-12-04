@@ -739,7 +739,7 @@ mod tests {
         os::unix::fs::{PermissionsExt, symlink},
         sync::{
             Barrier,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -750,6 +750,23 @@ mod tests {
     impl Drop for RestorePermissions {
         fn drop(&mut self) {
             let _ = fs::set_permissions(&self.0, Permissions::from_mode(0o755));
+        }
+    }
+
+    struct RootProbe {
+        root: PathBuf,
+        host: HostConstants,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ProcessProbe for RootProbe {
+        fn scan(
+            &self,
+            deadline: Instant,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<RawProcessInventory, DataIssue> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            scan_proc_root(&self.root, self.host, deadline, cancelled, None)
         }
     }
 
@@ -1497,5 +1514,889 @@ mod tests {
             assert_eq!(third.status, Status::Ready);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         });
+    }
+
+    #[test]
+    fn pid_reuse_with_fewer_ticks_resets_to_initializing_and_prunes_old_key_across_async_scans() {
+        let host = test_host(4);
+        let t0 = Instant::now();
+        let make_raw = |start_time_ticks, cpu_ticks| RawProcessInventory {
+            host,
+            samples: vec![RawProcessSample {
+                key: ProcessKey {
+                    pid: 4201,
+                    start_time_ticks,
+                },
+                name: "reused".into(),
+                cpu_ticks,
+                memory_bytes: 4096,
+            }],
+            truncated: false,
+            issue: None,
+        };
+
+        let mut baseline = BaselineState::default();
+        let first_sync = baseline.record_inventory(make_raw(1200, 1000), t0, "t0".into());
+        assert_eq!(
+            first_sync.processes.as_ref().unwrap()[0].cpu_status,
+            Status::Initializing
+        );
+        // Replacement PID with fewer ticks than the exited process (1000 -> 5) must emit Initializing with cpu_issue: None.
+        let reused_sync =
+            baseline.record_inventory(make_raw(2050, 5), t0 + Duration::from_secs(2), "t1".into());
+        let reused_row = &reused_sync.processes.as_ref().unwrap()[0];
+        assert_eq!(reused_row.id, "4201:2050");
+        assert_eq!(reused_row.cpu_status, Status::Initializing);
+        assert_eq!(reused_row.cpu_percent, None);
+        assert_eq!(reused_row.cpu_issue, None);
+
+        async_runtime::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            write_stat_entry(
+                root.path(),
+                4201,
+                StatFixture {
+                    pid: 4201,
+                    comm: "old-proc",
+                    utime: 1000,
+                    starttime: 1200,
+                    rss_pages: 50,
+                    ..Default::default()
+                },
+            );
+            let sampler = ProcessSampler::with_probe(Arc::new(RootProbe {
+                root: root.path().to_path_buf(),
+                host,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }));
+            sampler.select(true);
+
+            let s1 = sampler.sample(t0, 0).await.unwrap();
+            let row1 = &s1.processes.as_ref().unwrap()[0];
+            assert_eq!(row1.id, "4201:1200");
+            assert_eq!(row1.cpu_status, Status::Initializing);
+            assert_eq!(row1.cpu_issue, None);
+            {
+                let state = sampler.state.lock().await;
+                assert!(state.ticks_by_process.contains_key(&ProcessKey {
+                    pid: 4201,
+                    start_time_ticks: 1200,
+                }));
+            }
+
+            write_stat_entry(
+                root.path(),
+                4201,
+                StatFixture {
+                    pid: 4201,
+                    comm: "new-proc",
+                    utime: 5,
+                    starttime: 2050,
+                    rss_pages: 25,
+                    ..Default::default()
+                },
+            );
+            let s2 = sampler
+                .sample(t0 + Duration::from_secs(2), 0)
+                .await
+                .unwrap();
+            let row2 = &s2.processes.as_ref().unwrap()[0];
+            assert_eq!(row2.id, "4201:2050");
+            assert_eq!(row2.cpu_status, Status::Initializing);
+            assert_eq!(row2.cpu_percent, None);
+            assert_eq!(row2.cpu_issue, None);
+            {
+                let state = sampler.state.lock().await;
+                assert!(!state.ticks_by_process.contains_key(&ProcessKey {
+                    pid: 4201,
+                    start_time_ticks: 1200,
+                }));
+                assert_eq!(
+                    state.ticks_by_process.get(&ProcessKey {
+                        pid: 4201,
+                        start_time_ticks: 2050,
+                    }),
+                    Some(&5)
+                );
+            }
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            write_stat_entry(
+                root.path(),
+                4201,
+                StatFixture {
+                    pid: 4201,
+                    comm: "new-proc",
+                    utime: 15,
+                    starttime: 2050,
+                    rss_pages: 25,
+                    ..Default::default()
+                },
+            );
+            let s3 = sampler
+                .sample(t0 + Duration::from_secs(4), 0)
+                .await
+                .unwrap();
+            let row3 = &s3.processes.as_ref().unwrap()[0];
+            assert_eq!(row3.id, "4201:2050");
+            assert_eq!(row3.cpu_status, Status::Ready);
+            assert!(
+                row3.cpu_percent
+                    .is_some_and(|pct| pct > 0.0 && pct <= 100.0)
+            );
+            assert_eq!(row3.cpu_issue, None);
+        });
+    }
+
+    #[test]
+    fn rapid_deselect_reselect_under_coalesce_invalidates_cached_snapshot_and_baseline() {
+        async_runtime::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            write_stat_entry(
+                root.path(),
+                100,
+                StatFixture {
+                    pid: 100,
+                    comm: "worker",
+                    utime: 20,
+                    starttime: 500,
+                    ..Default::default()
+                },
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sampler = ProcessSampler::with_probe(Arc::new(RootProbe {
+                root: root.path().to_path_buf(),
+                host: test_host(2),
+                calls: Arc::clone(&calls),
+            }));
+            sampler.select(true);
+
+            let t0 = Instant::now();
+            let s1 = sampler.sample(t0, 0).await.unwrap();
+            assert_eq!(
+                s1.processes.as_ref().unwrap()[0].cpu_status,
+                Status::Initializing
+            );
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let s2 = sampler
+                .sample(t0 + Duration::from_secs(2), 0)
+                .await
+                .unwrap();
+            assert_eq!(s2.processes.as_ref().unwrap()[0].cpu_status, Status::Ready);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            // Re-enable within < 1s COALESCE_FOR after deselecting.
+            sampler.select(false);
+            sampler.select(true);
+            let s3 = sampler
+                .sample(t0 + Duration::from_millis(2200), 0)
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                s3.processes.as_ref().unwrap()[0].cpu_status,
+                Status::Initializing
+            );
+
+            // Even if select(false) skips try_lock() while state is locked and cache stays populated,
+            // demand_revision invalidates state.cache and BaselineState before the COALESCE_FOR check.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let s4 = sampler
+                .sample(t0 + Duration::from_secs(4), 0)
+                .await
+                .unwrap();
+            assert_eq!(s4.processes.as_ref().unwrap()[0].cpu_status, Status::Ready);
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+            {
+                let _held_state = sampler.state.lock().await;
+                sampler.select(false);
+                assert!(sampler.state.try_lock().is_err());
+            }
+            sampler.select(true);
+            let s5 = sampler
+                .sample(t0 + Duration::from_millis(4200), 0)
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            assert_eq!(
+                s5.processes.as_ref().unwrap()[0].cpu_status,
+                Status::Initializing
+            );
+        });
+    }
+
+    #[test]
+    fn mid_scan_deselect_cancels_via_barrier_and_returns_none() {
+        async_runtime::block_on(async {
+            struct BarrierProbe {
+                entered: Arc<tokio::sync::Barrier>,
+                saw_cancel: Arc<AtomicBool>,
+            }
+            impl ProcessProbe for BarrierProbe {
+                fn scan(
+                    &self,
+                    deadline: Instant,
+                    cancelled: &dyn Fn() -> bool,
+                ) -> Result<RawProcessInventory, DataIssue> {
+                    tokio::runtime::Handle::current().block_on(self.entered.wait());
+                    let wait_until = deadline + Duration::from_secs(2);
+                    while !cancelled() {
+                        if Instant::now() >= wait_until {
+                            return Ok(RawProcessInventory {
+                                host: test_host(2),
+                                samples: Vec::new(),
+                                truncated: false,
+                                issue: None,
+                            });
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.saw_cancel.store(true, Ordering::SeqCst);
+                    Err(DataIssue::new(Source::Processes, IssueCode::ReadFailed))
+                }
+            }
+
+            let entered = Arc::new(tokio::sync::Barrier::new(2));
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let sampler = Arc::new(ProcessSampler::with_probe(Arc::new(BarrierProbe {
+                entered: Arc::clone(&entered),
+                saw_cancel: Arc::clone(&saw_cancel),
+            })));
+            sampler.select(true);
+
+            let task = async_runtime::spawn({
+                let sampler = Arc::clone(&sampler);
+                async move { sampler.sample(Instant::now(), 0).await }
+            });
+
+            entered.wait().await;
+            sampler.select(false);
+
+            let result = tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("mid-scan deselect should cancel before PROCESS_SCAN_TIMEOUT")
+                .unwrap();
+            assert!(result.is_none());
+
+            while sampler.scan_gate.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(saw_cancel.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn stat_file_permission_denial_and_async_total_denial_clear_baseline_and_recover() {
+        let root = tempfile::tempdir().unwrap();
+        let host = test_host(2);
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        write_stat_entry(
+            root.path(),
+            10,
+            StatFixture {
+                pid: 10,
+                comm: "visible",
+                utime: 10,
+                starttime: 100,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            20,
+            StatFixture {
+                pid: 20,
+                comm: "denied-stat",
+                utime: 20,
+                starttime: 200,
+                ..Default::default()
+            },
+        );
+        let stat_20 = root.path().join("20/stat");
+        let _guard_stat = RestorePermissions(stat_20.clone());
+        fs::set_permissions(&stat_20, Permissions::from_mode(0o000)).unwrap();
+
+        // Readable PID dir + 0o000 stat file hits openat(pid_dir, "stat") -> PermissionDenied.
+        let mixed = scan_proc_root(root.path(), host, deadline, &|| false, None).unwrap();
+        assert_eq!(mixed.samples.len(), 1);
+        assert_eq!(mixed.samples[0].key.pid, 10);
+        assert_eq!(
+            mixed.issue,
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::PermissionDenied,
+                affected_count: 1,
+            })
+        );
+
+        fs::remove_dir_all(root.path().join("10")).unwrap();
+        let total_stat_err =
+            scan_proc_root(root.path(), host, deadline, &|| false, None).unwrap_err();
+        assert_eq!(
+            total_stat_err,
+            DataIssue {
+                source: Source::Processes,
+                code: IssueCode::PermissionDenied,
+                affected_count: 1,
+            }
+        );
+        drop(_guard_stat);
+        fs::remove_dir_all(root.path().join("20")).unwrap();
+
+        async_runtime::block_on(async {
+            write_stat_entry(
+                root.path(),
+                10,
+                StatFixture {
+                    pid: 10,
+                    comm: "worker",
+                    utime: 10,
+                    starttime: 100,
+                    ..Default::default()
+                },
+            );
+            let sampler = ProcessSampler::with_probe(Arc::new(RootProbe {
+                root: root.path().to_path_buf(),
+                host,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }));
+            sampler.select(true);
+
+            let t0 = Instant::now();
+            let s1 = sampler.sample(t0, 0).await.unwrap();
+            assert_eq!(
+                s1.processes.as_ref().unwrap()[0].cpu_status,
+                Status::Initializing
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            write_stat_entry(
+                root.path(),
+                10,
+                StatFixture {
+                    pid: 10,
+                    comm: "worker",
+                    utime: 20,
+                    starttime: 100,
+                    ..Default::default()
+                },
+            );
+            let s2 = sampler
+                .sample(t0 + Duration::from_secs(2), 0)
+                .await
+                .unwrap();
+            assert_eq!(s2.processes.as_ref().unwrap()[0].cpu_status, Status::Ready);
+
+            let stat_10 = root.path().join("10/stat");
+            let guard = RestorePermissions(stat_10.clone());
+            fs::set_permissions(&stat_10, Permissions::from_mode(0o000)).unwrap();
+
+            let denied = sampler
+                .sample(t0 + Duration::from_secs(4), 0)
+                .await
+                .unwrap();
+            assert_eq!(denied.status, Status::Unavailable);
+            assert_eq!(denied.processes, None);
+            assert_eq!(
+                denied.issue,
+                Some(DataIssue {
+                    source: Source::Processes,
+                    code: IssueCode::PermissionDenied,
+                    affected_count: 1,
+                })
+            );
+            {
+                let state = sampler.state.lock().await;
+                assert!(state.ticks_by_process.is_empty());
+                assert!(state.sampled_at_mono.is_none());
+            }
+
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            write_stat_entry(
+                root.path(),
+                10,
+                StatFixture {
+                    pid: 10,
+                    comm: "worker",
+                    utime: 30,
+                    starttime: 100,
+                    ..Default::default()
+                },
+            );
+            let recovered = sampler
+                .sample(t0 + Duration::from_secs(6), 0)
+                .await
+                .unwrap();
+            assert_eq!(recovered.status, Status::Ready);
+            assert_eq!(recovered.issue, None);
+            let row = &recovered.processes.as_ref().unwrap()[0];
+            assert_eq!(row.cpu_status, Status::Initializing);
+            assert_eq!(row.cpu_percent, None);
+            assert_eq!(row.cpu_issue, None);
+        });
+    }
+
+    #[test]
+    fn scan_issues_precedence_and_cpu_percent_clamp() {
+        let issues = ScanIssues::default();
+        assert!(issues.into_issue().is_none());
+
+        let mut only_read = ScanIssues::default();
+        only_read.add(IssueCode::ReadFailed, 2);
+        only_read.add(IssueCode::SourceMissing, 1);
+        assert_eq!(
+            only_read.into_issue(),
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::ReadFailed,
+                affected_count: 3,
+            })
+        );
+
+        let mut malformed_beats_read = ScanIssues::default();
+        malformed_beats_read.add(IssueCode::ReadFailed, 5);
+        malformed_beats_read.add(IssueCode::MalformedData, 2);
+        assert_eq!(
+            malformed_beats_read.into_issue(),
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::MalformedData,
+                affected_count: 2,
+            })
+        );
+
+        let mut limit_beats_malformed = ScanIssues::default();
+        limit_beats_malformed.add(IssueCode::ReadFailed, 5);
+        limit_beats_malformed.add(IssueCode::MalformedData, 4);
+        limit_beats_malformed.add(IssueCode::LimitReached, 3);
+        assert_eq!(
+            limit_beats_malformed.into_issue(),
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::LimitReached,
+                affected_count: 3,
+            })
+        );
+
+        let mut perm_beats_all = ScanIssues::default();
+        perm_beats_all.add(IssueCode::ReadFailed, 5);
+        perm_beats_all.add(IssueCode::MalformedData, 4);
+        perm_beats_all.add(IssueCode::LimitReached, 3);
+        perm_beats_all.add(IssueCode::PermissionDenied, 1);
+        assert_eq!(
+            perm_beats_all.into_issue(),
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::PermissionDenied,
+                affected_count: 1,
+            })
+        );
+
+        // > 100% capacity delta (500 ticks over 1s on 2 cores = 250%) clamps to 100.0%.
+        let host = test_host(2);
+        let make_raw = |cpu_ticks| RawProcessInventory {
+            host,
+            samples: vec![RawProcessSample {
+                key: ProcessKey {
+                    pid: 77,
+                    start_time_ticks: 50,
+                },
+                name: "burst".into(),
+                cpu_ticks,
+                memory_bytes: 4096,
+            }],
+            truncated: false,
+            issue: None,
+        };
+        let mut baseline = BaselineState::default();
+        let t0 = Instant::now();
+        baseline.record_inventory(make_raw(100), t0, "t0".into());
+        let clamped =
+            baseline.record_inventory(make_raw(600), t0 + Duration::from_secs(1), "t1".into());
+        let row = &clamped.processes.as_ref().unwrap()[0];
+        assert_eq!(row.cpu_status, Status::Ready);
+        assert_eq!(row.cpu_percent, Some(100.0));
+        assert_eq!(row.cpu_issue, None);
+    }
+
+    #[test]
+    fn exit_between_openat_pid_and_stat_and_exit_of_only_process() {
+        let root = tempfile::tempdir().unwrap();
+        let host = test_host(2);
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        write_stat_entry(
+            root.path(),
+            10,
+            StatFixture {
+                pid: 10,
+                comm: "steady",
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            20,
+            StatFixture {
+                pid: 20,
+                comm: "vanishing-stat",
+                ..Default::default()
+            },
+        );
+
+        let path_for_hook = root.path().to_path_buf();
+        let partial = scan_proc_root(
+            root.path(),
+            host,
+            deadline,
+            &|| false,
+            Some(&|pid| {
+                if pid == 20 {
+                    let _ = fs::remove_file(path_for_hook.join("20/stat"));
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(partial.samples.len(), 1);
+        assert_eq!(partial.samples[0].key.pid, 10);
+        assert_eq!(partial.issue, None);
+
+        // Exit of the ONLY process must return an empty inventory Ok, never Err.
+        fs::remove_dir_all(root.path().join("10")).unwrap();
+        fs::remove_dir_all(root.path().join("20")).unwrap();
+        write_stat_entry(
+            root.path(),
+            30,
+            StatFixture {
+                pid: 30,
+                comm: "only-proc",
+                ..Default::default()
+            },
+        );
+        let path_for_only = root.path().to_path_buf();
+        let only_exited = scan_proc_root(
+            root.path(),
+            host,
+            deadline,
+            &|| false,
+            Some(&|pid| {
+                if pid == 30 {
+                    let _ = fs::remove_dir_all(path_for_only.join("30"));
+                }
+            }),
+        )
+        .unwrap();
+        assert!(only_exited.samples.is_empty());
+        assert!(!only_exited.truncated);
+        assert_eq!(only_exited.issue, None);
+
+        let mut baseline = BaselineState::default();
+        let snap = baseline.record_inventory(only_exited, Instant::now(), "t0".into());
+        assert_eq!(snap.status, Status::Ready);
+        assert!(snap.processes.as_ref().unwrap().is_empty());
+        assert_eq!(snap.issue, None);
+    }
+
+    #[test]
+    fn max_proc_dir_entries_bounds_async_4096_truncation_and_budget_check_stride() {
+        let host = test_host(2);
+
+        // 1. > 16,384 mixed PIDs + non-PIDs -> truncated: true + LimitReached.
+        // Place valid PIDs before and after non-PIDs so FIFO, LIFO (tmpfs), and hash readdir all hit PIDs before 16,384.
+        let mixed_root = tempfile::tempdir().unwrap();
+        for pid in 1..=200 {
+            write_stat_entry(
+                mixed_root.path(),
+                pid,
+                StatFixture {
+                    pid,
+                    comm: "p",
+                    ..Default::default()
+                },
+            );
+        }
+        for idx in 0..MAX_PROC_DIR_ENTRIES {
+            fs::File::create(mixed_root.path().join(format!("nonpid_{idx}"))).unwrap();
+        }
+        for pid in 10_001..=10_200 {
+            write_stat_entry(
+                mixed_root.path(),
+                pid,
+                StatFixture {
+                    pid,
+                    comm: "p",
+                    ..Default::default()
+                },
+            );
+        }
+        let mixed = scan_proc_root(
+            mixed_root.path(),
+            host,
+            Instant::now() + Duration::from_secs(10),
+            &|| false,
+            None,
+        )
+        .unwrap();
+        assert!(mixed.truncated);
+        assert!(!mixed.samples.is_empty());
+        assert_eq!(
+            mixed.issue,
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::LimitReached,
+                affected_count: 1,
+            })
+        );
+
+        // 2. >= 16,385 non-PID entries (no valid PIDs) -> Err(LimitReached).
+        let nonpid_root = tempfile::tempdir().unwrap();
+        for idx in 0..=MAX_PROC_DIR_ENTRIES {
+            fs::File::create(nonpid_root.path().join(format!("entry_{idx}"))).unwrap();
+        }
+        let nonpid_err = scan_proc_root(
+            nonpid_root.path(),
+            host,
+            Instant::now() + Duration::from_secs(10),
+            &|| false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            nonpid_err,
+            DataIssue {
+                source: Source::Processes,
+                code: IssueCode::LimitReached,
+                affected_count: 1,
+            }
+        );
+
+        // 3. 4,096-process async ProcessSampler::sample() preserves truncated + LimitReached across scans.
+        async_runtime::block_on(async {
+            struct Truncated4096Probe {
+                host: HostConstants,
+                tick_offset: Arc<AtomicUsize>,
+            }
+            impl ProcessProbe for Truncated4096Probe {
+                fn scan(
+                    &self,
+                    _deadline: Instant,
+                    _cancelled: &dyn Fn() -> bool,
+                ) -> Result<RawProcessInventory, DataIssue> {
+                    let offset = self.tick_offset.fetch_add(1, Ordering::SeqCst) as u64 * 10;
+                    let samples = (1..=MAX_PROCESSES as u32)
+                        .map(|pid| RawProcessSample {
+                            key: ProcessKey {
+                                pid,
+                                start_time_ticks: 100,
+                            },
+                            name: "bulk".into(),
+                            cpu_ticks: 100 + offset,
+                            memory_bytes: 4096,
+                        })
+                        .collect();
+                    Ok(RawProcessInventory {
+                        host: self.host,
+                        samples,
+                        truncated: true,
+                        issue: Some(DataIssue {
+                            source: Source::Processes,
+                            code: IssueCode::LimitReached,
+                            affected_count: 5,
+                        }),
+                    })
+                }
+            }
+
+            let sampler = ProcessSampler::with_probe(Arc::new(Truncated4096Probe {
+                host,
+                tick_offset: Arc::new(AtomicUsize::new(0)),
+            }));
+            sampler.select(true);
+
+            let t0 = Instant::now();
+            let s1 = sampler.sample(t0, 0).await.unwrap();
+            assert_eq!(s1.status, Status::Ready);
+            assert!(s1.truncated);
+            assert_eq!(
+                s1.issue,
+                Some(DataIssue {
+                    source: Source::Processes,
+                    code: IssueCode::LimitReached,
+                    affected_count: 5,
+                })
+            );
+            assert_eq!(s1.processes.as_ref().unwrap().len(), MAX_PROCESSES);
+            assert_eq!(
+                s1.processes.as_ref().unwrap()[0].cpu_status,
+                Status::Initializing
+            );
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let s2 = sampler
+                .sample(t0 + Duration::from_secs(2), 0)
+                .await
+                .unwrap();
+            assert_eq!(s2.status, Status::Ready);
+            assert!(s2.truncated);
+            assert_eq!(
+                s2.issue,
+                Some(DataIssue {
+                    source: Source::Processes,
+                    code: IssueCode::LimitReached,
+                    affected_count: 5,
+                })
+            );
+            assert_eq!(s2.processes.as_ref().unwrap().len(), MAX_PROCESSES);
+            assert_eq!(s2.processes.as_ref().unwrap()[0].cpu_status, Status::Ready);
+        });
+
+        // 4. Mid-loop BUDGET_CHECK_STRIDE (64) cancelled() and deadline -> Err(ReadFailed).
+        let stride_root = tempfile::tempdir().unwrap();
+        for pid in 1..=(BUDGET_CHECK_STRIDE as u32 + 16) {
+            write_stat_entry(
+                stride_root.path(),
+                pid,
+                StatFixture {
+                    pid,
+                    comm: "stride",
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Dir enumeration stride check (entry_index == 64 triggers 3rd check_budget call).
+        let dir_checks = AtomicUsize::new(0);
+        let dir_cancel_err = scan_proc_root(
+            stride_root.path(),
+            host,
+            Instant::now() + Duration::from_secs(5),
+            &|| dir_checks.fetch_add(1, Ordering::SeqCst) >= 2,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(dir_cancel_err.code, IssueCode::ReadFailed);
+        assert_eq!(dir_checks.load(Ordering::SeqCst), 3);
+
+        // PID scan stride check via cancelled().
+        let pid_cancel = AtomicBool::new(false);
+        let visited_cancel = AtomicUsize::new(0);
+        let pid_cancel_err = scan_proc_root(
+            stride_root.path(),
+            host,
+            Instant::now() + Duration::from_secs(5),
+            &|| pid_cancel.load(Ordering::SeqCst),
+            Some(&|_| {
+                if visited_cancel.fetch_add(1, Ordering::SeqCst) + 1 == 10 {
+                    pid_cancel.store(true, Ordering::SeqCst);
+                }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(pid_cancel_err.code, IssueCode::ReadFailed);
+        assert_eq!(visited_cancel.load(Ordering::SeqCst), BUDGET_CHECK_STRIDE);
+
+        // PID scan stride check via expired deadline.
+        let visited_deadline = AtomicUsize::new(0);
+        let deadline_err = scan_proc_root(
+            stride_root.path(),
+            host,
+            Instant::now() + Duration::from_millis(15),
+            &|| false,
+            Some(&|_| {
+                if visited_deadline.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(deadline_err.code, IssueCode::ReadFailed);
+        assert_eq!(visited_deadline.load(Ordering::SeqCst), BUDGET_CHECK_STRIDE);
+    }
+
+    #[test]
+    fn symlinked_stat_comm_with_rparen_space_and_truncated_stat() {
+        let host = test_host(2);
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        let root = tempfile::tempdir().unwrap();
+        // comm containing ") " relies on rposition parsing the final ") ".
+        write_stat_entry(
+            root.path(),
+            10,
+            StatFixture {
+                pid: 10,
+                comm: "a) b",
+                utime: 12,
+                stime: 3,
+                starttime: 444,
+                rss_pages: 8,
+                ..Default::default()
+            },
+        );
+        // Symlinked stat file inside readable PID dir (O_NOFOLLOW -> ELOOP -> MalformedData).
+        fs::create_dir_all(root.path().join("20")).unwrap();
+        symlink(root.path().join("10/stat"), root.path().join("20/stat")).unwrap();
+        // Truncated < 24-field stat (23 fields: stops after vsize, missing rss_pages).
+        fs::create_dir_all(root.path().join("30")).unwrap();
+        fs::write(
+            root.path().join("30/stat"),
+            "30 (short) S 1 1 1 0 -1 4194304 0 0 0 0 1 1 0 0 20 0 1 0 100 4096\n",
+        )
+        .unwrap();
+
+        let mixed = scan_proc_root(root.path(), host, deadline, &|| false, None).unwrap();
+        assert_eq!(mixed.samples.len(), 1);
+        assert_eq!(mixed.samples[0].key.pid, 10);
+        assert_eq!(mixed.samples[0].name, "a) b");
+        assert_eq!(mixed.samples[0].cpu_ticks, 15);
+        assert_eq!(mixed.samples[0].memory_bytes, 8 * 4096);
+        assert_eq!(
+            mixed.issue,
+            Some(DataIssue {
+                source: Source::Processes,
+                code: IssueCode::MalformedData,
+                affected_count: 2,
+            })
+        );
+
+        let symlink_only = tempfile::tempdir().unwrap();
+        fs::create_dir_all(symlink_only.path().join("20")).unwrap();
+        symlink(
+            root.path().join("10/stat"),
+            symlink_only.path().join("20/stat"),
+        )
+        .unwrap();
+        let symlink_err =
+            scan_proc_root(symlink_only.path(), host, deadline, &|| false, None).unwrap_err();
+        assert_eq!(
+            symlink_err,
+            DataIssue {
+                source: Source::Processes,
+                code: IssueCode::MalformedData,
+                affected_count: 1,
+            }
+        );
+
+        let truncated_only = tempfile::tempdir().unwrap();
+        fs::create_dir_all(truncated_only.path().join("30")).unwrap();
+        fs::write(
+            truncated_only.path().join("30/stat"),
+            "30 (short) S 1 1 1 0 -1 4194304 0 0 0 0 1 1 0 0 20 0 1 0 100 4096\n",
+        )
+        .unwrap();
+        let truncated_err =
+            scan_proc_root(truncated_only.path(), host, deadline, &|| false, None).unwrap_err();
+        assert_eq!(
+            truncated_err,
+            DataIssue {
+                source: Source::Processes,
+                code: IssueCode::MalformedData,
+                affected_count: 1,
+            }
+        );
     }
 }
