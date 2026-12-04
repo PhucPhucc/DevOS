@@ -41,8 +41,11 @@ case "${1:-}" in
       sha256sum "$PKGDEST/devos-$version-1-x86_64.pkg.tar.zst"
     )
     ;;
+  intel-gpu-deb|intel-gpu-rpm|intel-gpu-arch)
+    exec bash scripts/package-intel-gpu.sh "${1#intel-gpu-}"
+    ;;
   *)
-    printf 'Usage: bun run package:linux <deb|rpm|arch>\n' >&2
+    printf 'Usage: bun run package:linux <deb|rpm|arch|intel-gpu-deb|intel-gpu-rpm|intel-gpu-arch>\n' >&2
     exit 2
     ;;
 esac

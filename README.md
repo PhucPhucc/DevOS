@@ -66,6 +66,8 @@ sudo pacman -U ./devos-0.6.0-1-x86_64.pkg.tar.zst
 
 Remove the application with `sudo apt remove dev-os`, `sudo dnf remove dev-os`, or `sudo pacman -R devos`, respectively. DevOS keeps user data under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.phucphucc.devos/`. See the [Phase 7 verification notes](docs/modules/08-integrations.md#verification) for tested distro and desktop combinations.
 
+For Intel `i915` engine load and GPU power on systems that restrict performance counters, install the optional companion with a DevOS build that includes S3.2 support. [Install, enroll, and revoke Intel GPU access](docs/modules/04-system.md#install-the-optional-intel-gpu-companion)
+
 ## Documentation
 Start with [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Database](docs/DATABASE.md), [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md). Module specifications live in `docs/modules/`.
 

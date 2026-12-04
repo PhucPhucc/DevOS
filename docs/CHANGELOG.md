@@ -1,6 +1,14 @@
 # Changelog
 ## Unreleased
+### Changed
+- Redesign the five System tabs with a persistent tab strip, compact Overview charts and traffic history, and aligned GPU readings with per-engine utilization bars. [System Monitor](modules/04-system.md#ux)
+
 ### Fixed
+- Add the optional Intel GPU helper prototype. Verify engine load and GPU power on Fedora at the existing kernel security setting and preserve permission reasons on systems without the helper. Setup and companion packaging have separate verification gates.
+- Show all GPUs together in System, using the same summary layout and each device's own readings and history.
+- System Monitoring S3.1 distinguishes Intel shared memory, unavailable GPU temperature sensors, and denied engine or power counters. Intel readings use kernel device counters when exposed to the current account.
+- Show the real Intel `i915` GT clock when available and keep unavailable utilization and memory separate from measured values.
+- Group CPU and RAM readings with their charts in System Overview. Use a single Live badge for fresh readings and show the reason and last sample time for stale readings. [System Monitor](modules/04-system.md#ux)
 - Keep the desktop window available when the XDG data parent is unwritable. Use a private temporary WebView directory in incognito mode and report the original SQLite storage failure.
 - Keep Services and Containers table statuses readable at narrow widths, separate owned services from listening ports, space out the Recent runs log controls, and align Overview projects directly under the registry count.
 - Harden Phase 6 (`v0.5.0`) Profiles and shutdown checks after review: isolate test storage subdirectories so all 236 Rust tests pass under `umask` `0000`, `0002`, and `0022`; enforce single-scroll-owner layout on `/profiles` with fixed-layout table wrapping and `.tabular` numeric/timestamp cells; stop `ProfileRunMonitor` permanently when runs settle and sync `latestRun` state; keep `Delete` and `Retry preview` available when `preview_profile` fails; validate and trim systemd user unit names in `ProfileEditor`; map systemd unit drift during profile revalidation/dispatch to `PROFILE_CHANGED`; enforce plain-text rendering (`.use_markup(false)` and `set_secondary_use_markup(false)`) on native GTK close dialogs; and expand frontend tests to cover all 8 profile IPC wrappers, all 36 `ErrorCode`s, `ProfileRunMonitor`, `ProfileEditor` validation, and `ProfilesScreen` error recovery (`108` Bun tests / `3,223` assertions).
@@ -10,6 +18,11 @@
 - Preserve the target group and POSIX access ACL in dotfile restore, and bound the time window close waits for a stalled dotfile write.
 
 ### Added
+- Build optional `devos-intel-gpu` companion candidates with locked Rust binaries and checksums. Verify lifecycle, collision and `nosuid` behavior under the package managers on Fedora, Ubuntu, Debian and Arch. [S3.2d.3 verification](modules/04-system.md#s32d3-package-manager-verification)
+- Show setup steps and a shared **Check again** action when Intel GPU counter access requires the optional companion. Verify that the installed RPM supplies engine load and power to the DevOS GPU tab on Fedora with `perf_event_paranoid=2`. [System Monitor](modules/04-system.md#s32d4-fedora-hardware-verification)
+- System Monitoring S3 adds a GPU tab with per-device utilization and memory history, device temperatures, power readings and explicit unsupported, sleeping and stale states. [System Monitor](modules/04-system.md#s3-verification)
+- System Monitoring S2 adds time-based download and upload history, an interface picker, and a table of link states, rates, kernel byte counters and aggregate membership. The Overview card pairs rates with totals and opens the Network tab from **Details**. [System Monitor](modules/04-system.md)
+- System Monitoring S1 adds Overview, CPU & Memory, Network and Storage tabs, along with Adaptive and Continuous sampling and four saved interval choices. [System Monitor](modules/04-system.md)
 - Phase 7 extends local package inventory with Debian/Ubuntu and Arch readers and selects the native source from OS identity. Package readers and UI passed fixture tests, and native reference queries matched on all four distro families. [Linux distribution adapters](modules/08-integrations.md#verification)
 - The 0.6.0 preview adds native Debian, Fedora and Arch package recipes and uses Niri workspace visibility to pause polling when the DevOS window is off-workspace. The verified package and desktop combinations are recorded in [Phase 7 verification](modules/08-integrations.md#verification).
 - Phase 6 adds saved Automation Profiles with native review, sequential approved service actions, cancellation of pending steps, and per-step results. Profiles opens with `Ctrl+7`. [Automation & Profiles](modules/07-automation.md)

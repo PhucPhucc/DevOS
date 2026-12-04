@@ -1,0 +1,16 @@
+pkgname=devos-intel-gpu
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Optional Intel GPU counter access for DevOS'
+arch=('x86_64')
+depends=('glibc' 'gcc-libs' 'shadow' 'coreutils')
+license=('LicenseRef-DevOS-Undeclared')
+options=('!strip' '!debug')
+install=devos-intel-gpu.install
+source=('intel-gpu-probe' 'intel-gpu-package')
+
+package() {
+  install -d -m 0700 "$pkgdir/usr/lib/devos-intel-gpu"
+  install -m 0600 "$srcdir/intel-gpu-probe" "$pkgdir/usr/lib/devos-intel-gpu/intel-gpu-probe"
+  install -m 0700 "$srcdir/intel-gpu-package" "$pkgdir/usr/lib/devos-intel-gpu/intel-gpu-package"
+}
