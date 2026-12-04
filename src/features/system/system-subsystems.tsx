@@ -1,13 +1,17 @@
 import { memo, type ReactNode } from 'react';
-import { ArrowDownUp, Gauge, HardDrive, Thermometer } from 'lucide-react';
+import { ArrowDown, ArrowDownUp, ArrowUp, ChevronRight, Gauge, HardDrive, Thermometer } from 'lucide-react';
 import { StatusIndicator } from '../../components/ui/status-indicator';
 import {
   formatBytes,
   formatRate,
   formatUsagePercent,
+  SampleFeedback,
+  UsageBar,
   type ResolvedSubsystem,
   type SubsystemKey,
 } from './system-display';
+import type { HistoryPoint } from './system-monitor';
+import { NetworkOverviewTrend } from './system-network';
 
 type BadgeTone = 'success' | 'warning' | 'danger' | 'neutral';
 
@@ -41,25 +45,6 @@ function sameResolved<K extends SubsystemKey>(
   );
 }
 
-function SubsystemBar({ percent }: { percent: number }) {
-  const clamped = Math.min(100, Math.max(0, percent));
-  return (
-    <svg className="subsystem-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">
-      <rect className="subsystem-bar-track" x="0" y="0" width="100" height="4" />
-      <rect className="subsystem-bar-fill" x="0" y="0" width={clamped.toFixed(1)} height="4" />
-    </svg>
-  );
-}
-
-function SubsystemSampleTime({ sampledAt }: { sampledAt?: string }) {
-  return sampledAt ? (
-    <time className="subsystem-time muted" dateTime={sampledAt}>
-      {sampledAt.slice(0, 19).replace('T', ' ')} UTC
-    </time>
-  ) : (
-    <span className="subsystem-time muted">No sample yet</span>
-  );
-}
 
 function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
   firstLabel: string,
@@ -69,7 +54,7 @@ function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
 ): {
   badgeLabel: string;
   badgeTone: BadgeTone;
-  footerMessage: string;
+  footerMessage: string | null;
   stale: boolean;
   sampledAt: string | undefined;
 } {
@@ -92,7 +77,7 @@ function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
     return {
       badgeLabel: 'Stale',
       badgeTone: 'warning',
-      footerMessage: `Stale · ${reason}`,
+      footerMessage: reason,
       stale: true,
       sampledAt,
     };
@@ -105,7 +90,7 @@ function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
     return {
       badgeLabel: 'Partial',
       badgeTone: 'warning',
-      footerMessage: `Partial · ${detail}`,
+      footerMessage: detail,
       stale: false,
       sampledAt,
     };
@@ -118,7 +103,7 @@ function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
     return {
       badgeLabel: 'Partial',
       badgeTone: 'warning',
-      footerMessage: `Partial · ${second.status}`,
+      footerMessage: second.status,
       stale: false,
       sampledAt,
     };
@@ -127,7 +112,7 @@ function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
     return {
       badgeLabel: 'Partial',
       badgeTone: 'warning',
-      footerMessage: `Partial · ${first.status}`,
+      footerMessage: first.status,
       stale: false,
       sampledAt,
     };
@@ -148,7 +133,7 @@ function combinePairFeedback<A extends SubsystemKey, B extends SubsystemKey>(
     return {
       badgeLabel: 'Live',
       badgeTone: 'success',
-      footerMessage: 'Current sample',
+      footerMessage: null,
       stale: false,
       sampledAt,
     };
@@ -187,30 +172,35 @@ function SubsystemShell({
   footerMessage,
   stale,
   sampledAt,
+  onOpenDetails,
+  detailsLabel,
   children,
 }: {
   title: string;
   icon: ReactNode;
   badgeLabel: string;
   badgeTone: BadgeTone;
-  footerMessage: string;
+  footerMessage: string | null;
   stale: boolean;
   sampledAt?: string;
+  onOpenDetails?: () => void;
+  detailsLabel?: string;
   children: ReactNode;
 }) {
   return (
     <section className="subsystem-card" aria-label={title}>
       <div className="subsystem-heading">
         <h2>{icon}{title}</h2>
-        <StatusIndicator label={badgeLabel} tone={badgeTone} />
+        <div className="subsystem-heading-actions">
+          <StatusIndicator label={badgeLabel} tone={badgeTone} />
+          {onOpenDetails && <button type="button" className="button secondary-button subsystem-details"
+            aria-label={detailsLabel} onClick={onOpenDetails}>
+            Details <ChevronRight size={14} aria-hidden="true" />
+          </button>}
+        </div>
       </div>
       <div className="subsystem-body tabular">{children}</div>
-      <div className="subsystem-footer tabular" data-stale={stale || undefined}>
-        <p role="status" className="subsystem-status" title={footerMessage}>
-          {footerMessage}
-        </p>
-        <SubsystemSampleTime sampledAt={sampledAt} />
-      </div>
+      <SampleFeedback status={footerMessage} stale={stale} sampledAt={sampledAt} />
     </section>
   );
 }
@@ -263,7 +253,7 @@ export const SwapLoadCard = memo(function SwapLoadCard({
             <span className="subsystem-value muted">{unverifiedPlaceholder(swap)}</span>
           )}
         </div>
-        {swapReading?.status === 'ready' && <SubsystemBar percent={swapPct} />}
+        {swapReading?.status === 'ready' && <UsageBar percent={swapPct} stale={swap.stale} />}
         <p className="subsystem-detail muted">
           {swapReading?.status === 'ready'
             ? `${swapPct.toFixed(1)}% used · ${formatBytes(swapReading.availableBytes)} free`
@@ -312,9 +302,11 @@ export const SwapLoadCard = memo(function SwapLoadCard({
 export const StorageDiskCard = memo(function StorageDiskCard({
   storage,
   diskIo,
+  onOpenDetails,
 }: {
   storage: ResolvedSubsystem<'storage'>;
   diskIo: ResolvedSubsystem<'diskIo'>;
+  onOpenDetails?: () => void;
 }) {
   const combined = combinePairFeedback('Storage', storage, 'Disk I/O', diskIo);
   const mounts = storage.last?.reading.mounts;
@@ -337,6 +329,8 @@ export const StorageDiskCard = memo(function StorageDiskCard({
       footerMessage={combined.footerMessage}
       stale={combined.stale}
       sampledAt={combined.sampledAt}
+      onOpenDetails={onOpenDetails}
+      detailsLabel="Open Storage details"
     >
       <div className="subsystem-block">
         {mounts && mounts.length > 0 ? (
@@ -359,7 +353,7 @@ export const StorageDiskCard = memo(function StorageDiskCard({
                       <span className="muted"> / {formatBytes(mount.totalBytes)}</span>
                     </span>
                   </div>
-                  <SubsystemBar percent={pct} />
+                  <UsageBar percent={pct} stale={storage.stale} />
                   <p className="subsystem-detail muted">
                     {pct.toFixed(1)}% used · {formatBytes(mount.availableBytes)} available
                   </p>
@@ -383,6 +377,7 @@ export const StorageDiskCard = memo(function StorageDiskCard({
       <div className="subsystem-divider" />
 
       <div className="subsystem-block">
+        {!onOpenDetails && <h3 className="subsystem-label">Disk throughput</h3>}
         <dl className="subsystem-rate-grid">
           <div>
             <dt className="muted">Disk read</dt>
@@ -401,32 +396,25 @@ export const StorageDiskCard = memo(function StorageDiskCard({
       </div>
     </SubsystemShell>
   );
-}, (prev, next) => sameResolved(prev.storage, next.storage) && sameResolved(prev.diskIo, next.diskIo));
+}, (prev, next) => prev.onOpenDetails === next.onOpenDetails
+  && sameResolved(prev.storage, next.storage) && sameResolved(prev.diskIo, next.diskIo));
 
 export const NetworkCard = memo(function NetworkCard({
   network,
+  history,
+  onOpenDetails,
 }: {
   network: ResolvedSubsystem<'network'>;
+  history?: HistoryPoint[];
+  onOpenDetails?: () => void;
 }) {
   const reading = network.last?.reading;
+  const totals = reading ?? (network.latest?.status === 'initializing' ? network.latest : null);
   const placeholder = unverifiedPlaceholder(network);
-  const footerMessage = network.stale ? `Stale · ${network.status}` : network.status;
-
-  let detail = 'Non-loopback interface throughput';
-  if (reading && reading.interfaceCount > 0) {
-    detail = `Total RX ${formatBytes(reading.totalRxBytes)} · TX ${formatBytes(reading.totalTxBytes)} · ${reading.interfaceCount} active ${reading.interfaceCount === 1 ? 'interface' : 'interfaces'}`;
-  } else if (
-    network.initializing &&
-    network.latest?.status === 'initializing' &&
-    network.latest.interfaceCount > 0
-  ) {
-    detail = `Total RX ${formatBytes(network.latest.totalRxBytes)} · TX ${formatBytes(network.latest.totalTxBytes)} · ${network.latest.interfaceCount} active ${network.latest.interfaceCount === 1 ? 'interface' : 'interfaces'}`;
-  } else if (
-    network.latest?.status === 'unavailable' ||
-    (network.latest && 'interfaceCount' in network.latest && network.latest.interfaceCount === 0)
-  ) {
-    detail = network.status;
-  }
+  const count = totals?.interfaceCount;
+  const context = count && count > 0
+    ? `${count} ${count === 1 ? 'interface' : 'interfaces'} in total`
+    : '';
 
   return (
     <SubsystemShell
@@ -434,30 +422,42 @@ export const NetworkCard = memo(function NetworkCard({
       icon={<ArrowDownUp size={15} aria-hidden="true" />}
       badgeLabel={network.badgeLabel}
       badgeTone={network.badgeTone}
-      footerMessage={footerMessage}
+      footerMessage={network.status}
       stale={network.stale}
       sampledAt={network.sampledAt}
+      onOpenDetails={onOpenDetails}
+      detailsLabel="Open Network details"
     >
-      <div className="subsystem-block">
-        <dl className="subsystem-rate-grid">
-          <div>
-            <dt className="muted">Download (RX)</dt>
+      <div className="subsystem-block network-overview">
+        <dl className="network-overview-rates">
+          <div data-direction="rx">
+            <dt><ArrowDown size={14} aria-hidden="true" />Download (RX)</dt>
             <dd className={reading ? 'subsystem-value' : 'subsystem-value muted'}>
               {reading ? formatRate(reading.rxBytesPerSec) : placeholder}
             </dd>
+            <dd className="network-overview-total muted">
+              {context && totals ? `Total ${formatBytes(totals.totalRxBytes)}` : 'Total unknown'}
+            </dd>
           </div>
-          <div>
-            <dt className="muted">Upload (TX)</dt>
+          <div data-direction="tx">
+            <dt><ArrowUp size={14} aria-hidden="true" />Upload (TX)</dt>
             <dd className={reading ? 'subsystem-value' : 'subsystem-value muted'}>
               {reading ? formatRate(reading.txBytesPerSec) : placeholder}
             </dd>
+            <dd className="network-overview-total muted">
+              {context && totals ? `Total ${formatBytes(totals.totalTxBytes)}` : 'Total unknown'}
+            </dd>
           </div>
         </dl>
-        <p className="subsystem-detail muted">{detail}</p>
+        {context && <p className="network-overview-context muted">
+            {context}{reading && ` · ${(reading.intervalMs / 1_000).toFixed(1)} s sample`}
+        </p>}
+        {history && <NetworkOverviewTrend history={history} />}
       </div>
     </SubsystemShell>
   );
-}, (prev, next) => sameResolved(prev.network, next.network));
+}, (prev, next) => prev.onOpenDetails === next.onOpenDetails && prev.history === next.history
+  && sameResolved(prev.network, next.network));
 
 export const ThermalsCard = memo(function ThermalsCard({
   thermals,
@@ -466,11 +466,9 @@ export const ThermalsCard = memo(function ThermalsCard({
 }) {
   const reading = thermals.last?.reading;
   const sensors = reading?.sensors ?? [];
-  const baseFooter =
-    reading && !thermals.stale && thermals.status === 'Current sample'
-      ? `${sensors.length} hardware ${sensors.length === 1 ? 'sensor' : 'sensors'} · Current sample`
-      : thermals.status;
-  const footerMessage = thermals.stale ? `Stale · ${thermals.status}` : baseFooter;
+  const footerMessage = thermals.status ?? (reading
+    ? `${sensors.length} hardware ${sensors.length === 1 ? 'sensor' : 'sensors'}`
+    : null);
 
   return (
     <SubsystemShell

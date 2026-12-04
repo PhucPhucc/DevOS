@@ -66,10 +66,24 @@ export type DiskIoMetric =
   | { status: 'initializing'; readBytesPerSec: null; writeBytesPerSec: null; intervalMs: null; deviceCount: number; issue: null }
   | { status: 'unavailable'; readBytesPerSec: null; writeBytesPerSec: null; intervalMs: null; deviceCount: null; issue: SystemDataIssue };
 
-export type NetworkMetric =
+export type NetworkInterface = {
+  id: string;
+  name: string;
+  linkState: 'up' | 'down' | 'lowerLayerDown' | 'dormant' | 'testing' | 'notPresent' | 'unknown';
+  includedInTotal: boolean;
+  status: 'ready' | 'initializing' | 'unavailable';
+  rxBytesPerSec: number | null;
+  txBytesPerSec: number | null;
+  totalRxBytes: number | null;
+  totalTxBytes: number | null;
+  issue: SystemIssueCode | null;
+};
+
+export type NetworkMetric = (
   | { status: 'ready'; rxBytesPerSec: number; txBytesPerSec: number; totalRxBytes: number; totalTxBytes: number; intervalMs: number; interfaceCount: number; issue: null }
   | { status: 'initializing'; rxBytesPerSec: null; txBytesPerSec: null; totalRxBytes: number; totalTxBytes: number; intervalMs: null; interfaceCount: number; issue: null }
-  | { status: 'unavailable'; rxBytesPerSec: null; txBytesPerSec: null; totalRxBytes: null; totalTxBytes: null; intervalMs: null; interfaceCount: null; issue: SystemDataIssue };
+  | { status: 'unavailable'; rxBytesPerSec: null; txBytesPerSec: null; totalRxBytes: null; totalTxBytes: null; intervalMs: null; interfaceCount: null; issue: SystemDataIssue }
+) & { interfaces: NetworkInterface[] | null };
 
 export type ThermalSensor = {
   id: string;
@@ -82,6 +96,28 @@ export type ThermalsMetric =
   | { status: 'ready'; sensors: ThermalSensor[]; issue: null }
   | { status: 'unavailable'; sensors: ThermalSensor[]; issue: SystemDataIssue };
 
+export type GpuIssue =
+  | 'unsupported' | 'sampling' | 'missingTool' | 'driverUnavailable' | 'sleeping' | 'permissionDenied'
+  | 'readFailed' | 'malformedData' | 'limitReached' | 'timeout';
+export type GpuReading = { value: number; issue: null } | { value: null; issue: GpuIssue };
+export type GpuEngine = { id: string; label: string; utilizationPercent: GpuReading };
+export type GpuDevice = {
+  id: string;
+  name: string;
+  vendor: 'amd' | 'intel' | 'nvidia' | 'other';
+  driver: string | null;
+  utilizationPercent: GpuReading;
+  memoryUsedBytes: GpuReading;
+  memoryTotalBytes: GpuReading;
+  temperatureCelsius: GpuReading;
+  powerWatts: GpuReading;
+  clockMhz?: GpuReading;
+  memoryKind?: 'shared' | 'dedicated';
+  engines?: GpuEngine[];
+  intelCounterAccess?: 'helperMissing' | 'accountNotAuthorized' | 'helperUnavailable';
+};
+export type GpuSnapshot = { sampledAt: string; devices: GpuDevice[]; issue: GpuIssue | null; truncated: boolean };
+
 export type SystemSnapshot = {
   sampledAt: string;
   cpu: Cpu;
@@ -92,6 +128,7 @@ export type SystemSnapshot = {
   diskIo: DiskIoMetric;
   network: NetworkMetric;
   thermals: ThermalsMetric;
+  gpu?: GpuSnapshot;
 };
 
 export async function getSystemSnapshot(): Promise<SystemSnapshot> {
@@ -103,4 +140,21 @@ export async function getSystemSnapshot(): Promise<SystemSnapshot> {
   } catch (error) {
     throw normalizeIpcError(error, 'DevOS could not complete the system sample.');
   }
+}
+
+export type MonitorSample = { sequence: number; snapshot: SystemSnapshot | null };
+
+export async function setSystemMonitoring(active: boolean): Promise<void> {
+  await invoke('set_system_monitoring', { active });
+}
+
+export async function setSystemGpuSelection(gpuSelected: boolean): Promise<void> {
+  await invoke('set_system_monitoring', { gpuSelected });
+}
+
+export async function readSystemMonitor(refresh: boolean, afterSequence: number | null): Promise<MonitorSample[]> {
+  if (document.visibilityState !== 'visible') {
+    throw { code: 'UNAVAILABLE', message: 'System monitoring display paused.', retryable: true } satisfies IpcError;
+  }
+  return invoke<MonitorSample[]>('read_system_monitor', { refresh, afterSequence });
 }

@@ -22,9 +22,11 @@ test('storage readiness keeps startup, denied, and unavailable states distinct',
 
 test('a save updates the shared preference only after native confirmation', async () => {
   const client = new QueryClient();
-  const original: Settings = { motionPreference: 'system', dockerEnabled: false, updatedAt: null };
-  const committed: Settings = { motionPreference: 'reduced', dockerEnabled: false, updatedAt: '2026-11-22T00:00:00.000Z' };
-  const dockerCommitted: Settings = { motionPreference: 'reduced', dockerEnabled: true, updatedAt: '2026-11-22T00:00:05.000Z' };
+  const original: Settings = {
+    motionPreference: 'system', dockerEnabled: false, monitoringMode: 'adaptive', monitoringIntervalMs: 2_000, updatedAt: null,
+  };
+  const committed: Settings = { ...original, motionPreference: 'reduced', updatedAt: '2026-11-22T00:00:00.000Z' };
+  const dockerCommitted: Settings = { ...committed, dockerEnabled: true, updatedAt: '2026-11-22T00:00:05.000Z' };
   client.setQueryData(settingsKey, original);
   client.setQueryData(['containers', 'inventory'], { stale: true });
   const denied = new Error('Save failed');

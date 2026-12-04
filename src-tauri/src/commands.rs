@@ -5,6 +5,7 @@ mod dotfiles;
 mod linux;
 mod listeners;
 mod services;
+mod system_monitor;
 mod workspace;
 
 use std::{borrow::Cow, io::ErrorKind};
@@ -18,9 +19,10 @@ use tauri::{
 use crate::{
     containers::Containers,
     linux::niri_visibility::NiriVisibility,
-    metrics::{Metrics, SampleError, SystemSnapshot},
+    metrics::{Metrics, SampleError, SystemSnapshot, session::SystemMonitorSession},
     repositories::settings::{
-        MotionPreference, Settings, SettingsError, SettingsPatch, SettingsRepository,
+        MonitoringInterval, MonitoringMode, MotionPreference, Settings, SettingsError,
+        SettingsPatch, SettingsRepository,
     },
     webview::MAIN_WEBVIEW,
 };
@@ -128,6 +130,8 @@ struct CapabilityDto {
 struct SettingsDto {
     motion_preference: MotionPreference,
     docker_enabled: bool,
+    monitoring_mode: MonitoringMode,
+    monitoring_interval_ms: MonitoringInterval,
     updated_at: Option<String>,
 }
 
@@ -136,6 +140,8 @@ impl From<Settings> for SettingsDto {
         Self {
             motion_preference: settings.motion_preference,
             docker_enabled: settings.docker_enabled,
+            monitoring_mode: settings.monitoring_mode,
+            monitoring_interval_ms: settings.monitoring_interval_ms,
             updated_at: settings.updated_at,
         }
     }
@@ -156,6 +162,8 @@ struct VisibilityRequest {
 struct UpdateRequest {
     motion_preference: Option<MotionPreference>,
     docker_enabled: Option<bool>,
+    monitoring_mode: Option<MonitoringMode>,
+    monitoring_interval_ms: Option<MonitoringInterval>,
 }
 
 pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
@@ -163,6 +171,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         .manage(std::sync::Arc::new(ProfileRunner::new()))
         .manage(workspace::ProjectDialogs::default())
         .manage(Metrics::default())
+        .manage(std::sync::Arc::new(SystemMonitorSession::default()))
         .manage(std::sync::Arc::new(NiriVisibility::default()))
         .manage(crate::listeners::Listeners::default())
         .manage(Containers::default())
@@ -185,6 +194,8 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             editor::open_editor_and_remember,
             editor::open_saved_editor,
             get_system_snapshot,
+            system_monitor::set_system_monitoring,
+            system_monitor::read_system_monitor,
             watch_window_visibility,
             listeners::list_listeners,
             listeners::get_listener_counts,
@@ -335,7 +346,11 @@ async fn update_settings<R: Runtime>(
     request: Request<'_>,
 ) -> Result<SettingsDto, IpcError> {
     let patch = validate_settings_request::<UpdateRequest, _>(&webview, request)?;
-    if patch.motion_preference.is_none() && patch.docker_enabled.is_none() {
+    if patch.motion_preference.is_none()
+        && patch.docker_enabled.is_none()
+        && patch.monitoring_mode.is_none()
+        && patch.monitoring_interval_ms.is_none()
+    {
         return Err(IpcError::new(
             ErrorCode::InvalidInput,
             "The settings request is invalid.",
@@ -348,9 +363,16 @@ async fn update_settings<R: Runtime>(
         .update(SettingsPatch {
             motion_preference: patch.motion_preference,
             docker_enabled: patch.docker_enabled,
+            monitoring_mode: patch.monitoring_mode,
+            monitoring_interval_ms: patch.monitoring_interval_ms,
         })
         .await
         .map_err(|error| operation_error(&error))?;
+    if patch.monitoring_mode.is_some() && updated.monitoring_mode == MonitoringMode::Adaptive {
+        webview
+            .state::<std::sync::Arc<SystemMonitorSession>>()
+            .stop(&webview.state::<Metrics>());
+    }
     if !updated.docker_enabled
         && let Some(containers) = webview.try_state::<Containers>()
     {

@@ -47,6 +47,8 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-open-editor-and-remember',
     'allow-open-saved-editor',
     'allow-get-system-snapshot',
+    'allow-set-system-monitoring',
+    'allow-read-system-monitor',
     'allow-watch-window-visibility',
     'allow-list-listeners',
     'allow-get-listener-counts',

@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use super::{
     DataIssue, IssueCode, Source, Status,
-    procfs::{MAX_SAFE_INTEGER, checked_text, parse_u64, source_error},
+    procfs::{checked_text, parse_u64, source_error},
 };
 
 const DISKSTATS_LIMIT: usize = 64 * 1_024;
@@ -63,12 +63,33 @@ pub(super) struct NetIfaceCounters {
     pub(super) tx_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct NetworkSample {
-    pub(super) interfaces: BTreeMap<String, NetIfaceCounters>,
-    pub(super) total_rx_bytes: u64,
-    pub(super) total_tx_bytes: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum NetLink {
+    Up,
+    Down,
+    LowerLayerDown,
+    Dormant,
+    Testing,
+    NotPresent,
+    Unknown,
 }
+
+impl NetLink {
+    pub(super) fn active(self) -> bool {
+        matches!(self, Self::Up | Self::Unknown)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NetInterface {
+    pub(super) inode: u64,
+    pub(super) link: NetLink,
+    pub(super) included_in_total: bool,
+    pub(super) counters: NetIfaceCounters,
+}
+
+pub(super) type NetworkSample = BTreeMap<String, NetInterface>;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -249,7 +270,10 @@ fn read_net_leaf_attr(dir_fd: impl AsFd, attr_name: &str) -> Result<Option<Strin
     checked_text(&bytes, ATTR_BYTES_LIMIT).map(|s| Some(s.to_owned()))
 }
 
-fn inspect_active_net_iface(sys_net_fd: impl AsFd, name: &str) -> Result<Option<bool>, IssueCode> {
+fn inspect_net_iface(
+    sys_net_fd: impl AsFd,
+    name: &str,
+) -> Result<Option<(u64, NetLink, bool)>, IssueCode> {
     let iface_fd = match openat(sys_net_fd, name, SYSFS_DIR_FLAGS, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT | Errno::NODEV) => return Ok(None),
@@ -259,21 +283,34 @@ fn inspect_active_net_iface(sys_net_fd: impl AsFd, name: &str) -> Result<Option<
         return Ok(None);
     };
     let flags = parse_net_flags(&raw_flags)?;
-    if (flags & IFF_UP) == 0 {
+    if (flags & libc::IFF_LOOPBACK as u64) != 0 {
         return Ok(None);
     }
     let Some(operstate) = read_net_leaf_attr(&iface_fd, "operstate")? else {
         return Ok(None);
     };
-    if !matches!(operstate.trim(), "up" | "unknown") {
-        return Ok(None);
-    }
-    let hw_backed = match openat(&iface_fd, "device", SYSFS_DIR_FLAGS, Mode::empty()) {
-        Ok(_) => true,
-        Err(Errno::NOENT | Errno::NODEV | Errno::NOTDIR) => false,
-        Err(err) => return Err(sysfs_errno(err)),
+    let link = if (flags & IFF_UP) == 0 {
+        NetLink::Down
+    } else {
+        match operstate.trim() {
+            "up" => NetLink::Up,
+            "down" => NetLink::Down,
+            "lowerlayerdown" => NetLink::LowerLayerDown,
+            "dormant" => NetLink::Dormant,
+            "testing" => NetLink::Testing,
+            "notpresent" => NetLink::NotPresent,
+            "unknown" => NetLink::Unknown,
+            _ => return Err(IssueCode::MalformedData),
+        }
     };
-    Ok(Some(hw_backed))
+    let inode = fstat(&iface_fd).map_err(sysfs_errno)?.st_ino;
+    let hardware_active = link.active()
+        && match openat(&iface_fd, "device", SYSFS_DIR_FLAGS, Mode::empty()) {
+            Ok(_) => true,
+            Err(Errno::NOENT | Errno::NODEV | Errno::NOTDIR) => false,
+            Err(err) => return Err(sysfs_errno(err)),
+        };
+    Ok(Some((inode, link, hardware_active)))
 }
 
 pub(super) fn read_network(proc_root: &Path, sys_root: &Path) -> Result<NetworkSample, IssueCode> {
@@ -301,7 +338,7 @@ pub(super) fn read_network(proc_root: &Path, sys_root: &Path) -> Result<NetworkS
     }
     let sys_net_fd = open(&sys_net, SYSFS_DIR_FLAGS, Mode::empty()).map_err(sysfs_errno)?;
 
-    let mut parsed = Vec::new();
+    let mut interfaces = BTreeMap::new();
     let mut seen_non_loopback = 0usize;
     let mut any_hardware_backed = false;
 
@@ -334,67 +371,41 @@ pub(super) fn read_network(proc_root: &Path, sys_root: &Path) -> Result<NetworkS
         if seen_non_loopback > MAX_NET_INTERFACES {
             return Err(IssueCode::LimitReached);
         }
-        if EXCLUDED_VIRTUAL_NET_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        if name.len() >= libc::IFNAMSIZ
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_@+".contains(&byte))
+            || EXCLUDED_VIRTUAL_NET_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
         {
             continue;
         }
 
-        let Some(hw_backed) = inspect_active_net_iface(&sys_net_fd, name)? else {
+        let Some((inode, link, hardware_active)) = inspect_net_iface(&sys_net_fd, name)? else {
             continue;
         };
-        if hw_backed {
-            any_hardware_backed = true;
-        }
-        parsed.push((
+        any_hardware_backed |= hardware_active;
+        interfaces.insert(
             name.to_owned(),
-            hw_backed,
-            NetIfaceCounters {
-                rx_bytes: stats[0],
-                tx_bytes: stats[8],
+            NetInterface {
+                inode,
+                link,
+                included_in_total: hardware_active,
+                counters: NetIfaceCounters {
+                    rx_bytes: stats[0],
+                    tx_bytes: stats[8],
+                },
             },
-        ));
+        );
     }
 
-    let mut interfaces = BTreeMap::new();
-    let mut total_rx: u128 = 0;
-    let mut total_tx: u128 = 0;
-
-    for (name, hw_backed, counters) in parsed {
-        let include = if any_hardware_backed {
-            hw_backed
-        } else {
-            !EXCLUDED_VIRTUAL_NET_PREFIXES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-        };
-        if !include {
-            continue;
+    if !any_hardware_backed {
+        for interface in interfaces.values_mut() {
+            interface.included_in_total = interface.link.active();
         }
-        total_rx += u128::from(counters.rx_bytes);
-        total_tx += u128::from(counters.tx_bytes);
-        interfaces.insert(name, counters);
     }
-
-    if interfaces.is_empty() {
-        return Err(IssueCode::SourceMissing);
-    }
-
-    let total_rx_bytes = u64::try_from(total_rx)
-        .ok()
-        .filter(|&b| b <= MAX_SAFE_INTEGER)
-        .ok_or(IssueCode::MalformedData)?;
-    let total_tx_bytes = u64::try_from(total_tx)
-        .ok()
-        .filter(|&b| b <= MAX_SAFE_INTEGER)
-        .ok_or(IssueCode::MalformedData)?;
-
-    Ok(NetworkSample {
-        interfaces,
-        total_rx_bytes,
-        total_tx_bytes,
-    })
+    Ok(interfaces)
 }
 
 struct SelectedChipSensor {

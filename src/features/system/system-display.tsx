@@ -68,6 +68,17 @@ export function formatUsagePercent(usedBytes: number, totalBytes: number): numbe
   return Math.min(100, Math.max(0, (100 * usedBytes) / totalBytes));
 }
 
+export function UsageBar({ percent, stale = false }: { percent: number; stale?: boolean }) {
+  const clamped = Math.min(100, Math.max(0, percent));
+  return (
+    <svg className="subsystem-bar" viewBox="0 0 100 4" preserveAspectRatio="none"
+      aria-hidden="true" data-stale={stale || undefined}>
+      <rect className="subsystem-bar-track" width="100" height="4" />
+      <rect className="subsystem-bar-fill" width={clamped.toFixed(1)} height="4" />
+    </svg>
+  );
+}
+
 export type SubsystemKey = 'swap' | 'loadAverage' | 'storage' | 'diskIo' | 'network' | 'thermals';
 
 export type ResolvedSubsystem<K extends SubsystemKey> = {
@@ -77,7 +88,7 @@ export type ResolvedSubsystem<K extends SubsystemKey> = {
   stale: boolean;
   initializing: boolean;
   partialReason: string | null;
-  status: string;
+  status: string | null;
   badgeLabel: 'Live' | 'Stale' | 'Partial' | 'Sampling' | 'Unavailable' | 'Paused';
   badgeTone: 'success' | 'warning' | 'danger' | 'neutral';
 };
@@ -115,20 +126,20 @@ export function resolveSubsystem<K extends SubsystemKey>(
       ? formatSubsystemIssue(key, latest.issue.code, true)
       : null;
 
-  let status = 'Current sample';
+  let status: string | null = null;
   if (!data.active) {
     status = 'Paused';
   } else if (data.failure) {
     status = data.failure.message;
   } else if (partialReason) {
-    status = `Partial · ${partialReason}`;
+    status = partialReason;
   } else if (latest && latest.issue) {
     status = formatSubsystemIssue(key, latest.issue.code);
   } else if (zeroActiveNetwork) {
     status = 'No active non-loopback network interfaces.';
   } else if (initializing) {
     status = initializingStatus[key] ?? 'Collecting baseline';
-  } else if (data.awaitingFresh || !latest || aged) {
+  } else if (data.awaitingFresh || !latest || stale) {
     status = 'Waiting for a fresh sample';
   }
 
@@ -187,25 +198,51 @@ export function metricFeedback(data: MonitorData, metric: 'cpu' | 'memory') {
     !data.active || data.awaitingFresh || data.failure || latest?.status !== 'ready' || aged
   ));
 
-  let status = 'Current sample';
+  let status: string | null = null;
   if (!data.active) status = 'Paused';
   else if (data.failure) status = data.failure.message;
   else if (latest?.issue) status = issueText[latest.issue.code];
   else if (metric === 'cpu' && latest?.status === 'initializing') status = 'Sampling CPU';
-  else if (data.awaitingFresh || !latest || aged) status = 'Waiting for a fresh sample';
+  else if (data.awaitingFresh || !latest || !last || aged) status = 'Waiting for a fresh sample';
 
-  return { status, stale, sampledAt };
+  const unavailable = Boolean(data.failure || latest?.status === 'unavailable');
+  const badgeLabel = stale ? 'Stale' : !data.active ? 'Paused'
+    : unavailable ? 'Unavailable' : status ? 'Sampling' : 'Live';
+  const badgeTone = stale ? 'warning' : badgeLabel === 'Live' ? 'success' : 'neutral';
+  return { status, stale, sampledAt, badgeLabel, badgeTone } as const;
+}
+
+export function SampleFeedback({ status, stale, sampledAt }: {
+  status: string | null;
+  stale: boolean;
+  sampledAt?: string;
+}) {
+  return (
+    <div className="system-sample-feedback tabular" data-stale={stale || undefined}>
+      <p role="status" className="system-sample-status">{status}</p>
+      {stale && sampledAt && (
+        <time className="system-sample-time muted" dateTime={sampledAt} title={sampledAt}>
+          Last sample {sampledAt.slice(11, 19)} UTC
+        </time>
+      )}
+    </div>
+  );
 }
 
 export const HistoryChart = memo(function HistoryChart({
-  history, field, label, compact = false,
+  history, field, label, compact = false, timeAxis = false,
 }: {
   history: HistoryPoint[];
   field: 'cpuPercent' | 'memoryPercent';
   label: string;
   compact?: boolean;
+  timeAxis?: boolean;
 }) {
   let connected = false;
+  let previousTime = Number.NEGATIVE_INFINITY;
+  const times = timeAxis ? history.flatMap(({ sampledAt }) => sampledAt ? [Date.parse(sampledAt)] : []).filter(Number.isFinite) : [];
+  const start = times.length ? Math.min(...times) : 0;
+  const span = times.length ? Math.max(1, Math.max(...times) - start) : 1;
   const points: { x: number; y: number; startsSegment: boolean }[] = [];
   for (const [index, point] of history.entries()) {
     const percent = point[field];
@@ -213,11 +250,17 @@ export const HistoryChart = memo(function HistoryChart({
       connected = false;
       continue;
     }
+    const time = point.sampledAt ? Date.parse(point.sampledAt) : NaN;
+    if (timeAxis && !Number.isFinite(time)) {
+      connected = false;
+      continue;
+    }
     points.push({
-      x: 60 - history.length + index,
+      x: timeAxis ? 60 * (time - start) / span : 60 - history.length + index,
       y: 23 - percent * 0.22,
-      startsSegment: !connected || point.gapBefore,
+      startsSegment: !connected || point.gapBefore || (timeAxis && time <= previousTime),
     });
+    previousTime = time;
     connected = true;
   }
   let line = '';

@@ -3,7 +3,7 @@ import { ToolbarSlot } from '../../app/toolbar-context';
 import { ErrorState } from '../../components/ui/error-state';
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { StorageStatus } from '../../components/ui/storage-status';
-import type { MotionPreference, Settings } from '../../ipc/settings';
+import { monitoringIntervals, type MonitoringInterval, type MonitoringMode, type MotionPreference, type Settings } from '../../ipc/settings';
 import { storageFeedback, useSettingsStorage } from './settings-storage';
 
 const preferences = { system: 'System', reduced: 'Reduced' } satisfies Record<MotionPreference, string>;
@@ -43,6 +43,12 @@ export function SettingsPage() {
             ? <ErrorState message={settings.error.message} />
             : <p className="muted">{ready ? 'Loading Docker integration preference…' : 'Integration preferences require settings storage.'}</p>}
         </section>
+        <section className="preference-section" aria-labelledby="monitoring-heading">
+          <h2 id="monitoring-heading">Monitoring</h2>
+          {ready && settings.data ? <MonitoringForm confirmed={settings.data} /> : settings.error
+            ? <ErrorState message={settings.error.message} />
+            : <p className="muted">{ready ? 'Loading monitoring preferences…' : 'Monitoring preferences require settings storage.'}</p>}
+        </section>
         <section className="preference-section" aria-labelledby="storage-heading">
           <h2 id="storage-heading">Storage</h2>
           <StorageStatus feedback={storage} />
@@ -55,6 +61,70 @@ export function SettingsPage() {
         </section>
       </div>
     </>
+  );
+}
+
+function MonitoringForm({ confirmed }: { confirmed: Settings }) {
+  const { save } = useSettingsStorage();
+  const [mode, setMode] = useState<MonitoringMode | null>(null);
+  const [interval, setInterval] = useState<MonitoringInterval | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const selectedMode = mode ?? confirmed.monitoringMode;
+  const selectedInterval = interval ?? confirmed.monitoringIntervalMs;
+  const changed = selectedMode !== confirmed.monitoringMode || selectedInterval !== confirmed.monitoringIntervalMs;
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!changed || save.isPending) return;
+    setSaved(false);
+    setError(null);
+    save.mutate({ monitoringMode: selectedMode, monitoringIntervalMs: selectedInterval }, {
+      onSuccess: () => setSaved(true),
+      onError: (failure) => setError(failure.message),
+      onSettled: () => { setMode(null); setInterval(null); },
+    });
+  }
+
+  return (
+    <form className="motion-preference" onSubmit={submit}>
+      <fieldset className="monitoring-options" disabled={save.isPending}>
+        <legend>System and Overview</legend>
+        <label>Sampling mode
+          <select className="button secondary-button" value={selectedMode} aria-describedby="monitoring-mode-help"
+            onChange={(event) => {
+              setError(null);
+              setSaved(false);
+              setMode(event.currentTarget.value === 'continuous' ? 'continuous' : 'adaptive');
+            }}>
+            <option value="adaptive">Adaptive</option>
+            <option value="continuous">Continuous</option>
+          </select>
+        </label>
+        <label>Sample interval
+          <select className="button secondary-button" value={selectedInterval}
+            onChange={(event) => {
+              const next = Number(event.currentTarget.value);
+              const selected = monitoringIntervals.find((ms) => ms === next);
+              if (selected) {
+                setError(null);
+                setSaved(false);
+                setInterval(selected);
+              }
+            }}>
+            {monitoringIntervals.map((ms) => <option key={ms} value={ms}>{ms / 1_000} s</option>)}
+          </select>
+        </label>
+      </fieldset>
+      <p className="muted" id="monitoring-mode-help">{selectedMode === 'continuous'
+        ? 'Keeps sampling while System or Overview is open, even when the window is unfocused or hidden.'
+        : 'Slows to at least 5 s when unfocused and pauses when hidden.'}</p>
+      <div className="motion-save">
+        <button type="submit" className="button primary-button" disabled={!changed || save.isPending}>Save monitoring</button>
+        {saved && <span role="status">Monitoring preferences saved.</span>}
+      </div>
+      {error && <ErrorState message={error} />}
+    </form>
   );
 }
 

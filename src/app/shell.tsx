@@ -115,7 +115,7 @@ function ShellLayout() {
           </ToolbarProvider>
         </div>
       </div>
-      <StatusBar polling={path === '/services' || monitorRequested || (path === '/containers' && Boolean(settings.data?.dockerEnabled))} attention={attention} />
+      <StatusBar polling={path === '/services' || (path === '/containers' && Boolean(settings.data?.dockerEnabled))} attention={attention} system={monitorRequested} />
     </div>
   );
 }

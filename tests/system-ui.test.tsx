@@ -3,6 +3,10 @@ import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { observeWindowAttention } from '../src/app/window-attention';
 import { resolveSubsystem } from '../src/features/system/system-display';
+import { GpuPanel, hasIntelSetupIssue } from '../src/features/system/system-gpu';
+import { intelCompanionFamily } from '../src/features/system/system-gpu-setup';
+import { emptyGpu, recordGpu } from '../src/features/system/gpu-readings';
+import { NetworkPanel } from '../src/features/system/system-network';
 import { SystemScreen } from '../src/features/system/system-page';
 import {
   emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
@@ -10,7 +14,8 @@ import {
 import {
   NetworkCard, StorageDiskCard, SwapLoadCard, ThermalsCard,
 } from '../src/features/system/system-subsystems';
-import type { SystemSnapshot } from '../src/ipc/system';
+import type { GpuDevice, SystemSnapshot } from '../src/ipc/system';
+import { monitoringIntervals } from '../src/ipc/settings';
 
 const memory: SystemSnapshot['memory'] = {
   status: 'ready', usedBytes: 2 ** 30, totalBytes: 2 ** 31, availableBytes: 2 ** 30, issue: null,
@@ -30,13 +35,175 @@ const baseSubsystems: Omit<SystemSnapshot, 'sampledAt' | 'cpu' | 'memory'> = {
   loadAverage: { status: 'ready', one: 0.2, five: 0.2, fifteen: 0.2, logicalCores: 4, issue: null },
   storage: { status: 'unavailable', mounts: [], issue: { source: 'storage', code: 'SOURCE_MISSING', affectedCount: 0 } },
   diskIo: { status: 'unavailable', readBytesPerSec: null, writeBytesPerSec: null, intervalMs: null, deviceCount: null, issue: { source: 'diskIo', code: 'SOURCE_MISSING', affectedCount: 0 } },
-  network: { status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null, intervalMs: null, interfaceCount: null, issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  network: { status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null, intervalMs: null, interfaceCount: null, interfaces: null, issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 } },
   thermals: { status: 'unavailable', sensors: [], issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 } },
 };
 function makeSnap(sampledAt: string, c: SystemSnapshot['cpu'], m: SystemSnapshot['memory']): SystemSnapshot {
   return { sampledAt, cpu: c, memory: m, ...baseSubsystems };
 }
 const start = Date.parse('2026-11-23T00:00:00Z');
+
+const gpuDevice: GpuDevice = {
+  id: '0000:01:00.0', name: 'NVIDIA GPU', vendor: 'nvidia', driver: 'nvidia',
+  utilizationPercent: { value: 0, issue: null },
+  memoryUsedBytes: { value: 512 * 1024 * 1024, issue: null },
+  memoryTotalBytes: { value: 4 * 1024 ** 3, issue: null },
+  temperatureCelsius: { value: null, issue: 'unsupported' },
+  powerWatts: { value: null, issue: 'permissionDenied' },
+};
+
+const intelSetupDevice: GpuDevice = {
+  ...gpuDevice, id: '0000:00:02.0', name: 'Intel GPU', vendor: 'intel', driver: 'i915',
+  utilizationPercent: { value: null, issue: 'unsupported' },
+  memoryKind: 'shared', memoryUsedBytes: { value: null, issue: 'unsupported' },
+  memoryTotalBytes: { value: null, issue: 'unsupported' },
+  powerWatts: { value: null, issue: 'permissionDenied' },
+  intelCounterAccess: 'helperMissing',
+};
+
+test('the Intel setup explanation follows the current helper issue and keeps numerical reasons', () => {
+  const reasons = [
+    ['helperMissing', 'The optional Intel GPU helper is missing.'],
+    ['accountNotAuthorized', 'This Linux account is outside the Intel GPU helper group.'],
+    ['helperUnavailable', 'DevOS could not use the Intel GPU helper.'],
+  ] as const;
+  for (const [intelCounterAccess, explanation] of reasons) {
+    const gpu = recordGpu(emptyGpu, {
+      sampledAt: new Date(start).toISOString(), devices: [{ ...intelSetupDevice, intelCounterAccess }, gpuDevice],
+      issue: null, truncated: false,
+    }, true, 60);
+    const data = { ...emptyMonitor, active: true, now: start, gpu };
+    const markup = renderToStaticMarkup(<GpuPanel data={data} />);
+    expect(hasIntelSetupIssue(data)).toBe(true);
+    expect(markup).toContain(explanation);
+    expect(markup).toContain('>Setup guide</button>');
+    expect(markup).toContain('aria-expanded="false"');
+    expect(markup).toContain('Permission denied');
+    expect(markup).not.toContain('Get the optional');
+
+    const stale = { ...data, now: start + 12_001 };
+    expect(hasIntelSetupIssue(stale)).toBe(false);
+    expect(renderToStaticMarkup(<GpuPanel data={stale} />)).not.toContain('Setup guide');
+  }
+});
+
+test('sleeping or unsupported Intel readings and a new baseline do not show setup guidance', () => {
+  const readings = [
+    { ...intelSetupDevice, utilizationPercent: { value: null, issue: 'sleeping' } },
+    { ...intelSetupDevice, intelCounterAccess: undefined, powerWatts: { value: null, issue: 'unsupported' } },
+    { ...intelSetupDevice, intelCounterAccess: undefined, powerWatts: { value: null, issue: 'sampling' } },
+  ] as const satisfies readonly GpuDevice[];
+  for (const [index, device] of readings.entries()) {
+    const gpu = recordGpu(emptyGpu, {
+      sampledAt: new Date(start).toISOString(), devices: [device], issue: null, truncated: false,
+    }, true, 60);
+    const data = { ...emptyMonitor, active: true, now: start, gpu };
+    const markup = renderToStaticMarkup(<GpuPanel data={data} />);
+    expect(hasIntelSetupIssue(data)).toBe(false);
+    expect(markup).not.toContain('Setup guide');
+    expect(markup).toContain(['Sleeping', 'Unsupported', 'Collecting baseline…'][index]!);
+  }
+});
+
+test('the Intel helper guide recognizes supported distro IDs and leaves unknown IDs to manual choice', () => {
+  expect(intelCompanionFamily('fedora')).toBe('fedora');
+  expect(intelCompanionFamily('ubuntu')).toBe('debian');
+  expect(intelCompanionFamily('debian')).toBe('debian');
+  expect(intelCompanionFamily('arch')).toBe('arch');
+  expect(intelCompanionFamily('unknown-derivative')).toBeUndefined();
+  expect(intelCompanionFamily(null)).toBeUndefined();
+});
+
+test('Intel clock is a live measurement independent of GPU utilization and memory coverage', () => {
+  const unavailable = { value: null, issue: 'unsupported' } as const;
+  const intel: GpuDevice = {
+    id: '0000:00:02.0', name: 'Intel GPU', vendor: 'intel', driver: 'i915',
+    clockMhz: { value: 1450, issue: null },
+    memoryKind: 'shared',
+    utilizationPercent: unavailable, memoryUsedBytes: unavailable, memoryTotalBytes: unavailable,
+    temperatureCelsius: unavailable, powerWatts: unavailable,
+    engines: [
+      { id: 'rcs0', label: 'Render 0', utilizationPercent: { value: 18.5, issue: null } },
+      { id: 'vcs0', label: 'Video 0', utilizationPercent: { value: null, issue: 'permissionDenied' } },
+    ],
+  };
+  const gpu = recordGpu(emptyGpu, {
+    sampledAt: new Date(start).toISOString(), devices: [intel], issue: null, truncated: false,
+  }, true, 60);
+  const markup = renderToStaticMarkup(<GpuPanel data={{ ...emptyMonitor, active: true, now: start, gpu }} />);
+  expect(markup).toContain('1450 MHz');
+  expect(markup).toContain('>Live<');
+  expect(markup).toContain('Shared system memory');
+  expect(markup).toContain('No GPU sensor');
+  expect(markup).toContain('Render 0');
+  expect(markup).toContain('18.5%');
+  expect(markup).toContain('Permission denied');
+  expect(markup).not.toContain('GPU utilization history');
+  expect(markup).not.toContain('0.0%');
+});
+
+test('the GPU tab shows both devices at once and charts each device using its own samples', () => {
+  const unknown = { value: null, issue: 'unsupported' } as const;
+  const intel: GpuDevice = {
+    ...gpuDevice, id: '0000:00:02.0', name: 'Intel GPU', vendor: 'intel', driver: 'i915',
+    memoryKind: 'shared', memoryUsedBytes: unknown, memoryTotalBytes: unknown,
+    utilizationPercent: unknown, clockMhz: { value: 1450, issue: null },
+    engines: [{ id: 'rcs0', label: 'Render 0', utilizationPercent: { value: 18.5, issue: null } }],
+  };
+  const gpu = recordGpu(emptyGpu, {
+    sampledAt: new Date(start).toISOString(), devices: [intel, gpuDevice], issue: null, truncated: false,
+  }, true, 60);
+  const markup = renderToStaticMarkup(<GpuPanel data={{ ...emptyMonitor, active: true, now: start, gpu }} />);
+  const [, intelCard, nvidiaCard] = markup.split('<section class="panel gpu-panel"');
+  expect(intelCard).toContain('Intel GPU');
+  expect(intelCard).toContain('Render 0');
+  expect(intelCard).toContain('class="subsystem-bar-fill" width="18.5"');
+  expect(intelCard).toContain('Shared system memory');
+  expect(intelCard).not.toContain('GPU memory usage history');
+  expect(nvidiaCard).toContain('NVIDIA GPU');
+  expect(nvidiaCard).toContain('0.0%');
+  expect(nvidiaCard).toContain('GPU utilization for NVIDIA GPU');
+  expect(nvidiaCard).toContain('GPU memory usage history');
+  expect(nvidiaCard).not.toContain('Render 0');
+  expect(nvidiaCard).not.toContain('gpu-engine-list');
+  expect(markup).not.toContain('<select');
+});
+
+test('GPU engine bars distinguish zero, denied access and a stale measurement', () => {
+  const sampledAt = new Date(start).toISOString();
+  const intel: GpuDevice = {
+    ...gpuDevice, vendor: 'intel', driver: 'i915',
+    engines: [
+      { id: 'render', label: 'Render 0', utilizationPercent: { value: 12, issue: null } },
+      { id: 'copy', label: 'Copy 0', utilizationPercent: { value: 0, issue: null } },
+      { id: 'video', label: 'Video 0', utilizationPercent: { value: null, issue: 'permissionDenied' } },
+    ],
+  };
+  const gpu = recordGpu(emptyGpu, { sampledAt, devices: [intel], issue: null, truncated: false }, true, 60);
+  const data = { ...emptyMonitor, active: true, now: start, gpu };
+  const current = renderToStaticMarkup(<GpuPanel data={data} />);
+  expect(current).toContain('class="subsystem-bar-fill" width="0.0"');
+  expect(current).toContain('<dt>Video 0</dt><dd class="gpu-value-note muted">Permission denied</dd>');
+  const stale = renderToStaticMarkup(<GpuPanel data={{ ...data, active: false }} />);
+  expect(stale).toContain('aria-hidden="true" data-stale="true"');
+  expect(stale).toContain(`dateTime="${sampledAt}"`);
+});
+
+function networkSnap(at: number, rx: number): SystemSnapshot {
+  return {
+    ...makeSnap(new Date(at).toISOString(), cpu, memory),
+    network: {
+      status: 'ready', rxBytesPerSec: rx, txBytesPerSec: 2048, totalRxBytes: 4096, totalTxBytes: 8192,
+      interfaceCount: 1, intervalMs: 2000, issue: null,
+      interfaces: [
+        { id: 'eth0:1', name: 'eth0', linkState: 'up', includedInTotal: true,
+          status: 'ready', rxBytesPerSec: rx, txBytesPerSec: 2048, totalRxBytes: 4096, totalTxBytes: 8192, issue: null },
+        { id: 'tun0:2', name: 'tun0', linkState: 'unknown', includedInTotal: false,
+          status: 'initializing', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: 32, totalTxBytes: 64, issue: null },
+      ],
+    },
+  };
+}
 
 function timer() {
   let elapsed = 0;
@@ -59,6 +226,50 @@ function timer() {
     pending: () => tasks.size,
   };
 }
+
+test('Network shows measured zero, per-interface baseline and stale inventory with its original time', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  let snapshot = networkSnap(start, 0);
+  const monitor = new SystemMonitor(client, async () => snapshot, time);
+  const read = () => client.getQueryData<MonitorData>(systemMonitorKey)!;
+  monitor.setAttention('focused');
+  await monitor.refresh();
+  const render = () => renderToStaticMarkup(<NetworkPanel data={read()} />);
+  const markup = render();
+  expect(markup).toContain('0 B/s');
+  expect(markup).toContain('<td>Yes</td>');
+  expect(markup).toContain('<td>No</td>');
+  expect(markup).toContain('Sampling');
+  expect(markup).toContain('>Live</span>');
+  expect(markup).not.toContain('Current sample');
+  expect(read().history[0].network?.interfaces['eth0:1']).toEqual([0, 2048]);
+  expect(read().history[0].network?.interfaces['tun0:2']).toBeUndefined();
+
+  snapshot = {
+    ...makeSnap(new Date(start + 2000).toISOString(), cpu, memory),
+    network: {
+      status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null,
+      intervalMs: null, interfaceCount: null, interfaces: null,
+      issue: { source: 'network', code: 'PERMISSION_DENIED', affectedCount: 1 },
+    },
+  };
+  time.advance(2000);
+  await monitor.refresh();
+  expect(render()).toContain('Permission denied.');
+  expect(render()).toContain('Stale');
+  expect(render()).toContain('2026-11-23 00:00:00 UTC');
+  expect(read().history[1].network?.total).toBeNull();
+
+  snapshot = networkSnap(start + 6000, 4096);
+  time.advance(4000);
+  await monitor.refresh();
+  const rxPath = render().match(/class="network-rx" d="([^"]+)"/)?.[1];
+  expect(rxPath?.match(/M/g)).toHaveLength(2);
+  expect(rxPath).not.toContain('L');
+  monitor.setRequested(false);
+  client.clear();
+});
 
 test('navigation and manual refresh share the sample and keep one two-second schedule', async () => {
   const time = timer();
@@ -143,6 +354,183 @@ test('startup hidden, WebKit hidden and route exit perform no new reads and disc
   time.advance(6_000);
   expect(calls).toBe(2);
   expect(time.pending()).toBe(0);
+});
+
+test('GPU demand follows tab selection and retains per-field stale data and bounded history', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  const selections: boolean[] = [];
+  let device = gpuDevice;
+  const monitor = new SystemMonitor(client, async () => {
+    const sampledAt = new Date(time.now()).toISOString();
+    return { ...makeSnap(sampledAt, cpu, memory), gpu: { sampledAt, devices: [device], issue: null, truncated: false } };
+  }, time, {
+    configure: async () => {},
+    read: async () => [],
+    selectGpu: async (selected) => { selections.push(selected); },
+  });
+  const data = () => client.getQueryData<MonitorData>(systemMonitorKey)!;
+  monitor.setAttention('focused');
+  await monitor.refresh();
+  expect(data().gpu.history).toHaveLength(0);
+  monitor.setGpuSelected(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  await monitor.refresh();
+  expect(selections).toEqual([true]);
+  let markup = renderToStaticMarkup(<GpuPanel data={data()} />);
+  expect(markup).toContain('0.0%');
+  expect(markup).toContain('512.0 MiB used');
+  expect(markup).toContain('Unsupported');
+  expect(markup).toContain('Permission denied');
+
+  device = { ...gpuDevice, utilizationPercent: { value: null, issue: 'sleeping' } };
+  time.advance(2_000);
+  await monitor.refresh();
+  markup = renderToStaticMarkup(<GpuPanel data={data()} />);
+  expect(markup).toContain('Stale');
+  expect(markup).toContain('Sleeping');
+  expect(markup).toContain('00:00:00 UTC');
+  expect(data().gpu.history[1].devices[0].utilizationPercent.value).toBeNull();
+
+  for (let index = 0; index < 61; index++) {
+    time.advance(2_000);
+    await monitor.refresh();
+  }
+  expect(data().gpu.history).toHaveLength(60);
+  expect(data().cpu?.reading.usagePercent).toBe(0);
+  monitor.setAttention('hidden');
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(selections).toEqual([true, false]);
+  monitor.setAttention('focused');
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(selections).toEqual([true, false, true]);
+  monitor.setRequested(false);
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(selections).toEqual([true, false, true, false]);
+  client.clear();
+});
+
+test('checking Intel GPU access twice shares one refresh and waits for a fresh GPU sample', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  let calls = 0;
+  let observedAt = start;
+  let device = intelSetupDevice;
+  const monitor = new SystemMonitor(client, async () => {
+    calls++;
+    const sampledAt = new Date(observedAt).toISOString();
+    return { ...makeSnap(sampledAt, cpu, memory), gpu: { sampledAt, devices: [device], issue: null, truncated: false } };
+  }, time, { configure: async () => {}, read: async () => [], selectGpu: async () => {} });
+  const data = () => client.getQueryData<MonitorData>(systemMonitorKey)!;
+
+  monitor.setAttention('focused');
+  monitor.setGpuSelected(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  await monitor.refresh();
+  expect(hasIntelSetupIssue(data())).toBe(true);
+
+  time.advance(500);
+  device = { ...intelSetupDevice, intelCounterAccess: undefined, powerWatts: { value: 0, issue: null } };
+  const before = calls;
+  const cached = monitor.refresh();
+  expect(monitor.refresh()).toBe(cached);
+  await cached;
+  expect(calls).toBe(before + 1);
+  expect(hasIntelSetupIssue(data())).toBe(true);
+
+  observedAt = time.now();
+  await monitor.refresh();
+  expect(hasIntelSetupIssue(data())).toBe(false);
+  expect(renderToStaticMarkup(<GpuPanel data={data()} />)).toContain('0.0 W');
+  monitor.setRequested(false);
+  client.clear();
+});
+
+for (const interval of monitoringIntervals) {
+  test(`adaptive schedules ${interval}ms focused and at least 5000ms unfocused`, async () => {
+    const time = timer();
+    const client = new QueryClient();
+    let reads = 0;
+    const monitor = new SystemMonitor(client, async () => {
+      reads++;
+      return makeSnap(new Date(time.now()).toISOString(), cpu, memory);
+    }, time);
+
+    monitor.setPreferences('adaptive', interval);
+    monitor.setAttention('focused');
+    await monitor.refresh();
+    time.advance(interval - 1);
+    expect(reads).toBe(1);
+    time.advance(1);
+    await monitor.refresh();
+    expect(reads).toBe(2);
+    monitor.setAttention('unfocused');
+    time.advance(Math.max(5_000, interval) - 1);
+    expect(reads).toBe(2);
+    time.advance(1);
+    await monitor.refresh();
+    expect(reads).toBe(3);
+    monitor.setAttention('hidden');
+    time.advance(20_000);
+    expect(reads).toBe(3);
+    expect(time.pending()).toBe(0);
+    client.clear();
+  });
+}
+
+test('continuous resumes from native history without renderer polls while hidden and stops off-route', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  const actions: boolean[] = [];
+  const refreshes: boolean[] = [];
+  const cursors: Array<number | null> = [];
+  const first = makeSnap(new Date(start).toISOString(), warming, memory);
+  const second = networkSnap(start + 1_000, 4096);
+  const samples = [{ sequence: 1, snapshot: first as SystemSnapshot | null }];
+  const monitor = new SystemMonitor(client, async () => {
+    throw new Error('Continuous should use the native buffer.');
+  }, time, {
+    configure: async (active) => { actions.push(active); },
+    read: async (refresh, cursor) => {
+      refreshes.push(refresh);
+      cursors.push(cursor);
+      return samples.filter(({ sequence }) => cursor === null || sequence > cursor);
+    },
+  });
+  monitor.setPreferences('continuous', 1_000);
+  expect(actions).toEqual([]);
+  monitor.setAttention('focused');
+  await Promise.resolve();
+  await Promise.resolve();
+  time.advance(0);
+  await monitor.refresh();
+  expect(actions).toEqual([true]);
+  expect(refreshes).toEqual([false]);
+  monitor.setAttention('hidden');
+  samples.push({ sequence: 2, snapshot: second }, { sequence: 3, snapshot: null });
+  time.advance(3_000);
+  expect(actions).toEqual([true]);
+  expect(refreshes).toEqual([false]);
+  expect(client.getQueryData<MonitorData>(systemMonitorKey)?.cadence).toBe('Continuous · 1s');
+
+  monitor.setAttention('unfocused');
+  await monitor.refresh();
+  expect(refreshes).toEqual([false, true]);
+  expect(cursors).toEqual([null, 1]);
+  const data = client.getQueryData<MonitorData>(systemMonitorKey)!;
+  expect(data.history[1].network?.interfaces['eth0:1']).toEqual([4096, 2048]);
+  expect(data.history.map((point) => point.sampledAt)).toEqual([first.sampledAt, second.sampledAt, null]);
+  expect(data.history[1].gapBefore).toBe(false);
+  expect(data.failure?.code).toBe('INTERNAL');
+  monitor.setRequested(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(actions).toEqual([true, false]);
+  expect(time.pending()).toBe(0);
+  expect(client.getQueryData<MonitorData>(systemMonitorKey)?.cadence).toBe('Paused');
+  client.clear();
 });
 
 test('blur while visible stretches the cadence without dropping an in-flight snapshot', async () => {
@@ -230,44 +618,54 @@ test('failed reads leave independent last verified values and history is bounded
   expect(data.cpu?.sampledAt).toBe(new Date(time.now()).toISOString());
 
   const rendered = renderToStaticMarkup(<SystemScreen data={data} refresh={monitor.refresh} />);
-  expect(rendered).toContain('Stale · Permission denied.');
+  expect(rendered).toContain('>Stale</span>');
+  expect(rendered).toContain('>Permission denied.</p>');
   expect(rendered).toContain('0.0%');
   expect(rendered).toContain('1.0 GiB');
   expect(rendered).toContain(`dateTime="${data.memory?.sampledAt}"`);
   monitor.setAttention('hidden');
 });
 
-test('the same chart, value, timestamp and status slots exist across 14 telemetry states', () => {
+test('each Overview metric card keeps its value and chart together and shows one state badge', () => {
   const sampledAt = new Date(start).toISOString();
   const active = { ...emptyMonitor, active: true, now: start };
   const current = { ...active, snapshot: makeSnap(sampledAt, cpu, memory),
     cpu: { sampledAt, reading: cpu }, memory: { sampledAt, reading: memory } };
   const warmingSnapshot = makeSnap(sampledAt, warming, denied);
   const failure = { code: 'TIMEOUT', message: 'System sample timed out.', retryable: true } as const;
-  const cases: { data: MonitorData; message: string; unknown?: number }[] = [
-    { data: emptyMonitor, message: 'Paused', unknown: 2 },
-    { data: active, message: 'Waiting for a fresh sample', unknown: 2 },
-    { data: { ...active, fetching: true }, message: 'Waiting for a fresh sample', unknown: 2 },
-    { data: { ...active, snapshot: { ...warmingSnapshot, memory }, memory: current.memory }, message: 'Sampling CPU', unknown: 1 },
-    { data: { ...active, snapshot: warmingSnapshot }, message: 'Permission denied.', unknown: 2 },
-    { data: { ...active, snapshot: makeSnap(sampledAt, cpu, denied), cpu: current.cpu }, message: 'Permission denied.', unknown: 1 },
-    { data: current, message: 'Current sample', unknown: 0 },
-    { data: { ...current, fetching: true }, message: 'Current sample' },
-    { data: { ...current, active: false }, message: 'Stale · Paused' },
-    { data: { ...current, awaitingFresh: true }, message: 'Stale · Waiting for a fresh sample' },
-    { data: { ...current, now: start + 12_001 }, message: 'Stale · Waiting for a fresh sample' },
-    { data: { ...current, snapshot: makeSnap(sampledAt, cpu, denied) }, message: 'Stale · Permission denied.' },
-    { data: { ...active, failure }, message: failure.message, unknown: 2 },
-    { data: { ...current, failure }, message: 'Stale · ' + failure.message },
+  const cases: { data: MonitorData; badges: [string, string]; message?: string; unknown?: number }[] = [
+    { data: emptyMonitor, badges: ['Paused', 'Paused'], unknown: 2 },
+    { data: active, badges: ['Sampling', 'Sampling'], message: 'Waiting for a fresh sample', unknown: 2 },
+    { data: { ...active, fetching: true }, badges: ['Sampling', 'Sampling'], message: 'Waiting for a fresh sample', unknown: 2 },
+    { data: { ...active, snapshot: { ...warmingSnapshot, memory }, memory: current.memory }, badges: ['Sampling', 'Live'], message: 'Sampling CPU', unknown: 1 },
+    { data: { ...active, snapshot: warmingSnapshot }, badges: ['Sampling', 'Unavailable'], message: 'Permission denied.', unknown: 2 },
+    { data: { ...active, snapshot: makeSnap(sampledAt, cpu, denied), cpu: current.cpu }, badges: ['Live', 'Unavailable'], message: 'Permission denied.', unknown: 1 },
+    { data: current, badges: ['Live', 'Live'], unknown: 0 },
+    { data: { ...current, fetching: true }, badges: ['Live', 'Live'] },
+    { data: { ...current, active: false }, badges: ['Stale', 'Stale'], message: 'Paused' },
+    { data: { ...current, awaitingFresh: true }, badges: ['Stale', 'Stale'], message: 'Waiting for a fresh sample' },
+    { data: { ...current, now: start + 12_001 }, badges: ['Stale', 'Stale'], message: 'Waiting for a fresh sample' },
+    { data: { ...current, snapshot: makeSnap(sampledAt, cpu, denied) }, badges: ['Live', 'Stale'], message: 'Permission denied.' },
+    { data: { ...active, failure }, badges: ['Unavailable', 'Unavailable'], message: failure.message, unknown: 2 },
+    { data: { ...current, failure }, badges: ['Stale', 'Stale'], message: failure.message },
   ];
-  for (const { data, message, unknown } of cases) {
+  for (const { data, badges, message, unknown } of cases) {
     const markup = renderToStaticMarkup(<SystemScreen data={data} refresh={async () => {}} />);
-    expect(markup.match(/class="metric-chart"/g)).toHaveLength(2);
-    expect(markup.match(/class="metric-value"/g)).toHaveLength(2);
-    expect(markup.match(/class="metric-time muted"/g)).toHaveLength(2);
-    expect(markup.match(/class="metric-status"/g)).toHaveLength(2);
+    const cards = [...markup.matchAll(/<section class="metric-summary" aria-label="(?:CPU|RAM)">([\s\S]*?)<\/section>/g)]
+      .map((match) => match[1]);
+    expect(cards).toHaveLength(2);
+    for (const [index, card] of cards.entries()) {
+      expect(card.match(/class="status-indicator"/g)).toHaveLength(1);
+      expect(card).toContain('>' + badges[index] + '</span>');
+      expect(card).toContain('class="metric-chart"');
+      expect(card).toContain('class="metric-value"');
+      expect(card).toContain('class="system-sample-status"');
+      if (badges[index] === 'Stale') expect(card).toContain(`dateTime="${sampledAt}"`);
+      else expect(card).not.toContain('Last sample');
+    }
     if (unknown !== undefined) expect(markup.match(/>Unknown</g) ?? []).toHaveLength(unknown);
-    expect(markup).toContain(message);
+    if (message) expect(cards.join('')).toContain('>' + message + '</p>');
+    expect(markup).not.toContain('Current sample');
   }
 });
 
@@ -287,7 +685,7 @@ test('chart fills have separate closed paths when a reading is missing or marked
   expect(markup).not.toContain('aria-busy');
 });
 
-test('expanded subsystems transition from initializing baseline to ready rates without faking zero or adding history charts', async () => {
+test('expanded subsystems transition from baseline to measured rates and Overview traffic history', async () => {
   const time = timer();
   const client = new QueryClient();
   let tick = 0;
@@ -347,7 +745,7 @@ test('expanded subsystems transition from initializing baseline to ready rates w
             totalRxBytes: 64 * 1024 ** 2,
             totalTxBytes: 16 * 1024 ** 2,
             intervalMs: null,
-            interfaceCount: 2,
+            interfaceCount: 2, interfaces: null,
             issue: null,
           },
           thermals: {
@@ -426,7 +824,7 @@ test('expanded subsystems transition from initializing baseline to ready rates w
           totalRxBytes: 70 * 1024 ** 2,
           totalTxBytes: 16.5 * 1024 ** 2,
           intervalMs: 2_000,
-          interfaceCount: 2,
+          interfaceCount: 2, interfaces: null,
           issue: null,
         },
         thermals: {
@@ -463,6 +861,7 @@ test('expanded subsystems transition from initializing baseline to ready rates w
   expect(initialMarkup).not.toContain('0 B/s');
   expect(initialMarkup).toContain('Sampling disk I/O');
   expect(initialMarkup).toContain('Sampling network');
+  expect(initialMarkup).toContain('Waiting for a measured rate');
   expect(initialMarkup).toContain('2.0 GiB');
   expect(initialMarkup).toContain('25.0% used · 6.0 GiB free');
   expect(initialMarkup).toContain('1.25');
@@ -472,7 +871,10 @@ test('expanded subsystems transition from initializing baseline to ready rates w
   expect(initialMarkup).toContain('Root &amp; Home');
   expect(initialMarkup).toContain('Shared btrfs pool (/ &amp; /home)');
   expect(initialMarkup).toContain('375.0 GiB available');
-  expect(initialMarkup).toContain('Total RX 64.0 MiB · TX 16.0 MiB · 2 active interfaces');
+  expect(initialMarkup).toContain('Total 64.0 MiB');
+  expect(initialMarkup).toContain('Total 16.0 MiB');
+  expect(initialMarkup).toContain('2 interfaces in total');
+  expect(initialMarkup).toContain('aria-label="Open Network details"');
   expect(initialMarkup).toContain('coretemp · Package\\u{202e}id 0');
   expect(initialMarkup).toContain('board\\u{202e}sensor');
   expect(initialMarkup).not.toContain('\\\\u{202e}');
@@ -484,7 +886,7 @@ test('expanded subsystems transition from initializing baseline to ready rates w
   time.advance(2_000);
   await monitor.refresh();
   const readyData = client.getQueryData<MonitorData>(systemMonitorKey)!;
-  expect(Object.keys(readyData.history[1])).toEqual(['sampledAt', 'cpuPercent', 'memoryPercent', 'gapBefore']);
+  expect(Object.keys(readyData.history[1])).toEqual(['sampledAt', 'cpuPercent', 'memoryPercent', 'gapBefore', 'network']);
 
   const readyMarkup = renderToStaticMarkup(
     <SystemScreen data={readyData} refresh={monitor.refresh} cadence="Live · 2s" />,
@@ -495,8 +897,13 @@ test('expanded subsystems transition from initializing baseline to ready rates w
   expect(readyMarkup).toContain('Across 2 whole block devices · 2.0 s sample');
   expect(readyMarkup).toContain('3.0 MiB/s');
   expect(readyMarkup).toContain('256.0 KiB/s');
+  expect(readyMarkup).toContain('2 interfaces in total · 2.0 s sample');
+  expect(readyMarkup).toContain('aria-label="Aggregate download and upload over time"');
+  expect(readyMarkup).toMatch(/class="network-rx" d="M[^"]+"/);
+  expect(readyMarkup).toMatch(/class="network-tx" d="M[^"]+"/);
+  expect(readyMarkup).not.toContain('Waiting for a measured rate');
   expect(readyMarkup).toContain('56.1 °C');
-  expect(readyMarkup).toContain('1 hardware sensor · Current sample');
+  expect(readyMarkup).toContain('>1 hardware sensor</p>');
   monitor.setAttention('hidden');
 });
 
@@ -549,7 +956,7 @@ test('expanded subsystems render unconfigured swap, distinct mounts with partial
       totalRxBytes: null,
       totalTxBytes: null,
       intervalMs: null,
-      interfaceCount: null,
+      interfaceCount: null, interfaces: null,
       issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 },
     },
     thermals: {
@@ -582,7 +989,8 @@ test('expanded subsystems render unconfigured swap, distinct mounts with partial
   expect(markup).toContain('/ · ext4');
   expect(markup).toContain('/home · xfs');
   expect(markup).toContain('No whole block devices exposed.');
-  expect(markup).toContain('Partial · No whole block devices exposed.');
+  expect(markup).toContain('>Partial</span>');
+  expect(markup).toContain('>No whole block devices exposed.</p>');
   expect(markup).not.toContain('0 B/s');
   expect(markup).toContain('No active non-loopback network interfaces.');
   expect(markup).toContain('No readable hardware thermal sensors exposed.');
@@ -624,8 +1032,9 @@ test('expanded subsystems render unconfigured swap, distinct mounts with partial
       refresh={async () => {}}
     />,
   );
-  expect(partialMarkup).toContain('Partial · Home folder uses an unsupported network or virtual filesystem.');
-  expect(partialMarkup).not.toContain('Stale ·');
+  expect(partialMarkup).toContain('>Partial</span>');
+  expect(partialMarkup).toContain('>Home folder uses an unsupported network or virtual filesystem.</p>');
+  expect(partialMarkup).not.toContain('>Stale</span>');
 
   const rootUnsupportedStorage: Extract<NonNullable<SystemSnapshot['storage']>, { status: 'unavailable' }> = {
     status: 'unavailable',
@@ -696,7 +1105,7 @@ test('per-subsystem failures and IPC errors retain independent last verified rea
             totalRxBytes: 10 * 1024 ** 2,
             totalTxBytes: 2 * 1024 ** 2,
             intervalMs: 2_000,
-            interfaceCount: 1,
+            interfaceCount: 1, interfaces: null,
             issue: null,
           },
           thermals: {
@@ -751,7 +1160,7 @@ test('per-subsystem failures and IPC errors retain independent last verified rea
             totalRxBytes: 12 * 1024 ** 2,
             totalTxBytes: 2.25 * 1024 ** 2,
             intervalMs: 2_000,
-            interfaceCount: 1,
+            interfaceCount: 1, interfaces: null,
             issue: null,
           },
           thermals: {
@@ -783,12 +1192,12 @@ test('per-subsystem failures and IPC errors retain independent last verified rea
     <SystemScreen data={partialFailureData} refresh={monitor.refresh} />,
   );
   expect(partialMarkup).toContain('2.10');
-  expect(partialMarkup).toContain('Stale · Load: Kernel data could not be read.');
+  expect(partialMarkup).toContain('>Load: Kernel data could not be read.</p>');
   expect(partialMarkup).toContain('4.0 MiB/s');
-  expect(partialMarkup).toContain('Stale · Disk I/O: Disk I/O counters reset.');
+  expect(partialMarkup).toContain('>Disk I/O: Disk I/O counters reset.</p>');
   expect(partialMarkup).toContain('1.0 MiB/s');
   expect(partialMarkup).toContain('48.5 °C');
-  expect(partialMarkup).toContain('Stale · Permission denied.');
+  expect(partialMarkup).toContain('>Permission denied.</p>');
   expect(partialMarkup).toContain(`dateTime="${firstStamp}"`);
   expect(partialMarkup).toContain(`dateTime="${secondStamp}"`);
 
@@ -799,7 +1208,8 @@ test('per-subsystem failures and IPC errors retain independent last verified rea
     <SystemScreen data={timeoutData} refresh={monitor.refresh} />,
   );
   expect(timeoutMarkup).toContain('Not configured');
-  expect(timeoutMarkup).toContain('Stale · System snapshot timed out.');
+  expect(timeoutMarkup).toContain('>Stale</span>');
+  expect(timeoutMarkup).toContain('>System snapshot timed out.</p>');
   expect(timeoutMarkup).toContain('1.0 MiB/s');
   expect(timeoutMarkup).toContain('48.5 °C');
   monitor.setAttention('hidden');
@@ -875,7 +1285,7 @@ test('subsystem React.memo comparators skip re-renders on manual refresh start a
     totalRxBytes: 65536,
     totalTxBytes: 8192,
     intervalMs: 2_000,
-    interfaceCount: 1,
+    interfaceCount: 1, interfaces: null,
     issue: null,
   };
   const thermals: Extract<NonNullable<SystemSnapshot['thermals']>, { status: 'ready' }> = {
@@ -983,7 +1393,7 @@ test('inactive or zero-interface network never renders Ready with 0 B/s', async 
       totalRxBytes: null,
       totalTxBytes: null,
       intervalMs: null,
-      interfaceCount: null,
+      interfaceCount: null, interfaces: null,
       issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 },
     },
     thermals: { status: 'unavailable', sensors: [], issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 } },
@@ -1002,7 +1412,7 @@ test('inactive or zero-interface network never renders Ready with 0 B/s', async 
         totalRxBytes: 0,
         totalTxBytes: 0,
         intervalMs: 2_000,
-        interfaceCount: 0,
+        interfaceCount: 0, interfaces: null,
         issue: null,
       },
     }),

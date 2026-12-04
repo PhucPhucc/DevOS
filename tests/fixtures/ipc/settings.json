@@ -2,6 +2,6 @@
   "available": [{ "id": "settingsStorage", "status": "available", "reason": null }],
   "initializing": [{ "id": "settingsStorage", "status": "unavailable", "reason": "initializing" }],
   "denied": [{ "id": "settingsStorage", "status": "denied", "reason": "permissionDenied" }],
-  "defaults": { "motionPreference": "system", "dockerEnabled": false, "updatedAt": null },
+  "defaults": { "motionPreference": "system", "dockerEnabled": false, "monitoringMode": "adaptive", "monitoringIntervalMs": 2000, "updatedAt": null },
   "invalidInput": { "code": "INVALID_INPUT", "message": "The settings request is invalid.", "retryable": false }
 }

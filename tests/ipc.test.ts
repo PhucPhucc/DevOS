@@ -316,6 +316,11 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
       totalTxBytes: 90 * 1024 ** 2,
       intervalMs: 2_000,
       interfaceCount: 1,
+      interfaces: [{
+        id: 'enp1s0:10', name: 'enp1s0', linkState: 'up', includedInTotal: true,
+        status: 'ready', rxBytesPerSec: 1024 * 1024, txBytesPerSec: 128 * 1024,
+        totalRxBytes: 400 * 1024 ** 2, totalTxBytes: 90 * 1024 ** 2, issue: null,
+      }],
       issue: null,
     },
     thermals: {
@@ -434,6 +439,8 @@ test('settings IPC wrappers pass expected arguments and normalize errors', async
   const sampleSettings: Settings = {
     motionPreference: 'reduced',
     dockerEnabled: false,
+    monitoringMode: 'adaptive',
+    monitoringIntervalMs: 2_000,
     updatedAt: '2026-11-25T04:00:00.000Z',
   };
 

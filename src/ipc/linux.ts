@@ -90,6 +90,8 @@ function ensureVisible(message: string) {
   }
 }
 
+export const linuxOsQueryKey = ['linux', 'os'] as const;
+
 export async function getOsInfo(): Promise<OsInfo> {
   ensureVisible('Linux inventory is paused while the window is hidden.');
   try {

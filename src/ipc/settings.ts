@@ -1,17 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 
 export type MotionPreference = 'system' | 'reduced';
+export type MonitoringMode = 'adaptive' | 'continuous';
+export const monitoringIntervals = [1_000, 2_000, 5_000, 10_000] as const;
+export type MonitoringInterval = (typeof monitoringIntervals)[number];
 
 export type Settings = {
   motionPreference: MotionPreference;
   dockerEnabled: boolean;
+  monitoringMode: MonitoringMode;
+  monitoringIntervalMs: MonitoringInterval;
   updatedAt: string | null;
 };
 
-export type SettingsPatch = {
-  motionPreference?: MotionPreference;
-  dockerEnabled?: boolean;
-};
+export type SettingsPatch = Partial<Omit<Settings, 'updatedAt'>>;
 
 export type SettingsCapability = { id: 'settingsStorage' } & (
   | { status: 'available'; reason: null }

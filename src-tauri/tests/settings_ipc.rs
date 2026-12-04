@@ -93,6 +93,27 @@ fn main_webview_reads_and_commits_settings() {
     .unwrap();
     assert_eq!(docker_saved["motionPreference"], "reduced");
     assert_eq!(docker_saved["dockerEnabled"], true);
+
+    let monitoring_saved = invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"monitoringMode": "continuous", "monitoringIntervalMs": 1000}),
+    )
+    .unwrap();
+    assert_eq!(monitoring_saved["monitoringMode"], "continuous");
+    assert_eq!(monitoring_saved["monitoringIntervalMs"], 1000);
+    assert_eq!(monitoring_saved["dockerEnabled"], true);
+    let restarted_storage =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    assert_eq!(
+        u16::from(
+            block_on(restarted_storage.get())
+                .unwrap()
+                .monitoring_interval_ms
+        ),
+        1000
+    );
 }
 
 #[test]
@@ -108,6 +129,10 @@ fn invalid_enum_and_extra_fields_leave_defaults_unchanged() {
     for input in [
         json!({"motionPreference": "invalid"}),
         json!({"motionPreference": "reduced", "extra": true}),
+        json!({"monitoringMode": "background"}),
+        json!({"monitoringMode": "continuous", "monitoringIntervalMs": 500}),
+        json!({"monitoringIntervalMs": "1000"}),
+        json!({"monitoringIntervalMs": 1000.5}),
         json!({}),
         json!([]),
     ] {
@@ -129,6 +154,72 @@ fn invalid_enum_and_extra_fields_leave_defaults_unchanged() {
 }
 
 #[test]
+fn continuous_monitoring_requires_opt_in_and_strict_requests() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let repository =
+        block_on(SettingsRepository::open(&temporary.path().join("app-data"))).unwrap();
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    for (cmd, payload, expected) in [
+        (
+            "set_system_monitoring",
+            json!({"active": true}),
+            "PERMISSION_DENIED",
+        ),
+        (
+            "set_system_monitoring",
+            json!({"active": false, "interval": 250}),
+            "INVALID_INPUT",
+        ),
+        (
+            "set_system_monitoring",
+            json!({"gpuSelected": true, "command": "nvidia-smi"}),
+            "INVALID_INPUT",
+        ),
+        (
+            "set_system_monitoring",
+            json!({"gpuSelected": "card0"}),
+            "INVALID_INPUT",
+        ),
+        (
+            "read_system_monitor",
+            json!({"refresh": true, "sequence": 1}),
+            "INVALID_INPUT",
+        ),
+        (
+            "read_system_monitor",
+            json!({"refresh": false}),
+            "UNAVAILABLE",
+        ),
+    ] {
+        let error = invoke(&main, cmd, APP_ORIGIN, payload).unwrap_err();
+        assert_eq!(error["code"], expected);
+    }
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"active": false})
+        )
+        .unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "set_system_monitoring",
+            APP_ORIGIN,
+            json!({"gpuSelected": false})
+        )
+        .unwrap(),
+        Value::Null
+    );
+}
+
+#[test]
 fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
     let temporary = tempfile::tempdir().unwrap();
     let app = app(&temporary);
@@ -140,6 +231,9 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
     for (cmd, body) in [
         ("get_capabilities", json!({})),
         ("get_system_snapshot", json!({})),
+        ("set_system_monitoring", json!({"active": true})),
+        ("set_system_monitoring", json!({"gpuSelected": true})),
+        ("read_system_monitor", json!({"refresh": false})),
         ("list_listeners", json!({})),
         ("get_listener_counts", json!({})),
         ("get_listener_processes", json!({})),

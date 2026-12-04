@@ -47,7 +47,7 @@ const snapshot: SystemSnapshot = {
   loadAverage: { status: 'ready', one: 0.1, five: 0.1, fifteen: 0.1, logicalCores: 4, issue: null },
   storage: { status: 'unavailable', mounts: [], issue: { source: 'storage', code: 'SOURCE_MISSING', affectedCount: 0 } },
   diskIo: { status: 'unavailable', readBytesPerSec: null, writeBytesPerSec: null, intervalMs: null, deviceCount: null, issue: { source: 'diskIo', code: 'SOURCE_MISSING', affectedCount: 0 } },
-  network: { status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null, intervalMs: null, interfaceCount: null, issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 } },
+  network: { status: 'unavailable', rxBytesPerSec: null, txBytesPerSec: null, totalRxBytes: null, totalTxBytes: null, intervalMs: null, interfaceCount: null, interfaces: null, issue: { source: 'network', code: 'SOURCE_MISSING', affectedCount: 0 } },
   thermals: { status: 'unavailable', sensors: [], issue: { source: 'thermals', code: 'SOURCE_MISSING', affectedCount: 0 } },
 };
 

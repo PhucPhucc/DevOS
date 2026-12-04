@@ -1,4 +1,6 @@
+mod gpu;
 mod procfs;
+pub(crate) mod session;
 mod storage;
 mod sysfs;
 #[cfg(test)]
@@ -13,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_lite::future::zip;
 use serde::Serialize;
 use tauri::async_runtime::{self, Mutex};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -22,7 +25,8 @@ use self::{
     procfs::{CpuCounters, LoadAverageSample, MAX_SAFE_INTEGER, Procfs, ProcfsSample, SwapBytes},
     storage::{Storage, StorageProbe},
     sysfs::{
-        DiskDeviceCounters, DiskIoSample, NetIfaceCounters, NetworkSample, ThermalProbe, Thermals,
+        DiskDeviceCounters, DiskIoSample, NetInterface, NetLink, NetworkSample, ThermalProbe,
+        Thermals,
     },
 };
 
@@ -105,6 +109,8 @@ pub(crate) struct SystemSnapshot {
     disk_io: DiskIo,
     network: NetworkIo,
     thermals: Thermals,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu: Option<gpu::GpuSnapshot>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -158,7 +164,7 @@ struct DiskIo {
     issue: Option<DataIssue>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NetworkIo {
     status: Status,
@@ -169,6 +175,22 @@ struct NetworkIo {
     interval_ms: Option<u64>,
     interface_count: Option<u32>,
     issue: Option<DataIssue>,
+    interfaces: Option<Vec<NetworkInterfaceReading>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkInterfaceReading {
+    id: String,
+    name: String,
+    link_state: NetLink,
+    included_in_total: bool,
+    status: Status,
+    rx_bytes_per_sec: Option<u64>,
+    tx_bytes_per_sec: Option<u64>,
+    total_rx_bytes: Option<u64>,
+    total_tx_bytes: Option<u64>,
+    issue: Option<IssueCode>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,7 +205,9 @@ pub(crate) struct Metrics {
     state: Arc<Mutex<SamplingState>>,
     storage_gate: Arc<Semaphore>,
     thermals_gate: Arc<Semaphore>,
+    gpu: Arc<gpu::GpuSampler>,
     hidden: Arc<AtomicBool>,
+    background: Arc<AtomicBool>,
     visibility_generation: Arc<AtomicU64>,
 }
 
@@ -193,7 +217,9 @@ impl Default for Metrics {
             state: Arc::new(Mutex::new(SamplingState::default())),
             storage_gate: Arc::new(Semaphore::new(1)),
             thermals_gate: Arc::new(Semaphore::new(1)),
+            gpu: Arc::new(gpu::GpuSampler::default()),
             hidden: Arc::new(AtomicBool::new(false)),
+            background: Arc::new(AtomicBool::new(false)),
             visibility_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -210,8 +236,9 @@ struct SamplingState {
     visibility_generation: u64,
     baseline: Option<(Instant, CpuCounters)>,
     disk_baseline: Option<(Instant, BTreeMap<String, DiskDeviceCounters>)>,
-    net_baseline: Option<(Instant, BTreeMap<String, NetIfaceCounters>)>,
+    net_baseline: Option<(Instant, NetworkSample)>,
     last: Option<(Instant, SystemSnapshot)>,
+    last_started: Option<Instant>,
     in_flight: Option<InFlightSample>,
 }
 
@@ -222,12 +249,38 @@ impl Metrics {
 
     pub(crate) fn mark_unmapped(&self) {
         self.hidden.store(true, Ordering::SeqCst);
-        self.visibility_generation.fetch_add(1, Ordering::SeqCst);
+        if !self.background.load(Ordering::SeqCst) {
+            self.visibility_generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn set_background(&self, active: bool) {
+        let was_active = self.background.swap(active, Ordering::SeqCst);
+        if was_active && !active && self.hidden.load(Ordering::SeqCst) {
+            self.visibility_generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn select_gpu(&self, selected: bool) {
+        self.gpu.select(selected);
     }
 
     pub(crate) async fn snapshot(&self) -> Result<SystemSnapshot, SampleError> {
-        self.snapshot_procfs(Instant::now(), Procfs::default())
-            .await
+        self.observed_snapshot(Instant::now()).await
+    }
+
+    async fn observed_snapshot(&self, now: Instant) -> Result<SystemSnapshot, SampleError> {
+        if self.hidden.load(Ordering::SeqCst) && !self.background.load(Ordering::SeqCst) {
+            return Err(SampleError::Paused);
+        }
+        let (snapshot, gpu) = zip(
+            self.snapshot_procfs(now, Procfs::default()),
+            self.gpu.sample(now),
+        )
+        .await;
+        let mut snapshot = snapshot?;
+        snapshot.gpu = gpu;
+        Ok(snapshot)
     }
 
     async fn snapshot_procfs(
@@ -311,8 +364,10 @@ impl Metrics {
         let visibility = Arc::clone(&self.visibility_generation);
         let generation = visibility.load(Ordering::SeqCst);
         let hidden = Arc::clone(&self.hidden);
+        let background = Arc::clone(&self.background);
         let paused: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            hidden.load(Ordering::SeqCst) || visibility.load(Ordering::SeqCst) != generation
+            (hidden.load(Ordering::SeqCst) && !background.load(Ordering::SeqCst))
+                || visibility.load(Ordering::SeqCst) != generation
         });
         let deadline = tokio::time::Instant::from_std(requested_at + COMMAND_DEADLINE);
 
@@ -330,8 +385,10 @@ impl Metrics {
                     ..SamplingState::default()
                 };
             }
-            if let Some((completed_at, snapshot)) = &state.last
-                && requested_at.saturating_duration_since(*completed_at) < COALESCE_FOR
+            if let Some((_, snapshot)) = &state.last
+                && state.last_started.is_some_and(|started| {
+                    requested_at.saturating_duration_since(started) < COALESCE_FOR
+                })
             {
                 return Ok(snapshot.clone());
             }
@@ -388,6 +445,7 @@ impl Metrics {
 
         let snapshot = state.record(raw, sample_instant, sampled_at);
         state.last = Some((sample_instant, snapshot.clone()));
+        state.last_started = Some(requested_at);
         state.in_flight = None;
         let _ = tx.send(Some(Ok(snapshot.clone())));
         Ok(snapshot)
@@ -511,7 +569,7 @@ impl SamplingState {
         };
         let network = match sample.network {
             Ok(current) => {
-                let baseline = self.net_baseline.replace((now, current.interfaces.clone()));
+                let baseline = self.net_baseline.replace((now, current.clone()));
                 let comparison = baseline.and_then(|(then, previous)| {
                     let interval = now.saturating_duration_since(then);
                     (interval <= BASELINE_MAX_AGE).then_some((interval, previous))
@@ -534,6 +592,7 @@ impl SamplingState {
             disk_io,
             network,
             thermals: sample.thermals,
+            gpu: None,
         }
     }
 }
@@ -706,75 +765,102 @@ impl DiskIo {
 impl NetworkIo {
     fn from_comparison(
         current: NetworkSample,
-        comparison: Option<(Duration, BTreeMap<String, NetIfaceCounters>)>,
+        comparison: Option<(Duration, NetworkSample)>,
     ) -> Self {
-        if current.interfaces.is_empty() {
-            return Self::unavailable(IssueCode::SourceMissing);
-        }
-        let interface_count = current.interfaces.len() as u32;
-        let Some((interval, previous)) = comparison else {
-            return Self {
-                status: Status::Initializing,
-                rx_bytes_per_sec: None,
-                tx_bytes_per_sec: None,
-                total_rx_bytes: Some(current.total_rx_bytes),
-                total_tx_bytes: Some(current.total_tx_bytes),
-                interval_ms: None,
-                interface_count: Some(interface_count),
-                issue: None,
-            };
-        };
-        let elapsed_ns = interval.as_nanos();
-        if elapsed_ns == 0 {
-            return Self::unavailable(IssueCode::NoTimeDelta);
-        }
+        let comparison = comparison
+            .as_ref()
+            .map(|(interval, previous)| (interval.as_nanos(), previous));
+        let mut reading = Self::aggregate(&current, comparison).unwrap_or_else(Self::unavailable);
+        reading.interfaces = Some(
+            current
+                .iter()
+                .map(|(name, interface)| {
+                    let rate = match comparison {
+                        Some((elapsed, previous)) if interface.link.active() => {
+                            interface_delta(interface, previous.get(name)).and_then(|delta| {
+                                delta
+                                    .map(|(rx, tx)| {
+                                        bytes_per_sec_pair(rx.into(), tx.into(), elapsed)
+                                    })
+                                    .transpose()
+                            })
+                        }
+                        _ => Ok(None),
+                    };
+                    let (status, rate, issue) = match rate {
+                        Ok(Some(rate)) => (Status::Ready, Some(rate), None),
+                        Ok(None) if interface.link.active() => (Status::Initializing, None, None),
+                        Err(IssueCode::CountersReset) => {
+                            (Status::Initializing, None, Some(IssueCode::CountersReset))
+                        }
+                        Ok(None) => (Status::Unavailable, None, None),
+                        Err(issue) => (Status::Unavailable, None, Some(issue)),
+                    };
+                    let counters = interface.counters;
+                    NetworkInterfaceReading {
+                        id: format!("{name}:{:x}", interface.inode),
+                        name: name.clone(),
+                        link_state: interface.link,
+                        included_in_total: interface.included_in_total,
+                        status,
+                        rx_bytes_per_sec: rate.map(|(rx, _)| rx),
+                        tx_bytes_per_sec: rate.map(|(_, tx)| tx),
+                        total_rx_bytes: wire_counter(counters.rx_bytes.into()),
+                        total_tx_bytes: wire_counter(counters.tx_bytes.into()),
+                        issue,
+                    }
+                })
+                .collect(),
+        );
+        reading
+    }
 
-        let mut matched = 0usize;
-        let mut rx_delta = 0u128;
-        let mut tx_delta = 0u128;
-        for (name, now_counters) in &current.interfaces {
-            if let Some(prev_counters) = previous.get(name) {
-                let Some(rx) = now_counters.rx_bytes.checked_sub(prev_counters.rx_bytes) else {
-                    return Self::unavailable(IssueCode::CountersReset);
-                };
-                let Some(tx) = now_counters.tx_bytes.checked_sub(prev_counters.tx_bytes) else {
-                    return Self::unavailable(IssueCode::CountersReset);
-                };
-                rx_delta = rx_delta.saturating_add(u128::from(rx));
-                tx_delta = tx_delta.saturating_add(u128::from(tx));
-                matched += 1;
+    fn aggregate(
+        current: &NetworkSample,
+        comparison: Option<(u128, &NetworkSample)>,
+    ) -> Result<Self, IssueCode> {
+        let mut interface_count = 0;
+        let (mut total_rx, mut total_tx) = (0_u128, 0_u128);
+        let (mut rx_delta, mut tx_delta) = (0_u128, 0_u128);
+        let mut complete_delta = comparison.is_some();
+        for (name, interface) in current.iter().filter(|(_, info)| info.included_in_total) {
+            interface_count += 1;
+            total_rx += u128::from(interface.counters.rx_bytes);
+            total_tx += u128::from(interface.counters.tx_bytes);
+            let previous = comparison
+                .and_then(|(_, previous)| previous.get(name))
+                .filter(|info| info.included_in_total);
+            if let Some((rx, tx)) = interface_delta(interface, previous)? {
+                rx_delta += u128::from(rx);
+                tx_delta += u128::from(tx);
+            } else {
+                complete_delta = false;
             }
         }
-        if matched < current.interfaces.len() {
-            return Self {
-                status: Status::Initializing,
-                rx_bytes_per_sec: None,
-                tx_bytes_per_sec: None,
-                total_rx_bytes: Some(current.total_rx_bytes),
-                total_tx_bytes: Some(current.total_tx_bytes),
-                interval_ms: None,
-                interface_count: Some(interface_count),
-                issue: None,
-            };
+        if interface_count == 0 {
+            return Err(IssueCode::SourceMissing);
         }
-
-        let Some(rx_bps) = rate_bytes_per_sec(rx_delta, elapsed_ns) else {
-            return Self::unavailable(IssueCode::MalformedData);
-        };
-        let Some(tx_bps) = rate_bytes_per_sec(tx_delta, elapsed_ns) else {
-            return Self::unavailable(IssueCode::MalformedData);
-        };
-
-        Self {
-            status: Status::Ready,
-            rx_bytes_per_sec: Some(rx_bps),
-            tx_bytes_per_sec: Some(tx_bps),
-            total_rx_bytes: Some(current.total_rx_bytes),
-            total_tx_bytes: Some(current.total_tx_bytes),
-            interval_ms: Some(interval.as_millis() as u64),
+        let rate = comparison
+            .filter(|_| complete_delta)
+            .map(|(elapsed, _)| bytes_per_sec_pair(rx_delta, tx_delta, elapsed))
+            .transpose()?;
+        Ok(Self {
+            status: if rate.is_some() {
+                Status::Ready
+            } else {
+                Status::Initializing
+            },
+            rx_bytes_per_sec: rate.map(|(rx, _)| rx),
+            tx_bytes_per_sec: rate.map(|(_, tx)| tx),
+            total_rx_bytes: Some(wire_counter(total_rx).ok_or(IssueCode::MalformedData)?),
+            total_tx_bytes: Some(wire_counter(total_tx).ok_or(IssueCode::MalformedData)?),
+            interval_ms: comparison
+                .filter(|_| rate.is_some())
+                .map(|(elapsed, _)| (elapsed / 1_000_000) as u64),
             interface_count: Some(interface_count),
             issue: None,
-        }
+            interfaces: None,
+        })
     }
 
     fn unavailable(code: IssueCode) -> Self {
@@ -787,14 +873,46 @@ impl NetworkIo {
             interval_ms: None,
             interface_count: None,
             issue: Some(DataIssue::new(Source::Network, code)),
+            interfaces: None,
         }
     }
 }
 
-fn rate_bytes_per_sec(delta_bytes: u128, elapsed_ns: u128) -> Option<u64> {
-    let scaled = delta_bytes.checked_mul(1_000_000_000)?;
-    let rate = scaled / elapsed_ns;
-    u64::try_from(rate)
+fn interface_delta(
+    current: &NetInterface,
+    previous: Option<&NetInterface>,
+) -> Result<Option<(u64, u64)>, IssueCode> {
+    let Some(previous) = previous.filter(|info| info.inode == current.inode && info.link.active())
+    else {
+        return Ok(None);
+    };
+    let rx = current
+        .counters
+        .rx_bytes
+        .checked_sub(previous.counters.rx_bytes);
+    let tx = current
+        .counters
+        .tx_bytes
+        .checked_sub(previous.counters.tx_bytes);
+    rx.zip(tx).map(Some).ok_or(IssueCode::CountersReset)
+}
+
+fn bytes_per_sec_pair(rx: u128, tx: u128, elapsed: u128) -> Result<(u64, u64), IssueCode> {
+    if elapsed == 0 {
+        return Err(IssueCode::NoTimeDelta);
+    }
+    rate_bytes_per_sec(rx, elapsed)
+        .zip(rate_bytes_per_sec(tx, elapsed))
+        .ok_or(IssueCode::MalformedData)
+}
+
+fn wire_counter(bytes: u128) -> Option<u64> {
+    u64::try_from(bytes)
         .ok()
         .filter(|&bytes| bytes <= MAX_SAFE_INTEGER)
+}
+
+fn rate_bytes_per_sec(delta_bytes: u128, elapsed_ns: u128) -> Option<u64> {
+    let scaled = delta_bytes.checked_mul(1_000_000_000)?;
+    wire_counter(scaled / elapsed_ns)
 }

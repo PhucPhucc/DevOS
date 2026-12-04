@@ -3,6 +3,9 @@ name = "devos"
 version = "0.6.0"
 edition = "2024"
 
+[workspace]
+members = ["crates/intel-gpu-perf"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -10,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 futures-lite = "2.6"
 gix = { version = "=0.88.0", default-features = false, features = ["sha1", "sha256", "status"] }
 gtk = "0.18"
+intel-gpu-perf = { path = "crates/intel-gpu-perf" }
 kdl = "4.7.1"
 landlock = "0.4"
 libc = "0.2"

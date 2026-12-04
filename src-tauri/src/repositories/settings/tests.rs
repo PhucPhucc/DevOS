@@ -811,8 +811,8 @@ fn docker_enabled_persists_independently_and_rejects_corrupt_json() {
 
         let enabled = store
             .update(SettingsPatch {
-                motion_preference: None,
                 docker_enabled: Some(true),
+                ..SettingsPatch::default()
             })
             .await
             .unwrap();
@@ -823,7 +823,7 @@ fn docker_enabled_persists_independently_and_rejects_corrupt_json() {
         let motion_updated = store
             .update(SettingsPatch {
                 motion_preference: Some(MotionPreference::Reduced),
-                docker_enabled: None,
+                ..SettingsPatch::default()
             })
             .await
             .unwrap();
@@ -895,6 +895,7 @@ fn v7_to_v8_upgrade_preserves_docker_settings_and_enforces_config_backup_constra
             .update(SettingsPatch {
                 motion_preference: Some(MotionPreference::Reduced),
                 docker_enabled: Some(true),
+                ..SettingsPatch::default()
             })
             .await
             .unwrap();

@@ -15,6 +15,8 @@ use sqlx::{
 
 const MOTION_PREFERENCE_KEY: &str = "motionPreference";
 const DOCKER_ENABLED_KEY: &str = "dockerEnabled";
+const MONITORING_MODE_KEY: &str = "monitoringMode";
+const MONITORING_INTERVAL_KEY: &str = "monitoringIntervalMs";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 static MIGRATIONS: Migrator = sqlx::migrate!();
@@ -27,10 +29,47 @@ pub enum MotionPreference {
     Reduced,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitoringMode {
+    #[default]
+    Adaptive,
+    Continuous,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct MonitoringInterval(u16);
+
+impl Default for MonitoringInterval {
+    fn default() -> Self {
+        Self(2_000)
+    }
+}
+
+impl TryFrom<u16> for MonitoringInterval {
+    type Error = &'static str;
+
+    fn try_from(ms: u16) -> Result<Self, Self::Error> {
+        match ms {
+            1_000 | 2_000 | 5_000 | 10_000 => Ok(Self(ms)),
+            _ => Err("unsupported monitoring interval"),
+        }
+    }
+}
+
+impl From<MonitoringInterval> for u16 {
+    fn from(interval: MonitoringInterval) -> Self {
+        interval.0
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Settings {
     pub motion_preference: MotionPreference,
     pub docker_enabled: bool,
+    pub monitoring_mode: MonitoringMode,
+    pub monitoring_interval_ms: MonitoringInterval,
     pub updated_at: Option<String>,
 }
 
@@ -38,6 +77,8 @@ pub struct Settings {
 pub struct SettingsPatch {
     pub motion_preference: Option<MotionPreference>,
     pub docker_enabled: Option<bool>,
+    pub monitoring_mode: Option<MonitoringMode>,
+    pub monitoring_interval_ms: Option<MonitoringInterval>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -199,8 +240,35 @@ impl SettingsRepository {
 
     pub async fn update(&self, patch: SettingsPatch) -> Result<Settings, SettingsError> {
         let mut transaction = self.pool.begin().await?;
-        if let Some(motion_preference) = patch.motion_preference {
-            let value = serde_json::to_string(&motion_preference)?;
+        for (key, value) in [
+            (
+                MOTION_PREFERENCE_KEY,
+                patch
+                    .motion_preference
+                    .map(|value| serde_json::to_string(&value)),
+            ),
+            (
+                DOCKER_ENABLED_KEY,
+                patch
+                    .docker_enabled
+                    .map(|value| serde_json::to_string(&value)),
+            ),
+            (
+                MONITORING_MODE_KEY,
+                patch
+                    .monitoring_mode
+                    .map(|value| serde_json::to_string(&value)),
+            ),
+            (
+                MONITORING_INTERVAL_KEY,
+                patch
+                    .monitoring_interval_ms
+                    .map(|value| serde_json::to_string(&value)),
+            ),
+        ] {
+            let Some(value) = value.transpose()? else {
+                continue;
+            };
             sqlx::query(
                 "INSERT INTO settings (key, value_json, updated_at)
                  VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -208,21 +276,7 @@ impl SettingsRepository {
                      value_json = excluded.value_json,
                      updated_at = excluded.updated_at",
             )
-            .bind(MOTION_PREFERENCE_KEY)
-            .bind(value)
-            .execute(&mut *transaction)
-            .await?;
-        }
-        if let Some(docker_enabled) = patch.docker_enabled {
-            let value = serde_json::to_string(&docker_enabled)?;
-            sqlx::query(
-                "INSERT INTO settings (key, value_json, updated_at)
-                 VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                 ON CONFLICT(key) DO UPDATE SET
-                     value_json = excluded.value_json,
-                     updated_at = excluded.updated_at",
-            )
-            .bind(DOCKER_ENABLED_KEY)
+            .bind(key)
             .bind(value)
             .execute(&mut *transaction)
             .await?;
@@ -239,7 +293,7 @@ impl SettingsRepository {
     ) -> Result<Settings, SettingsError> {
         self.update(SettingsPatch {
             motion_preference: Some(motion_preference),
-            docker_enabled: None,
+            ..SettingsPatch::default()
         })
         .await
     }
@@ -248,12 +302,15 @@ impl SettingsRepository {
     where
         E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
     {
-        let rows: Vec<(String, String, String)> =
-            sqlx::query_as("SELECT key, value_json, updated_at FROM settings WHERE key IN (?, ?)")
-                .bind(MOTION_PREFERENCE_KEY)
-                .bind(DOCKER_ENABLED_KEY)
-                .fetch_all(executor)
-                .await?;
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT key, value_json, updated_at FROM settings WHERE key IN (?, ?, ?, ?)",
+        )
+        .bind(MOTION_PREFERENCE_KEY)
+        .bind(DOCKER_ENABLED_KEY)
+        .bind(MONITORING_MODE_KEY)
+        .bind(MONITORING_INTERVAL_KEY)
+        .fetch_all(executor)
+        .await?;
 
         let mut settings = Settings::default();
         for (key, value, updated_at) in rows {
@@ -263,6 +320,10 @@ impl SettingsRepository {
                 }
                 DOCKER_ENABLED_KEY => {
                     settings.docker_enabled = serde_json::from_str(&value)?;
+                }
+                MONITORING_MODE_KEY => settings.monitoring_mode = serde_json::from_str(&value)?,
+                MONITORING_INTERVAL_KEY => {
+                    settings.monitoring_interval_ms = serde_json::from_str(&value)?
                 }
                 _ => continue,
             }

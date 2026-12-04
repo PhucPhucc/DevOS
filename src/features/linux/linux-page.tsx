@@ -8,7 +8,7 @@ import { EmptyState } from '../../components/ui/empty-state';
 import { ErrorState } from '../../components/ui/error-state';
 import { FilterBar } from '../../components/ui/filter-bar';
 import { RefreshButton } from '../../components/ui/refresh-button';
-import { getOsInfo, listConfigBackups, listPackages, listUnits, userUnitAction, type ConfigBackup, type InstalledPackage, type OsInfo, type PackageInventory, type PackageReading, type PackageSource, type UnitInventory, type UnitScope, type UserUnitActionRequest, type UserUnitActionResult } from '../../ipc/linux';
+import { getOsInfo, linuxOsQueryKey, listConfigBackups, listPackages, listUnits, userUnitAction, type ConfigBackup, type InstalledPackage, type OsInfo, type PackageInventory, type PackageReading, type PackageSource, type UnitInventory, type UnitScope, type UserUnitActionRequest, type UserUnitActionResult } from '../../ipc/linux';
 import type { IpcError } from '../../ipc/settings';
 import { InventoryPages, SampleTime, inventoryPageSize, issueLabels } from './inventory-display';
 import { LinuxUnits } from './linux-units';
@@ -60,7 +60,7 @@ export function LinuxPage() {
   const dotfilesRefresh = useRef<(() => Promise<unknown>) | null>(null);
   useEffect(() => observeWindowAttention((mode) => setVisible(mode !== 'hidden')), []);
   const os = useQuery<OsInfo, IpcError>({
-    ...queryDefaults, queryKey: ['linux', 'os'], queryFn: getOsInfo, enabled: visible && view === 'overview',
+    ...queryDefaults, queryKey: linuxOsQueryKey, queryFn: getOsInfo, enabled: visible && view === 'overview',
   });
   const packages = useQuery<PackageInventory, IpcError>({
     ...queryDefaults, queryKey: ['linux', 'packages'], queryFn: listPackages, enabled: visible && view === 'packages',

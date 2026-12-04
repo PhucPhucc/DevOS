@@ -192,6 +192,7 @@ fn concurrent_requests_share_a_sample_and_unmap_resets_the_baseline() {
         {
             let mut state = metrics.state.lock().await;
             state.last.as_mut().unwrap().0 -= Duration::from_millis(5_250);
+            *state.last_started.as_mut().unwrap() -= Duration::from_millis(5_250);
             state.baseline.as_mut().unwrap().0 -= Duration::from_millis(5_250);
         }
         fs::write(dir.path().join("stat"), SECOND).unwrap();
@@ -497,7 +498,7 @@ fn disk_io_filters_partitions_zram_and_luks_mappers_and_tracks_baselines() {
 }
 
 #[test]
-fn network_prefers_hardware_nics_handles_lo_only_and_never_leaks_interface_names() {
+fn network_details_report_tunnel_rates_without_counting_them_in_hardware_totals() {
     let dir = fixture();
     fs::create_dir_all(dir.path().join("net")).unwrap();
     fs::create_dir_all(dir.path().join("sys/class/net/wlp0s20f3/device")).unwrap();
@@ -555,10 +556,18 @@ veth999: 88000 20 0 0 0 0 0 0 88000 20 0 0 0 0 0 0
     assert_eq!(second.network.tx_bytes_per_sec, Some(1_000));
     assert_eq!(second.network.total_rx_bytes, Some(16_000));
     assert_eq!(second.network.total_tx_bytes, Some(6_000));
-    let serialized = serde_json::to_string(&second).unwrap();
-    assert!(!serialized.contains("wlp0s20f3"));
-    assert!(!serialized.contains("tun_secret_vpn"));
-    assert!(!serialized.contains("veth999"));
+    let rows = second.network.interfaces.as_ref().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "tun_secret_vpn");
+    assert!(!rows[0].included_in_total);
+    assert_eq!(rows[0].rx_bytes_per_sec, Some(45_000));
+    assert_eq!(rows[1].name, "wlp0s20f3");
+    assert!(rows[1].included_in_total);
+    assert_eq!(rows[1].tx_bytes_per_sec, Some(1_000));
+    let wire = serde_json::to_value(&second.network).unwrap();
+    assert_eq!(wire["interfaces"][1]["linkState"], "up");
+    assert_eq!(wire["interfaces"][1]["totalRxBytes"], 16_000);
+    assert_eq!(wire["interfaces"][1].as_object().unwrap().len(), 10);
 
     // Loopback-only namespace has zero active non-loopback interfaces -> Unavailable(SourceMissing), never Ready 0 B/s.
     let lo_only = "\
@@ -581,6 +590,70 @@ Inter-|   Receive                                                |  Transmit
     assert_eq!(lo_second.network.interface_count, None);
     assert_eq!(lo_second.network.rx_bytes_per_sec, None);
     assert_eq!(lo_second.network.tx_bytes_per_sec, None);
+    assert!(lo_second.network.interfaces.unwrap().is_empty());
+}
+
+#[test]
+fn network_row_baselines_reset_on_replacement_and_report_down_idle_and_reset_separately() {
+    let dir = fixture();
+    let sys = dir.path().join("sys/class/net");
+    let iface = sys.join("eth0");
+    fs::create_dir_all(dir.path().join("net")).unwrap();
+    let create_iface = || {
+        fs::create_dir_all(iface.join("device")).unwrap();
+        fs::write(iface.join("flags"), "0x1\n").unwrap();
+        fs::write(iface.join("operstate"), "up\n").unwrap();
+    };
+    let set_counters = |rx: u64| {
+        fs::write(
+            dir.path().join("net/dev"),
+            format!("Inter-|\n face |\n eth0: {rx} 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n"),
+        )
+        .unwrap();
+    };
+    create_iface();
+    let source = Procfs::fixture(dir.path());
+    let mut state = SamplingState::default();
+    let start = Instant::now();
+    let mut sample = |step| {
+        state
+            .record(
+                source.read(),
+                start + Duration::from_secs(step),
+                String::new(),
+            )
+            .network
+    };
+    set_counters(100);
+    let first = sample(0).interfaces.unwrap().remove(0);
+    assert_eq!(first.status, Status::Initializing);
+    let idle = sample(1).interfaces.unwrap().remove(0);
+    assert_eq!(idle.rx_bytes_per_sec, Some(0));
+
+    fs::rename(&iface, sys.join("old-eth0")).unwrap();
+    create_iface();
+    set_counters(10_000);
+    let replaced = sample(2).interfaces.unwrap().remove(0);
+    assert_ne!(replaced.id, first.id);
+    assert_eq!(replaced.status, Status::Initializing);
+    assert_eq!(replaced.rx_bytes_per_sec, None);
+
+    set_counters(30);
+    let reset = sample(3).interfaces.unwrap().remove(0);
+    assert_eq!(reset.status, Status::Initializing);
+    assert_eq!(reset.issue, Some(IssueCode::CountersReset));
+    assert_eq!(reset.total_rx_bytes, Some(30));
+
+    fs::write(iface.join("operstate"), "down\n").unwrap();
+    let no_active = sample(4);
+    assert_eq!(no_active.issue.unwrap().code, IssueCode::SourceMissing);
+    let down = no_active.interfaces.unwrap().remove(0);
+    assert_eq!(down.link_state, NetLink::Down);
+    assert!(!down.included_in_total);
+    assert_eq!(down.rx_bytes_per_sec, None);
+
+    fs::remove_file(dir.path().join("net/dev")).unwrap();
+    assert!(sample(5).interfaces.is_none());
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::{
 
 use gtk::{
     ButtonsType, MessageDialog, MessageType, ResponseType,
-    prelude::{DialogExt, GtkWindowExt, MessageDialogExt, WidgetExt},
+    prelude::{DialogExt, GtkWindowExt, MessageDialogExt, ObjectExt, WidgetExt},
 };
 use tauri::{
     App, Manager, Runtime, Url, WebviewWindowBuilder, WindowEvent, async_runtime,
@@ -16,12 +16,25 @@ use tauri::{
 };
 
 use crate::{
-    commands::ProfileRunner, linux::dotfiles::DotfileWriteGate, listeners::Listeners,
-    metrics::Metrics, services::ServiceSupervisor,
+    commands::ProfileRunner,
+    linux::dotfiles::DotfileWriteGate,
+    listeners::Listeners,
+    metrics::{Metrics, session::SystemMonitorSession},
+    services::ServiceSupervisor,
 };
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
 const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
+
+fn stop_system_monitor<R: Runtime>(manager: &impl Manager<R>) {
+    if let (Some(session), Some(metrics)) = (
+        manager.try_state::<Arc<SystemMonitorSession>>(),
+        manager.try_state::<Metrics>(),
+    ) {
+        metrics.select_gpu(false);
+        session.stop(&metrics);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ProjectDialogs(
@@ -105,7 +118,10 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
     let window = builder
         .on_navigation(|url| allows_navigation(url, cfg!(dev)))
         .on_new_window(|_, _| NewWindowResponse::Deny)
-        .on_page_load(move |_, page| {
+        .on_page_load(move |window, page| {
+            if page.event() == PageLoadEvent::Started {
+                stop_system_monitor(&window);
+            }
             if page.event() == PageLoadEvent::Finished && allows_navigation(page.url(), cfg!(dev)) {
                 let _ = loaded.try_send(());
             }
@@ -114,8 +130,18 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
 
     if let Some(metrics) = app.try_state::<Metrics>() {
         let metrics = metrics.inner().clone();
+        if let Some(session) = app.try_state::<Arc<SystemMonitorSession>>() {
+            let session = session.inner().clone();
+            let sampling_metrics = metrics.clone();
+            async_runtime::spawn(async move { session.run(sampling_metrics).await });
+        }
+        let handle = app.handle().clone();
         window.with_webview(move |platform| {
             let widget = platform.inner();
+            widget.connect_local("web-process-terminated", false, move |_| {
+                stop_system_monitor(&handle);
+                None
+            });
             if !widget.is_mapped() {
                 metrics.mark_unmapped();
             }
@@ -131,6 +157,7 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
     let closing_prompt_open = Arc::new(AtomicBool::new(false));
     let close_window = window.clone();
     window.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => stop_system_monitor(&close_window),
         WindowEvent::Focused(false) => {
             if let Some(listeners) = &listeners {
                 listeners.mark_inactive();
