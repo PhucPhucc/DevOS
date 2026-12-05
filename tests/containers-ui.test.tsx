@@ -219,6 +219,8 @@ test('disabled integration shows opt-in state without listing containers', () =>
   });
   expect(html).toContain('Docker integration is disabled');
   expect(html).toContain('Enable Docker integration');
+  expect(html).toContain('/run/docker.sock');
+  expect(html).toContain('\\\\.\\pipe\\docker_engine');
   expect(html).not.toContain('api-server');
 });
 
@@ -277,6 +279,52 @@ test('renders distinct socketMissing, permissionDenied, daemonUnavailable, unsup
     selectedContainerId: null,
   });
   expect(missing).toContain('Docker socket not found');
+  expect(missing).toContain('/run/docker.sock');
+
+  const missingWindows = render({
+    inventory: {
+      ...emptyContainerFeed,
+      latest: {
+        ...sampleSnapshot,
+        adapterStatus: 'socketMissing',
+        socketScope: null,
+        containers: [],
+        issues: [
+          {
+            source: 'engine',
+            code: 'READ_FAILED',
+            message:
+              'DevOS checked \\\\.\\pipe\\docker_engine and \\\\.\\pipe\\docker_engine_linux. Start Docker Desktop or Docker Engine on Windows to inspect containers.',
+          },
+        ],
+      },
+      lastUsable: null,
+    },
+    selectedContainerId: null,
+  });
+  expect(missingWindows).toContain('Docker socket not found');
+  expect(missingWindows).toContain('\\\\.\\pipe\\docker_engine');
+  expect(missingWindows).not.toContain('/run/docker.sock');
+
+  const namedPipeHtml = render({
+    inventory: {
+      ...emptyContainerFeed,
+      active: true,
+      latest: { ...sampleSnapshot, socketScope: 'namedPipe' },
+      lastUsable: { ...sampleSnapshot, socketScope: 'namedPipe' },
+    },
+  });
+  expect(namedPipeHtml).toContain('Docker 28.1.0 · Named pipe');
+
+  const rootlessHtml = render({
+    inventory: {
+      ...emptyContainerFeed,
+      active: true,
+      latest: { ...sampleSnapshot, socketScope: 'rootless' },
+      lastUsable: { ...sampleSnapshot, socketScope: 'rootless' },
+    },
+  });
+  expect(rootlessHtml).toContain('Docker 28.1.0 · Rootless socket');
 
   const denied = render({
     inventory: {

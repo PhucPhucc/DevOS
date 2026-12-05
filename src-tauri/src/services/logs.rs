@@ -25,7 +25,9 @@ pub const PANIC_REDACTED_PLACEHOLDER: &str = "[log line omitted due to internal 
 #[cfg(test)]
 pub const TEST_REDACT_PANIC_SENTINEL: &str = "__DEVOS_TEST_INJECT_REDACT_PANIC__";
 
+#[cfg(target_os = "linux")]
 const READ_CHUNK_BYTES: usize = 8_192;
+#[cfg(target_os = "linux")]
 const COOP_YIELD_LINES: usize = 256;
 const SPLIT_BOUNDARY_CARRY_BYTES: usize = 64;
 
@@ -555,6 +557,7 @@ impl StreamFramer {
         guard.push_prepared_entry(self.stream, text, truncated, redacted, timestamp);
     }
 
+    #[cfg(target_os = "linux")]
     fn run_contained(
         &mut self,
         buffer: &StdMutex<RunLogBuffer>,
@@ -652,6 +655,7 @@ fn utc_timestamp_now() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
+#[cfg(target_os = "linux")]
 pub async fn read_stream_loop(
     mut receiver: tokio::net::unix::pipe::Receiver,
     stream: LogStream,
@@ -2734,6 +2738,7 @@ mod tests {
         assert!(!idle_tail.gap_before_cursor);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_stream_loop_yields_cooperatively_during_short_line_flood() {
         let rt = tokio::runtime::Builder::new_current_thread()

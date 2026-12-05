@@ -1,3 +1,13 @@
+#[path = "lease.rs"]
+pub mod lease;
+#[path = "logs.rs"]
+pub mod logs;
+
+pub use self::logs::{
+    LogBufferStatus, LogQueryCursor, LogStream, LogUnavailableReason, MAX_RUN_LOG_BYTES,
+    ServiceLogEntryDto, ServiceRunLogsDto,
+};
+
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -34,9 +44,6 @@ use crate::repositories::settings::storage_path::{
     apply_owner_only_dacl_to_handle, ensure_storage_dir, validate_private_file_handle,
 };
 
-pub const MAX_RUN_LOG_BYTES: usize = 1_048_576;
-pub const DEFAULT_LOG_QUERY_LIMIT: u16 = 500;
-pub const MAX_LOG_QUERY_LIMIT: u16 = 1_000;
 const RECENT_RUNS_LIMIT: i64 = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,106 +77,6 @@ pub struct ServiceHealthDto {
     pub latency_ms: Option<u64>,
     pub consecutive_failures: u32,
     pub failure_reason: Option<HealthFailureReason>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LogStream {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LogBufferStatus {
-    Available,
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LogUnavailableReason {
-    SupervisorUnavailable,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceLogEntryDto {
-    pub sequence: u64,
-    pub timestamp: String,
-    pub stream: LogStream,
-    pub text: String,
-    pub truncated: bool,
-    pub redacted: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceRunLogsDto {
-    pub service_id: String,
-    pub run_id: String,
-    pub status: LogBufferStatus,
-    pub unavailable_reason: Option<LogUnavailableReason>,
-    pub entries: Vec<ServiceLogEntryDto>,
-    pub first_retained_sequence: Option<u64>,
-    pub last_sequence: u64,
-    pub has_more_before: bool,
-    pub gap_before_cursor: bool,
-    pub retained_bytes: usize,
-    pub max_bytes: usize,
-    pub dropped_lines: u64,
-    pub dropped_bytes: u64,
-    pub truncated_lines: u64,
-    pub redacted_count: u64,
-}
-
-impl ServiceRunLogsDto {
-    pub fn unavailable(service_id: String, run_id: String, reason: LogUnavailableReason) -> Self {
-        Self {
-            service_id,
-            run_id,
-            status: LogBufferStatus::Unavailable,
-            unavailable_reason: Some(reason),
-            entries: Vec::new(),
-            first_retained_sequence: None,
-            last_sequence: 0,
-            has_more_before: false,
-            gap_before_cursor: false,
-            retained_bytes: 0,
-            max_bytes: MAX_RUN_LOG_BYTES,
-            dropped_lines: 0,
-            dropped_bytes: 0,
-            truncated_lines: 0,
-            redacted_count: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LogQueryCursor {
-    pub after_sequence: Option<u64>,
-    pub before_sequence: Option<u64>,
-    pub limit: usize,
-}
-
-impl LogQueryCursor {
-    pub fn validate(
-        after_sequence: Option<u64>,
-        before_sequence: Option<u64>,
-        limit: Option<u16>,
-    ) -> Result<Self, &'static str> {
-        if after_sequence.is_some() && before_sequence.is_some() {
-            return Err("Specify at most one of afterSequence or beforeSequence.");
-        }
-        let clamped_limit = limit
-            .unwrap_or(DEFAULT_LOG_QUERY_LIMIT)
-            .clamp(1, MAX_LOG_QUERY_LIMIT) as usize;
-        Ok(Self {
-            after_sequence,
-            before_sequence,
-            limit: clamped_limit,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

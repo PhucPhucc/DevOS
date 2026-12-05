@@ -1,13 +1,12 @@
 use std::{
-    future::{Future, poll_fn},
+    future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
-    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -20,9 +19,11 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{Notify, watch},
+    sync::watch,
 };
 
+pub(crate) use super::lease::race_with_cancel;
+pub use super::lease::{OBSERVER_LEASE_DURATION, ObserverLease};
 use crate::repositories::services::validation::validate_health_url;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -32,7 +33,6 @@ pub const INITIAL_PROBE_DELAY: Duration = Duration::from_millis(250);
 pub const BOOT_PROBE_INTERVAL: Duration = Duration::from_millis(1_000);
 pub const STEADY_PROBE_INTERVAL: Duration = Duration::from_millis(2_000);
 pub const BOOT_CONNECTION_REFUSED_RETRIES: u32 = 4;
-pub const OBSERVER_LEASE_DURATION: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -308,74 +308,6 @@ impl Default for HealthProbeSchedule {
     }
 }
 
-pub struct ObserverLease {
-    state: StdMutex<ObserverLeaseState>,
-    notify: Notify,
-}
-
-struct ObserverLeaseState {
-    last_observed_at: Option<tokio::time::Instant>,
-    lease_duration: Duration,
-}
-
-impl Default for ObserverLease {
-    fn default() -> Self {
-        Self::new(OBSERVER_LEASE_DURATION)
-    }
-}
-
-impl ObserverLease {
-    pub fn new(lease_duration: Duration) -> Self {
-        Self {
-            state: StdMutex::new(ObserverLeaseState {
-                last_observed_at: None,
-                lease_duration,
-            }),
-            notify: Notify::new(),
-        }
-    }
-
-    pub fn refresh(&self) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.last_observed_at = Some(tokio::time::Instant::now());
-        }
-        self.notify.notify_waiters();
-    }
-
-    pub fn is_observed_now(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(last) = state.last_observed_at else {
-            return false;
-        };
-        tokio::time::Instant::now().saturating_duration_since(last) <= state.lease_duration
-    }
-
-    #[cfg(test)]
-    pub fn set_lease_duration_for_test(&self, duration: Duration) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.lease_duration = duration;
-    }
-
-    pub async fn wait_until_observed_or_cancelled(
-        &self,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> bool {
-        loop {
-            let notified = self.notify.notified();
-            if *cancel_rx.borrow() {
-                return false;
-            }
-            if self.is_observed_now() {
-                return true;
-            }
-            if race_with_cancel(notified, cancel_rx).await.is_none() {
-                return false;
-            }
-        }
-    }
-}
-
 pub trait HealthProber: Send + Sync + 'static {
     fn probe<'a>(
         &'a self,
@@ -486,27 +418,6 @@ async fn sleep_or_cancel(duration: Duration, cancel_rx: &mut watch::Receiver<boo
     race_with_cancel(tokio::time::sleep(duration), cancel_rx)
         .await
         .is_some()
-}
-
-pub(crate) async fn race_with_cancel<T, F: Future<Output = T>>(
-    fut: F,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Option<T> {
-    if *cancel_rx.borrow() {
-        return None;
-    }
-    let mut fut = pin!(fut);
-    let mut cancelled = pin!(cancel_rx.wait_for(|&flag| flag));
-    poll_fn(|cx| {
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        if let Poll::Ready(output) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(output));
-        }
-        Poll::Pending
-    })
-    .await
 }
 
 fn utc_now_string() -> String {

@@ -10,7 +10,7 @@ export type AdapterStatus =
   | 'daemonUnavailable'
   | 'unsupportedApi';
 
-export type SocketScope = 'system' | 'rootless';
+export type SocketScope = 'system' | 'rootless' | 'namedPipe';
 
 export type ContainerState =
   | 'running'

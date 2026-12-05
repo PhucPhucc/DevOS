@@ -2287,7 +2287,7 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
     let main = app.get_webview_window("main").unwrap();
     main.show().unwrap();
 
-    // Containers enabled -> truthful daemonUnavailable / DOCKER_UNAVAILABLE
+    // Containers enabled -> real Windows named-pipe probe (`\\.\pipe\docker_engine`)
     invoke(
         &main,
         "update_settings",
@@ -2296,37 +2296,63 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
     )
     .unwrap();
     let containers = invoke(&main, "list_containers", APP_ORIGIN, json!({})).unwrap();
-    assert_eq!(containers["adapterStatus"], "daemonUnavailable");
-    assert_eq!(
-        invoke(
-            &main,
+    let adapter_status = containers["adapterStatus"].as_str().unwrap();
+    assert!(
+        matches!(
+            adapter_status,
+            "socketMissing"
+                | "available"
+                | "daemonUnavailable"
+                | "permissionDenied"
+                | "unsupportedApi"
+        ),
+        "unexpected Windows adapterStatus: {adapter_status}"
+    );
+    if adapter_status == "socketMissing" {
+        assert!(containers["socketScope"].is_null());
+        assert!(
+            containers["issues"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(r"\\.\pipe\docker_engine"),
+            "expected Windows named pipe message: {}",
+            containers["issues"]
+        );
+    } else if adapter_status == "available" {
+        assert_eq!(containers["socketScope"], "namedPipe");
+    }
+    for (cmd, payload) in [
+        (
             "get_container_details",
-            APP_ORIGIN,
-            json!({"containerId": "abcdef012345"})
-        )
-        .unwrap_err()["code"],
-        "DOCKER_UNAVAILABLE"
-    );
-    assert_eq!(
-        invoke(
-            &main,
+            json!({"containerId": "abcdef012345"}),
+        ),
+        (
             "container_action",
-            APP_ORIGIN,
-            json!({"containerId": "abcdef012345", "action": "start"})
-        )
-        .unwrap_err()["code"],
-        "DOCKER_UNAVAILABLE"
-    );
-    assert_eq!(
-        invoke(
-            &main,
-            "get_container_logs",
-            APP_ORIGIN,
-            json!({"containerId": "abcdef012345"})
-        )
-        .unwrap_err()["code"],
-        "DOCKER_UNAVAILABLE"
-    );
+            json!({"containerId": "abcdef012345", "action": "start"}),
+        ),
+        ("get_container_logs", json!({"containerId": "abcdef012345"})),
+    ] {
+        let code = invoke(&main, cmd, APP_ORIGIN, payload).unwrap_err()["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            matches!(
+                code.as_str(),
+                "DOCKER_UNAVAILABLE" | "PERMISSION_DENIED" | "CONTAINER_NOT_FOUND"
+            ),
+            "unexpected error code for {cmd}: {code}"
+        );
+    }
+    invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"dockerEnabled": false}),
+    )
+    .unwrap();
+    let disabled_again = invoke(&main, "list_containers", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(disabled_again["adapterStatus"], "disabled");
 
     // Linux inventory & dotfiles -> truthful unavailable / sourceMissing
     let os_info = invoke(&main, "get_os_info", APP_ORIGIN, json!({})).unwrap();

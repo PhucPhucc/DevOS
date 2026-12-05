@@ -1,3 +1,6 @@
+#[path = "denylist.rs"]
+mod denylist;
+
 use std::path::Path;
 
 use serde::Serialize;
@@ -8,6 +11,8 @@ use self::{env::EnvPreviewDto, validation::ManifestSource};
 
 pub mod env {
     use serde::Serialize;
+
+    pub use super::denylist::is_denied_env_name;
 
     #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
     #[serde(rename_all = "camelCase")]

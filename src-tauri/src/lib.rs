@@ -1,8 +1,4 @@
 pub mod commands;
-#[cfg(target_os = "linux")]
-pub mod containers;
-#[cfg(windows)]
-#[path = "containers/windows.rs"]
 pub mod containers;
 #[cfg(target_os = "linux")]
 mod editor;

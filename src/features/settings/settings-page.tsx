@@ -225,7 +225,7 @@ function DockerIntegrationForm({ confirmed }: { confirmed: Settings }) {
         </div>
       </fieldset>
       <p className="muted">
-        Read-only local Docker Unix socket inventory (<code>/run/docker.sock</code>). DevOS uses your existing socket permissions and never runs privileged commands.
+        Local Docker inventory over <code>/run/docker.sock</code> on Linux or <code>\\.\pipe\docker_engine</code> on Windows. DevOS uses your existing session permissions and never runs privileged commands.
       </p>
       {save.isError && pendingHere && <ErrorState message={'Could not save changes. ' + save.error.message} />}
       <div className="motion-save">

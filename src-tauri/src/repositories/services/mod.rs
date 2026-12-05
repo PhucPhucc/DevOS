@@ -1,3 +1,4 @@
+mod denylist;
 pub mod env;
 pub mod manifest;
 pub mod validation;

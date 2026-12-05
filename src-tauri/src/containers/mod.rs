@@ -1,7 +1,11 @@
+mod http_framing;
 pub(crate) mod logs;
+#[cfg(windows)]
+mod named_pipe_http;
 mod sanitize;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
 mod unix_http;
 
 use std::{
@@ -22,17 +26,24 @@ use crate::{
 
 pub(crate) use self::logs::ContainerLogsDto;
 
+#[cfg(windows)]
+use self::named_pipe_http::{
+    VerifiedSocket, get_json_bytes, open_get_stream, post_empty, resolve_docker_socket,
+};
+#[cfg(target_os = "linux")]
+use self::unix_http::{
+    VerifiedSocket, get_json_bytes, open_get_stream, post_empty, resolve_docker_socket,
+};
 use self::{
+    http_framing::{
+        HttpBodyReader, MAX_ACTION_ERROR_BYTES, MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES,
+        ProbeError, SocketScope, action_deadline, default_deadline,
+    },
     logs::ContainerLogManager,
     sanitize::{
         build_env_preview, clamp_safe_u64, extract_compose_metadata, format_unix_rfc3339,
         sanitize_command_string, sanitize_command_tokens, sanitize_display_text,
         sanitize_docker_timestamp, sanitize_optional_display, validate_container_id,
-    },
-    unix_http::{
-        HttpBodyReader, MAX_ACTION_ERROR_BYTES, MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES,
-        ProbeError, SocketScope, VerifiedSocket, action_deadline, default_deadline, get_json_bytes,
-        open_get_stream, post_empty, resolve_docker_socket,
     },
 };
 
@@ -72,9 +83,9 @@ pub(crate) trait DockerSource: Send + Sync {
     ) -> BoxFuture<'a, Result<(u16, HttpBodyReader), ProbeError>>;
 }
 
-struct UnixDockerSource;
+struct DefaultDockerSource;
 
-impl DockerSource for UnixDockerSource {
+impl DockerSource for DefaultDockerSource {
     fn resolve_socket(&self) -> Result<VerifiedSocket, ProbeError> {
         resolve_docker_socket()
     }
@@ -507,7 +518,7 @@ pub(crate) struct Containers {
 
 impl Default for Containers {
     fn default() -> Self {
-        Self::with_source(Arc::new(UnixDockerSource))
+        Self::with_source(Arc::new(DefaultDockerSource))
     }
 }
 
@@ -1004,7 +1015,10 @@ impl Containers {
             .await
         {
             Ok(bytes) => bytes,
-            Err(error) => return snapshot_from_probe_error(sampled_at, Some(socket.scope), error),
+            Err(error) => {
+                let scope = (!matches!(error, ProbeError::SocketMissing)).then_some(socket.scope);
+                return snapshot_from_probe_error(sampled_at, scope, error);
+            }
         };
 
         let negotiated = match parse_and_negotiate_version(&version_bytes) {
@@ -1203,7 +1217,17 @@ fn snapshot_from_probe_error(
     error: ProbeError,
 ) -> ContainerInventorySnapshot {
     let (adapter_status, issue) = match error {
-        ProbeError::SocketMissing => (AdapterStatus::SocketMissing, None),
+        ProbeError::SocketMissing => {
+            #[cfg(windows)]
+            let missing_issue = Some(ContainerIssue {
+                source: ContainerIssueSource::Engine,
+                code: ContainerIssueCode::ReadFailed,
+                message: r"DevOS checked \\.\pipe\docker_engine and \\.\pipe\docker_engine_linux. Start Docker Desktop or Docker Engine on Windows to inspect containers.".to_owned(),
+            });
+            #[cfg(not(windows))]
+            let missing_issue = None;
+            (AdapterStatus::SocketMissing, missing_issue)
+        }
         ProbeError::PermissionDenied => (AdapterStatus::PermissionDenied, None),
         ProbeError::DaemonUnavailable => (AdapterStatus::DaemonUnavailable, None),
         ProbeError::Timeout => (
@@ -1211,6 +1235,10 @@ fn snapshot_from_probe_error(
             Some(ContainerIssue {
                 source: ContainerIssueSource::Engine,
                 code: ContainerIssueCode::Timeout,
+                #[cfg(windows)]
+                message: r"Docker Desktop named pipe (\\.\pipe\docker_engine) timed out."
+                    .to_owned(),
+                #[cfg(not(windows))]
                 message: "Docker Engine socket timed out.".to_owned(),
             }),
         ),
@@ -1291,9 +1319,12 @@ fn map_detail_error(error: ProbeError) -> ContainerDetailError {
         ProbeError::PermissionDenied => ContainerDetailError::PermissionDenied,
         ProbeError::Timeout => ContainerDetailError::Timeout,
         ProbeError::NotFound => ContainerDetailError::NotFound,
-        ProbeError::SocketMissing => {
-            ContainerDetailError::Unavailable("Docker Engine socket was not found.".to_owned())
-        }
+        ProbeError::SocketMissing => ContainerDetailError::Unavailable(
+            #[cfg(windows)]
+            r"Docker Desktop named pipe (\\.\pipe\docker_engine) was not found.".to_owned(),
+            #[cfg(not(windows))]
+            "Docker Engine socket was not found.".to_owned(),
+        ),
         ProbeError::DaemonUnavailable => {
             ContainerDetailError::Unavailable("Docker Engine daemon is not responding.".to_owned())
         }
@@ -1311,9 +1342,12 @@ fn map_action_probe_error(error: ProbeError) -> ContainerActionError {
         ProbeError::PermissionDenied => ContainerActionError::PermissionDenied,
         ProbeError::Timeout => ContainerActionError::Timeout,
         ProbeError::NotFound => ContainerActionError::NotFound,
-        ProbeError::SocketMissing => {
-            ContainerActionError::Unavailable("Docker Engine socket was not found.".to_owned())
-        }
+        ProbeError::SocketMissing => ContainerActionError::Unavailable(
+            #[cfg(windows)]
+            r"Docker Desktop named pipe (\\.\pipe\docker_engine) was not found.".to_owned(),
+            #[cfg(not(windows))]
+            "Docker Engine socket was not found.".to_owned(),
+        ),
         ProbeError::DaemonUnavailable => {
             ContainerActionError::Unavailable("Docker Engine daemon is not responding.".to_owned())
         }
@@ -1361,6 +1395,35 @@ struct DockerErrorPayload {
     message: Option<String>,
 }
 
+fn contains_host_path(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("/home/")
+        || lower.contains("/run/")
+        || lower.contains("/var/")
+        || lower.contains("/mnt/")
+        || lower.contains("/host_mnt/")
+        || lower.contains("/users/")
+        || lower.contains(r"\users\")
+        || lower.contains(r"\\")
+    {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_alphabetic()
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || (bytes[i + 2] == b'/' && bytes.get(i + 3) != Some(&b'/')))
+        {
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            if prev_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_sanitized_docker_error_text(body: &[u8]) -> Option<String> {
     let payload = serde_json::from_slice::<DockerErrorPayload>(body).ok()?;
     let trimmed = payload.message?.trim().to_owned();
@@ -1368,6 +1431,9 @@ fn extract_sanitized_docker_error_text(body: &[u8]) -> Option<String> {
         return None;
     }
     let (redacted, _) = redact_log_line(&trimmed, &mut false);
+    if contains_host_path(&redacted) {
+        return None;
+    }
     let sanitized = sanitize_display_text(&redacted, 180);
     if sanitized.contains("/home/") || sanitized.contains("/run/") || sanitized.contains("/var/") {
         return None;
@@ -1382,9 +1448,12 @@ fn map_log_probe_error(error: ProbeError) -> ContainerLogError {
             "Docker Engine timed out while opening the container log stream.".to_owned(),
         ),
         ProbeError::NotFound => ContainerLogError::NotFound,
-        ProbeError::SocketMissing => {
-            ContainerLogError::Unavailable("Docker Engine socket was not found.".to_owned())
-        }
+        ProbeError::SocketMissing => ContainerLogError::Unavailable(
+            #[cfg(windows)]
+            r"Docker Desktop named pipe (\\.\pipe\docker_engine) was not found.".to_owned(),
+            #[cfg(not(windows))]
+            "Docker Engine socket was not found.".to_owned(),
+        ),
         ProbeError::DaemonUnavailable => {
             ContainerLogError::Unavailable("Docker Engine daemon is not responding.".to_owned())
         }

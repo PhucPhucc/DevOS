@@ -11,9 +11,9 @@ use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 use crate::{
-    containers::unix_http::{HttpBodyReader, ProbeError},
+    containers::http_framing::{HttpBodyReader, ProbeError},
     services::{
-        health::{ObserverLease, race_with_cancel},
+        lease::{ObserverLease, race_with_cancel},
         logs::{
             LogBufferStatus, LogQueryCursor, LogStream, MAX_RUN_LOG_BYTES,
             PARTIAL_LINE_FLUSH_INTERVAL, RunLogBuffer, ServiceLogEntryDto, StreamFramer,
@@ -438,6 +438,10 @@ fn map_stream_probe_error(err: ProbeError) -> (ContainerLogUnavailableReason, St
         ),
         ProbeError::PermissionDenied => (
             ContainerLogUnavailableReason::PermissionDenied,
+            #[cfg(windows)]
+            "Permission denied reading container logs from the Docker Desktop named pipe."
+                .to_owned(),
+            #[cfg(not(windows))]
             "Permission denied reading container logs from the Docker socket.".to_owned(),
         ),
         ProbeError::SocketMissing | ProbeError::DaemonUnavailable | ProbeError::Timeout => (

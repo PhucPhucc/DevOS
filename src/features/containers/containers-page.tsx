@@ -182,6 +182,7 @@ function adapterBannerInfo(
       return {
         title: 'Docker socket not found',
         detail:
+          engineIssue?.message ??
           'DevOS checked /run/docker.sock and $XDG_RUNTIME_DIR/docker.sock. Start Docker Engine or install Docker locally to inspect containers.',
         tone: 'neutral',
       };
@@ -258,7 +259,12 @@ function feedStatusSummary(
       warning: latest.issues.map((issue) => issue.message).join(' '),
     };
   }
-  const scopeLabel = latest.socketScope === 'rootless' ? 'Rootless socket' : 'System socket';
+  const scopeLabel =
+    latest.socketScope === 'rootless'
+      ? 'Rootless socket'
+      : latest.socketScope === 'namedPipe'
+        ? 'Named pipe'
+        : 'System socket';
   const versionLabel = latest.engineVersion ? `Docker ${latest.engineVersion}` : 'Docker Engine';
   return {
     label: `${versionLabel} · ${scopeLabel}`,
@@ -751,12 +757,13 @@ export function ContainersScreen({
         <div className="containers-disabled-shell">
           <EmptyState
             title="Docker integration is disabled"
-            detail="Enable opt-in Docker inventory to inspect local containers, Compose stacks, images, networks, and volumes over the local Unix socket."
+            detail="Enable opt-in Docker inventory to inspect local containers, Compose stacks, images, networks, and volumes over the local Docker endpoint."
           >
             <p className="muted">
-              DevOS connects read-only to <code>/run/docker.sock</code> (or rootless{' '}
-              <code>$XDG_RUNTIME_DIR/docker.sock</code>) using your existing permissions and never
-              modifies host groups or runs privileged commands.
+              DevOS connects locally to <code>/run/docker.sock</code> (or rootless{' '}
+              <code>$XDG_RUNTIME_DIR/docker.sock</code> on Linux) or{' '}
+              <code>\\.\pipe\docker_engine</code> on Windows using your existing permissions and
+              never modifies host groups or runs privileged commands.
             </p>
             {enableError && <ErrorState message={enableError} />}
             <div className="containers-optin-actions">

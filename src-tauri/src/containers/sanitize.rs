@@ -1,7 +1,6 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Component, Path},
-};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(windows))]
+use std::path::{Component, Path};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -273,7 +272,8 @@ pub fn extract_compose_metadata(
     })
 }
 
-fn correlate_project_id(working_dir: &str, projects: &[Project]) -> Option<String> {
+#[cfg(not(windows))]
+pub(super) fn correlate_project_id(working_dir: &str, projects: &[Project]) -> Option<String> {
     let trimmed = working_dir.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
@@ -293,4 +293,87 @@ fn correlate_project_id(working_dir: &str, projects: &[Project]) -> Option<Strin
         .filter(|project| candidate.starts_with(Path::new(project.canonical_path())))
         .max_by_key(|project| project.canonical_path().len())
         .map(|project| project.id().to_owned())
+}
+
+#[cfg(windows)]
+fn parse_windows_drive_segments(raw: &str, allow_wsl_mnt: bool) -> Option<(char, Vec<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let (drive, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        ((bytes[0] as char).to_ascii_uppercase(), &trimmed[3..])
+    } else if allow_wsl_mnt && let Some(after_mnt) = trimmed.strip_prefix("/mnt/") {
+        let mut chars = after_mnt.chars();
+        let drive_char = chars.next()?;
+        if !drive_char.is_ascii_alphabetic() {
+            return None;
+        }
+        let remainder = match chars.next() {
+            None => "",
+            Some('/') => chars.as_str(),
+            _ => return None,
+        };
+        if remainder.contains('\\') {
+            return None;
+        }
+        (drive_char.to_ascii_uppercase(), remainder)
+    } else {
+        return None;
+    };
+
+    let mut segments = Vec::new();
+    for segment in rest.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains(':') {
+            return None;
+        }
+        segments.push(segment);
+    }
+
+    if segments.is_empty() {
+        return None;
+    }
+    Some((drive, segments))
+}
+
+#[cfg(windows)]
+fn segments_equal_case_insensitive(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right) || left.to_lowercase() == right.to_lowercase()
+}
+
+#[cfg(windows)]
+pub(super) fn correlate_project_id(working_dir: &str, projects: &[Project]) -> Option<String> {
+    let (cand_drive, cand_segments) = parse_windows_drive_segments(working_dir, true)?;
+
+    projects
+        .iter()
+        .filter(|project| project.root_state() == RootState::Available)
+        .filter_map(|project| {
+            let (proj_drive, proj_segments) =
+                parse_windows_drive_segments(project.canonical_path(), false)?;
+            if cand_drive != proj_drive || cand_segments.len() < proj_segments.len() {
+                return None;
+            }
+            let matches_prefix = cand_segments[..proj_segments.len()]
+                .iter()
+                .zip(&proj_segments)
+                .all(|(a, b)| segments_equal_case_insensitive(a, b));
+            matches_prefix.then_some((proj_segments.len(), project.canonical_path().len(), project))
+        })
+        .max_by_key(|(seg_len, char_len, _)| (*seg_len, *char_len))
+        .map(|(_, _, project)| project.id().to_owned())
 }

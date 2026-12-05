@@ -1,4 +1,5 @@
 pub mod health;
+pub mod lease;
 pub mod logs;
 pub mod pidfd;
 pub mod shim;
