@@ -1,3 +1,5 @@
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;

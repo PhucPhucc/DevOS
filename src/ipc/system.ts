@@ -50,7 +50,7 @@ export type LoadAverageMetric =
 export type StorageMount = {
   id: 'root' | 'home';
   label: string;
-  mountPoint: '/' | '/home';
+  mountPoint: string;
   filesystem: string;
   sharedHome: boolean;
   totalBytes: number;
@@ -137,6 +137,7 @@ export type ProcessSignalOutcome = 'sent' | 'cancelled' | 'alreadyExited';
 
 export type ProcessSignalResult = {
   outcome: ProcessSignalOutcome;
+  message?: string;
 };
 
 export type ProcessesSnapshot = {

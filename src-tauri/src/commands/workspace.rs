@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 use gtk::{
     ButtonsType, FileChooserAction, FileChooserDialog, MessageDialog, MessageType, ResponseType,
     prelude::*,
@@ -14,7 +15,10 @@ use super::{
 };
 use crate::{
     git_status::{self, GitStatus, Unavailable},
-    repositories::projects::{Project, ProjectError, RootState},
+    repositories::{
+        projects::{Project, ProjectError, RootState},
+        services::validation::display_path_text,
+    },
     services::ServiceSupervisor,
 };
 
@@ -68,28 +72,41 @@ pub(super) async fn register_project<R: Runtime>(
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?.projects();
 
-    let Some(path) = on_main_window(&webview, |parent| {
-        let chooser = FileChooserDialog::with_buttons(
-            Some("Register project"),
-            Some(parent),
-            FileChooserAction::SelectFolder,
-            &[
-                ("Cancel", ResponseType::Cancel),
-                ("Register", ResponseType::Accept),
-            ],
-        );
-        chooser.set_modal(true);
-        chooser.set_local_only(true);
-        let result = if chooser.run() == ResponseType::Accept {
-            chooser.filename().map(Some).ok_or_else(unsupported_path)
-        } else {
-            Ok(None::<PathBuf>)
-        };
-        chooser.close();
-        result
-    })
-    .await?
-    else {
+    let picked = {
+        #[cfg(target_os = "linux")]
+        {
+            on_main_window(&webview, |parent| {
+                let chooser = FileChooserDialog::with_buttons(
+                    Some("Register project"),
+                    Some(parent),
+                    FileChooserAction::SelectFolder,
+                    &[
+                        ("Cancel", ResponseType::Cancel),
+                        ("Register", ResponseType::Accept),
+                    ],
+                );
+                chooser.set_modal(true);
+                chooser.set_local_only(true);
+                let result = if chooser.run() == ResponseType::Accept {
+                    chooser.filename().map(Some).ok_or_else(unsupported_path)
+                } else {
+                    Ok(None::<PathBuf>)
+                };
+                chooser.close();
+                result
+            })
+            .await?
+        }
+        #[cfg(windows)]
+        {
+            on_main_window(&webview, |owner| {
+                crate::windows_dialogs::pick_folder(owner, "Register project", "Register", None)
+                    .map_err(|_| window_unavailable())
+            })
+            .await?
+        }
+    };
+    let Some(path) = picked else {
         return Ok(RegisterResult::Cancelled);
     };
 
@@ -131,33 +148,49 @@ pub(super) async fn reverify_project<R: Runtime>(
         .await
         .map_err(supervisor_error)?;
     reverify_with_picker(repository, input.project_id, async |initial_path| {
-        on_main_window(&webview, move |parent| {
-            let chooser = FileChooserDialog::with_buttons(
-                Some("Reverify project folder"),
-                Some(parent),
-                FileChooserAction::SelectFolder,
-                &[
-                    ("Cancel", ResponseType::Cancel),
-                    ("Reverify", ResponseType::Accept),
-                ],
-            );
-            chooser.set_modal(true);
-            chooser.set_local_only(true);
-            chooser.set_default_response(ResponseType::Cancel);
-            if !chooser.set_filename(&initial_path)
-                && let Some(parent_dir) = std::path::Path::new(&initial_path).parent()
-            {
-                let _ = chooser.set_current_folder(parent_dir);
-            }
-            let result = if chooser.run() == ResponseType::Accept {
-                chooser.filename().map(Some).ok_or_else(unsupported_path)
-            } else {
-                Ok(None::<PathBuf>)
-            };
-            chooser.close();
-            result
-        })
-        .await
+        #[cfg(target_os = "linux")]
+        {
+            on_main_window(&webview, move |parent| {
+                let chooser = FileChooserDialog::with_buttons(
+                    Some("Reverify project folder"),
+                    Some(parent),
+                    FileChooserAction::SelectFolder,
+                    &[
+                        ("Cancel", ResponseType::Cancel),
+                        ("Reverify", ResponseType::Accept),
+                    ],
+                );
+                chooser.set_modal(true);
+                chooser.set_local_only(true);
+                chooser.set_default_response(ResponseType::Cancel);
+                if !chooser.set_filename(&initial_path)
+                    && let Some(parent_dir) = std::path::Path::new(&initial_path).parent()
+                {
+                    let _ = chooser.set_current_folder(parent_dir);
+                }
+                let result = if chooser.run() == ResponseType::Accept {
+                    chooser.filename().map(Some).ok_or_else(unsupported_path)
+                } else {
+                    Ok(None::<PathBuf>)
+                };
+                chooser.close();
+                result
+            })
+            .await
+        }
+        #[cfg(windows)]
+        {
+            on_main_window(&webview, move |owner| {
+                crate::windows_dialogs::pick_folder(
+                    owner,
+                    "Reverify project folder",
+                    "Reverify",
+                    Some(&initial_path),
+                )
+                .map_err(|_| window_unavailable())
+            })
+            .await
+        }
     })
     .await
 }
@@ -256,24 +289,43 @@ pub(super) async fn remove_project<R: Runtime>(
         "Remove this folder from the Workspace registry? Its files will stay on disk.\n\n{services_note}\n\n{}",
         display_path(&target)
     );
-    let confirmed = on_main_window(&webview, move |parent| {
-        let dialog = MessageDialog::builder()
-            .transient_for(parent)
-            .modal(true)
-            .message_type(MessageType::Warning)
-            .buttons(ButtonsType::None)
-            .title("Remove project")
-            .text("Remove project?")
-            .secondary_text(description)
-            .build();
-        dialog.add_button("Cancel", ResponseType::Cancel);
-        dialog.add_button("Remove", ResponseType::Accept);
-        dialog.set_default_response(ResponseType::Cancel);
-        let confirmed = dialog.run() == ResponseType::Accept;
-        dialog.close();
-        Ok(confirmed)
-    })
-    .await?;
+    let confirmed = {
+        #[cfg(target_os = "linux")]
+        {
+            on_main_window(&webview, move |parent| {
+                let dialog = MessageDialog::builder()
+                    .transient_for(parent)
+                    .modal(true)
+                    .message_type(MessageType::Warning)
+                    .buttons(ButtonsType::None)
+                    .title("Remove project")
+                    .text("Remove project?")
+                    .secondary_text(description)
+                    .build();
+                dialog.add_button("Cancel", ResponseType::Cancel);
+                dialog.add_button("Remove", ResponseType::Accept);
+                dialog.set_default_response(ResponseType::Cancel);
+                let confirmed = dialog.run() == ResponseType::Accept;
+                dialog.close();
+                Ok(confirmed)
+            })
+            .await?
+        }
+        #[cfg(windows)]
+        {
+            on_main_window(&webview, move |owner| {
+                crate::windows_dialogs::confirm_warning(
+                    owner,
+                    "Remove project",
+                    "Remove project?",
+                    &description,
+                    "Remove",
+                )
+                .map_err(|_| window_unavailable())
+            })
+            .await?
+        }
+    };
 
     if !confirmed {
         return Ok(RemoveResult::Cancelled);
@@ -303,6 +355,7 @@ pub(super) fn validate<T: serde::de::DeserializeOwned, R: Runtime>(
     )
 }
 
+#[cfg(target_os = "linux")]
 pub(super) async fn on_main_window<T: Send + 'static, R: Runtime>(
     webview: &Webview<R>,
     run: impl FnOnce(&gtk::ApplicationWindow) -> Result<T, IpcError> + Send + 'static,
@@ -321,22 +374,27 @@ pub(super) async fn on_main_window<T: Send + 'static, R: Runtime>(
     receiver.recv().await.ok_or_else(window_unavailable)?
 }
 
+#[cfg(windows)]
+pub(super) async fn on_main_window<T: Send + 'static, R: Runtime>(
+    webview: &Webview<R>,
+    run: impl FnOnce(windows::Win32::Foundation::HWND) -> Result<T, IpcError> + Send + 'static,
+) -> Result<T, IpcError> {
+    let (sender, mut receiver) = channel(1);
+    let window = webview.window();
+    webview
+        .run_on_main_thread(move || {
+            let result = window
+                .hwnd()
+                .map_err(|_| window_unavailable())
+                .and_then(|hwnd| run(windows::Win32::Foundation::HWND(hwnd.0)));
+            let _ = sender.try_send(result);
+        })
+        .map_err(|_| window_unavailable())?;
+    receiver.recv().await.ok_or_else(window_unavailable)?
+}
+
 fn display_path(path: &str) -> String {
-    let mut display = String::new();
-    for character in path.chars() {
-        match character {
-            '\\' => display.push_str("\\\\"),
-            '\u{061c}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{206f}' => {
-                display.extend(character.escape_unicode());
-            }
-            _ if character.is_control() => display.extend(character.escape_unicode()),
-            _ => display.push(character),
-        }
-    }
-    display
+    display_path_text(path)
 }
 
 pub(super) fn dialog_busy() -> IpcError {
@@ -475,29 +533,36 @@ fn reverify_error(error: ProjectError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::{
         fs,
         os::fd::OwnedFd,
         sync::{Arc, Mutex},
     };
 
+    #[cfg(target_os = "linux")]
     use tauri::async_runtime::block_on;
+    #[cfg(target_os = "linux")]
     use tempfile::tempdir;
+    #[cfg(target_os = "linux")]
     use uuid::Uuid;
 
-    use super::{ErrorCode, ReverifyResult, display_path, reverify_error, reverify_with_picker};
+    use super::{ErrorCode, display_path};
+    #[cfg(target_os = "linux")]
+    use super::{ReverifyResult, reverify_error, reverify_with_picker};
+    use crate::repositories::projects::ProjectError;
+    #[cfg(target_os = "linux")]
     use crate::repositories::{
-        projects::{
-            DirStat, FilesystemProbe, Probe, ProjectError, ProjectRepository, RootProbe,
-            linux_stat_dir,
-        },
+        projects::{DirStat, FilesystemProbe, Probe, ProjectRepository, RootProbe, linux_stat_dir},
         settings::SettingsRepository,
     };
 
+    #[cfg(target_os = "linux")]
     struct BtrfsReverifyTestProbe {
         device: Arc<Mutex<String>>,
     }
 
+    #[cfg(target_os = "linux")]
     impl RootProbe for BtrfsReverifyTestProbe {
         fn stat_dir(&self, _path: &str, fd: &OwnedFd) -> Result<DirStat, ProjectError> {
             let mut stat = linux_stat_dir(fd)?;
@@ -523,8 +588,17 @@ mod tests {
             display_path("/tmp/%s<&>\\name\n\u{202e}"),
             r"/tmp/%s<&>\\name\u{a}\u{202e}"
         );
+        assert_eq!(
+            display_path(r"C:\Users\dev\my-project"),
+            r"C:\Users\dev\my-project"
+        );
+        assert_eq!(
+            display_path("C:\\Users\\dev\\spoof\\u{202e}\n\u{202e}"),
+            r"C:\Users\dev\spoof\u{5c}u{202e}\u{a}\u{202e}"
+        );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reverify_picker_cancellation_and_guidance_avoid_delete_reregister_advice() {
         block_on(async {

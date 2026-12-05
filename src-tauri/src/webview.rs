@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
 use gtk::{
     ButtonsType, MessageDialog, MessageType, ResponseType,
     prelude::{DialogExt, GtkWindowExt, MessageDialogExt, ObjectExt, WidgetExt},
@@ -15,9 +16,11 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
 };
 
+#[cfg(windows)]
+use crate::linux::niri_visibility::NiriVisibility;
+#[cfg(target_os = "linux")]
+use crate::{commands::ProfileRunner, linux::dotfiles::DotfileWriteGate};
 use crate::{
-    commands::ProfileRunner,
-    linux::dotfiles::DotfileWriteGate,
     listeners::Listeners,
     metrics::{Metrics, session::SystemMonitorSession},
     services::ServiceSupervisor,
@@ -25,6 +28,103 @@ use crate::{
 
 pub(crate) const MAIN_WEBVIEW: &str = "main";
 const MAIN_WINDOW_LOAD_TIMEOUT: Duration = Duration::from_millis(2500);
+#[cfg(windows)]
+const WINDOWS_VISIBILITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+fn is_hwnd_cloaked_or_iconic(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use std::mem::size_of;
+    use windows::Win32::{
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        UI::WindowsAndMessaging::IsIconic,
+    };
+
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` is a non-null window handle; `IsIconic` inspects state without retaining it.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return true;
+    }
+    let mut cloaked: u32 = 0;
+    // SAFETY: `cloaked` is a valid mutable `u32` whose byte size is passed explicitly.
+    if unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        return cloaked != 0;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_hwnd_effectively_visible(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` is non-null; `IsWindowVisible` is a read-only Win32 window state query.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    !is_hwnd_cloaked_or_iconic(hwnd)
+}
+
+#[cfg(windows)]
+fn real_hwnd<R: Runtime>(window: &tauri::Window<R>) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+
+    let raw = window.hwnd().ok()?;
+    if raw.0.is_null() || (raw.0 as isize) == isize::MIN {
+        return None;
+    }
+    let hwnd = HWND(raw.0);
+    // SAFETY: `IsWindow` safely validates whether `hwnd` refers to a live Win32 window.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool().then_some(hwnd)
+}
+
+pub(crate) fn is_window_effectively_visible<R: Runtime>(window: &tauri::Window<R>) -> bool {
+    if !matches!(window.is_visible(), Ok(true)) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = real_hwnd(window) {
+            return !is_hwnd_cloaked_or_iconic(hwnd);
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn sync_windows_visibility<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    metrics: Option<&Metrics>,
+    visibility: Option<&NiriVisibility>,
+) {
+    // Skip `MockRuntime` test windows that have no live Win32 HWND.
+    let Some(hwnd) = real_hwnd(&window.as_ref().window()) else {
+        return;
+    };
+    let visible = is_hwnd_effectively_visible(hwnd);
+    if let Some(metrics) = metrics {
+        if visible {
+            metrics.mark_mapped();
+        } else {
+            metrics.mark_unmapped();
+        }
+    }
+    if let Some(visibility) = visibility {
+        visibility.publish(!visible);
+    }
+}
 
 fn stop_system_monitor<R: Runtime>(manager: &impl Manager<R>) {
     if let (Some(session), Some(metrics)) = (
@@ -129,6 +229,17 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
         })
         .build()?;
 
+    #[cfg(windows)]
+    let windows_visibility = app
+        .try_state::<Arc<NiriVisibility>>()
+        .map(|state| state.inner().clone());
+    #[cfg(windows)]
+    let windows_metrics = app
+        .try_state::<Metrics>()
+        .map(|state| state.inner().clone());
+    #[cfg(windows)]
+    let window_destroyed = Arc::new(AtomicBool::new(false));
+
     if let Some(metrics) = app.try_state::<Metrics>() {
         let metrics = metrics.inner().clone();
         if let Some(session) = app.try_state::<Arc<SystemMonitorSession>>() {
@@ -136,20 +247,62 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
             let sampling_metrics = metrics.clone();
             async_runtime::spawn(async move { session.run(sampling_metrics).await });
         }
-        let handle = app.handle().clone();
-        window.with_webview(move |platform| {
-            let widget = platform.inner();
-            widget.connect_local("web-process-terminated", false, move |_| {
-                stop_system_monitor(&handle);
-                None
-            });
-            if !widget.is_mapped() {
-                metrics.mark_unmapped();
+        #[cfg(target_os = "linux")]
+        {
+            let handle = app.handle().clone();
+            window.with_webview(move |platform| {
+                let widget = platform.inner();
+                widget.connect_local("web-process-terminated", false, move |_| {
+                    stop_system_monitor(&handle);
+                    None
+                });
+                if !widget.is_mapped() {
+                    metrics.mark_unmapped();
+                }
+                let on_map = metrics.clone();
+                widget.connect_map(move |_| on_map.mark_mapped());
+                widget.connect_unmap(move |_| metrics.mark_unmapped());
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            sync_windows_visibility(&window, Some(&metrics), windows_visibility.as_deref());
+            if let Some(hwnd) = real_hwnd(&window.as_ref().window()) {
+                let raw_hwnd = hwnd.0 as usize;
+                let poll_metrics = metrics.clone();
+                let poll_visibility = windows_visibility.clone();
+                let poll_destroyed = Arc::clone(&window_destroyed);
+                async_runtime::spawn(async move {
+                    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+                    let mut interval = tokio::time::interval(WINDOWS_VISIBILITY_POLL_INTERVAL);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        if poll_destroyed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+                        // SAFETY: `IsWindow` safely validates whether `hwnd` still refers to a live window.
+                        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                            poll_metrics.mark_unmapped();
+                            if let Some(vis) = &poll_visibility {
+                                vis.publish(true);
+                            }
+                            break;
+                        }
+                        let visible = is_hwnd_effectively_visible(hwnd);
+                        if visible {
+                            poll_metrics.mark_mapped();
+                        } else {
+                            poll_metrics.mark_unmapped();
+                        }
+                        if let Some(vis) = &poll_visibility {
+                            vis.publish(!visible);
+                        }
+                    }
+                });
             }
-            let on_map = metrics.clone();
-            widget.connect_map(move |_| on_map.mark_mapped());
-            widget.connect_unmap(move |_| metrics.mark_unmapped());
-        })?;
+        }
     }
     let listeners = app
         .try_state::<Listeners>()
@@ -157,12 +310,44 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
     let allow_close = Arc::new(AtomicBool::new(false));
     let closing_prompt_open = Arc::new(AtomicBool::new(false));
     let close_window = window.clone();
+    #[cfg(windows)]
+    let event_metrics = windows_metrics.clone();
+    #[cfg(windows)]
+    let event_visibility = windows_visibility.clone();
+    #[cfg(windows)]
+    let event_destroyed = Arc::clone(&window_destroyed);
     window.on_window_event(move |event| match event {
-        WindowEvent::Destroyed => stop_system_monitor(&close_window),
-        WindowEvent::Focused(false) => {
-            if let Some(listeners) = &listeners {
+        WindowEvent::Destroyed => {
+            #[cfg(windows)]
+            {
+                event_destroyed.store(true, Ordering::SeqCst);
+                if let Some(metrics) = &event_metrics {
+                    metrics.mark_unmapped();
+                }
+                if let Some(vis) = &event_visibility {
+                    vis.publish(true);
+                }
+            }
+            stop_system_monitor(&close_window);
+        }
+        WindowEvent::Focused(focused) => {
+            if !focused && let Some(listeners) = &listeners {
                 listeners.mark_inactive();
             }
+            #[cfg(windows)]
+            sync_windows_visibility(
+                &close_window,
+                event_metrics.as_ref(),
+                event_visibility.as_deref(),
+            );
+        }
+        #[cfg(windows)]
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+            sync_windows_visibility(
+                &close_window,
+                event_metrics.as_ref(),
+                event_visibility.as_deref(),
+            );
         }
         WindowEvent::CloseRequested { api, .. } => {
             let app_handle = close_window.app_handle();
@@ -186,63 +371,80 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
             };
             api.prevent_close();
             let supervisor = supervisor.inner().clone();
-            let dotfile_writes = app_handle
-                .try_state::<Arc<DotfileWriteGate>>()
-                .map(|state| state.inner().clone());
-            let profiles = app_handle
-                .try_state::<Arc<ProfileRunner>>()
-                .map(|state| state.inner().clone());
             let window_for_prompt = close_window.clone();
             let allow_close = Arc::clone(&allow_close);
             let closing_prompt_open = Arc::clone(&closing_prompt_open);
-            async_runtime::spawn(async move {
-                if let Some(profiles) = &profiles
-                    && let Some(run_id) = profiles.pause_for_close()
-                {
-                    if !profile_close_dialog(&window_for_prompt, false).await {
-                        profiles.reopen();
-                        closing_prompt_open.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    profiles.cancel_for_close(run_id);
-                    if tokio::time::timeout(Duration::from_secs(15), profiles.wait_idle())
-                        .await
-                        .is_err()
+            #[cfg(target_os = "linux")]
+            {
+                let dotfile_writes = app_handle
+                    .try_state::<Arc<DotfileWriteGate>>()
+                    .map(|state| state.inner().clone());
+                let profiles = app_handle
+                    .try_state::<Arc<ProfileRunner>>()
+                    .map(|state| state.inner().clone());
+                async_runtime::spawn(async move {
+                    if let Some(profiles) = &profiles
+                        && let Some(run_id) = profiles.pause_for_close()
                     {
-                        profile_close_dialog(&window_for_prompt, true).await;
+                        if !profile_close_dialog(&window_for_prompt, false).await {
+                            profiles.reopen();
+                            closing_prompt_open.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                        profiles.cancel_for_close(run_id);
+                        if tokio::time::timeout(Duration::from_secs(15), profiles.wait_idle())
+                            .await
+                            .is_err()
+                        {
+                            profile_close_dialog(&window_for_prompt, true).await;
+                            profiles.reopen();
+                            closing_prompt_open.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    let win_close = window_for_prompt.clone();
+                    let win_prompt = window_for_prompt.clone();
+                    let win_stop_err = window_for_prompt.clone();
+                    let win_leave_err = window_for_prompt.clone();
+                    run_close_request_flow(
+                        &supervisor,
+                        &allow_close,
+                        &closing_prompt_open,
+                        modal_guard,
+                        dotfile_writes.as_deref(),
+                        move || win_close.close().is_ok(),
+                        async move |active_count| {
+                            prompt_close_with_running_services(&win_prompt, active_count).await
+                        },
+                        async move || {
+                            show_stop_all_failed_dialog(&win_stop_err).await;
+                        },
+                        async move |detail| {
+                            show_leave_running_failed_dialog(&win_leave_err, &detail).await;
+                        },
+                    )
+                    .await;
+                    if !allow_close.load(Ordering::SeqCst)
+                        && let Some(profiles) = profiles
+                    {
                         profiles.reopen();
-                        closing_prompt_open.store(false, Ordering::SeqCst);
+                    }
+                });
+            }
+            #[cfg(windows)]
+            {
+                async_runtime::spawn(async move {
+                    let _modal_guard = modal_guard;
+                    let _ = supervisor.begin_close_check().await;
+                    allow_close.store(true, Ordering::SeqCst);
+                    if window_for_prompt.close().is_ok() {
                         return;
                     }
-                }
-                let win_close = window_for_prompt.clone();
-                let win_prompt = window_for_prompt.clone();
-                let win_stop_err = window_for_prompt.clone();
-                let win_leave_err = window_for_prompt.clone();
-                run_close_request_flow(
-                    &supervisor,
-                    &allow_close,
-                    &closing_prompt_open,
-                    modal_guard,
-                    dotfile_writes.as_deref(),
-                    move || win_close.close().is_ok(),
-                    async move |active_count| {
-                        prompt_close_with_running_services(&win_prompt, active_count).await
-                    },
-                    async move || {
-                        show_stop_all_failed_dialog(&win_stop_err).await;
-                    },
-                    async move |detail| {
-                        show_leave_running_failed_dialog(&win_leave_err, &detail).await;
-                    },
-                )
-                .await;
-                if !allow_close.load(Ordering::SeqCst)
-                    && let Some(profiles) = profiles
-                {
-                    profiles.reopen();
-                }
-            });
+                    allow_close.store(false, Ordering::SeqCst);
+                    supervisor.reopen_start_admission();
+                    closing_prompt_open.store(false, Ordering::SeqCst);
+                });
+            }
         }
         _ => {}
     });
@@ -252,11 +454,18 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
         if window.show().is_err() {
             eprintln!("DevOS could not show its main window.");
         }
+        #[cfg(windows)]
+        sync_windows_visibility(
+            &window,
+            windows_metrics.as_ref(),
+            windows_visibility.as_deref(),
+        );
     });
 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShutdownChoice {
     StopAndQuit,
@@ -264,6 +473,7 @@ enum ShutdownChoice {
     Cancel,
 }
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn run_close_request_flow(
     supervisor: &ServiceSupervisor,
@@ -322,6 +532,7 @@ async fn run_close_request_flow(
     closing_prompt_open.store(false, Ordering::SeqCst);
 }
 
+#[cfg(target_os = "linux")]
 async fn profile_close_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>, stalled: bool) -> bool {
     let (sender, mut receiver) = async_runtime::channel(1);
     let target = window.clone();
@@ -355,6 +566,7 @@ async fn profile_close_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>, stal
     receiver.recv().await.unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
 fn format_close_prompt_description(active_count: usize) -> String {
     let count = active_count.max(1);
     let plural = if count == 1 {
@@ -367,6 +579,7 @@ fn format_close_prompt_description(active_count: usize) -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
 async fn prompt_close_with_running_services<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     active_count: usize,
@@ -421,6 +634,7 @@ async fn prompt_close_with_running_services<R: Runtime>(
     receiver.recv().await.unwrap_or(ShutdownChoice::Cancel)
 }
 
+#[cfg(target_os = "linux")]
 async fn show_stop_all_failed_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     let (sender, mut receiver) = async_runtime::channel(1);
     let win = window.clone();
@@ -451,6 +665,7 @@ async fn show_stop_all_failed_dialog<R: Runtime>(window: &tauri::WebviewWindow<R
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn show_leave_running_failed_dialog<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     detail: &str,
@@ -486,8 +701,14 @@ async fn show_leave_running_failed_dialog<R: Runtime>(
 }
 
 fn allows_navigation(url: &Url, development: bool) -> bool {
+    allows_navigation_for_platform(url, development, cfg!(windows))
+}
+
+fn allows_navigation_for_platform(url: &Url, development: bool, windows: bool) -> bool {
     let expected = if development {
         ("http", Some("127.0.0.1"), Some(1420))
+    } else if windows {
+        ("http", Some("tauri.localhost"), None)
     } else {
         ("tauri", Some("localhost"), None)
     };
@@ -503,8 +724,9 @@ mod tests {
 
     #[test]
     fn navigation_allows_only_the_origin_for_the_build_mode() {
-        let pairs = [
+        let linux_pairs = [
             ("tauri://localhost/settings#appearance", false, true),
+            ("http://tauri.localhost/settings", false, false),
             ("http://127.0.0.1:1420/settings", true, true),
             ("tauri://localhost/", true, false),
             ("http://127.0.0.1:1420/", false, false),
@@ -516,15 +738,53 @@ mod tests {
             ("tauri://localhost.example.invalid/", false, false),
             ("file:///tmp/devos.html", false, false),
         ];
-        for (url, dev, allowed) in pairs {
+        for (url, dev, allowed) in linux_pairs {
             assert_eq!(
-                allows_navigation(&Url::parse(url).unwrap(), dev),
+                allows_navigation_for_platform(&Url::parse(url).unwrap(), dev, false),
                 allowed,
-                "{url} (dev={dev})"
+                "linux {url} (dev={dev})"
+            );
+        }
+
+        let windows_pairs = [
+            ("http://tauri.localhost/settings#appearance", false, true),
+            ("http://tauri.localhost:8080/", false, false),
+            ("https://tauri.localhost/", false, false),
+            ("tauri://localhost/", false, false),
+            ("http://someone@tauri.localhost/", false, false),
+            ("http://127.0.0.1:1420/settings", true, true),
+            ("http://tauri.localhost/", true, false),
+            ("http://127.0.0.1:1420/", false, false),
+            ("https://example.invalid/", false, false),
+            ("file:///C:/devos.html", false, false),
+        ];
+        for (url, dev, allowed) in windows_pairs {
+            assert_eq!(
+                allows_navigation_for_platform(&Url::parse(url).unwrap(), dev, true),
+                allowed,
+                "windows {url} (dev={dev})"
             );
         }
     }
 
+    #[test]
+    fn close_gate_blocks_window_close_while_modal_dialog_is_open() {
+        let allow_close = AtomicBool::new(false);
+        let closing_prompt_open = AtomicBool::new(false);
+        let dialogs = ProjectDialogs::default();
+        let modal = dialogs.try_lock_modal().unwrap();
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::PreventClose
+        ));
+        drop(modal);
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::RunFlow(Some(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn stalled_dotfile_write_allows_close_after_bounded_wait() {
         use crate::repositories::{projects::Probe, settings::SettingsRepository};
@@ -574,6 +834,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn close_flow_reports_stop_timeout_reopens_admission_and_avoids_zero_count_prompts() {
         use std::{
@@ -904,6 +1165,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn close_gate_coordinates_modal_lock_and_leave_running_failure_retains_supervision() {
         use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicUsize};

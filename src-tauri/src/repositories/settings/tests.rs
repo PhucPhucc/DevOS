@@ -1,7 +1,8 @@
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -16,7 +17,8 @@ const INITIAL_MIGRATION: &str = include_str!("../../../migrations/0001_create_se
 fn isolated_app_data(fixture: &TempDir) -> PathBuf {
     fixture
         .path()
-        .join("xdg-data/io.github.phucphucc.devos.dev")
+        .join("xdg-data")
+        .join("io.github.phucphucc.devos.dev")
 }
 
 async fn fixture_migrator(directory: &Path, next: &str) -> Migrator {
@@ -43,6 +45,7 @@ async fn open_phase_zero(app_data: &Path, migrations: &Path) -> SettingsReposito
         .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 async fn insert_legacy_project(
     pool: &sqlx::SqlitePool,
     id: uuid::Uuid,
@@ -89,6 +92,101 @@ async fn insert_legacy_project(
     }
 }
 
+#[cfg(windows)]
+async fn insert_legacy_project(
+    pool: &sqlx::SqlitePool,
+    id: uuid::Uuid,
+    folder: &Path,
+    editor_app_id: Option<&str>,
+) {
+    use std::{
+        ffi::OsStr,
+        fmt::Write as _,
+        mem::size_of,
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+    };
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+                GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    let mut wide: Vec<u16> = OsStr::new(folder).encode_wide().collect();
+    wide.push(0);
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .unwrap();
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    let mut id_info = FILE_ID_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(handle.as_raw_handle()),
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .unwrap();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info) }.unwrap();
+    let vol_hex = format!("{:016x}", id_info.VolumeSerialNumber);
+    let mut id_hex = String::with_capacity(32);
+    for byte in id_info.FileId.Identifier {
+        let _ = write!(id_hex, "{byte:02x}");
+    }
+    let creation_ticks = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    let birth_time = (creation_ticks != 0).then(|| creation_ticks.to_string());
+
+    if let Some(app_id) = editor_app_id {
+        sqlx::query(
+            "INSERT INTO projects (id, canonical_path, device, inode, birth_time, created_at, editor_app_id)
+             VALUES (?, ?, ?, ?, ?, '2026-11-24T00:00:00.000Z', ?)",
+        )
+        .bind(id.to_string())
+        .bind(folder.to_str().unwrap())
+        .bind(vol_hex)
+        .bind(id_hex)
+        .bind(birth_time)
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    } else {
+        sqlx::query(
+            "INSERT INTO projects (id, canonical_path, device, inode, birth_time, created_at)
+             VALUES (?, ?, ?, ?, ?, '2026-11-24T00:00:00.000Z')",
+        )
+        .bind(id.to_string())
+        .bind(folder.to_str().unwrap())
+        .bind(vol_hex)
+        .bind(id_hex)
+        .bind(birth_time)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 #[test]
 fn fresh_store_migrates_without_writing_a_default_row() {
     block_on(async {
@@ -115,15 +213,23 @@ fn fresh_store_migrates_without_writing_a_default_row() {
         assert_eq!(busy_timeout, BUSY_TIMEOUT.as_millis() as i64);
 
         let storage = app_data.join("storage");
-        assert_eq!(
-            fs::metadata(&storage).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        let mode = fs::metadata(storage.join("settings.sqlite3"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                fs::metadata(&storage).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let mode = fs::metadata(storage.join("settings.sqlite3"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            assert!(storage.is_dir());
+            assert!(storage.join("settings.sqlite3").is_file());
+        }
         store.pool.close().await;
     });
 }
@@ -710,6 +816,7 @@ fn failing_migration_rolls_back_and_keeps_preference() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn denied_storage_directory_leaves_no_database() {
     block_on(async {
@@ -728,6 +835,7 @@ fn denied_storage_directory_leaves_no_database() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn symlinked_database_and_sidecar_are_refused_without_touching_target() {
     block_on(async {
@@ -1043,4 +1151,266 @@ fn automation_profiles_upgrade_preserves_all_eight_checksum_rows() {
             profile.summary.id
         );
     });
+}
+
+#[cfg(windows)]
+mod windows_tests {
+    use std::{
+        ffi::OsStr,
+        fs,
+        io::ErrorKind,
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        path::Path,
+        process::Command,
+        ptr,
+    };
+
+    use tauri::async_runtime::block_on;
+    use tempfile::tempdir;
+    use windows::{
+        Win32::{
+            Foundation::{HANDLE, HLOCAL, LocalFree},
+            Security::{
+                ACL,
+                Authorization::{
+                    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_FILE_OBJECT,
+                    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+                    TRUSTEE_W,
+                },
+                CreateWellKnownSid, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
+                PSECURITY_DESCRIPTOR, PSID, WinBuiltinUsersSid,
+            },
+            Storage::FileSystem::{
+                CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+            },
+        },
+        core::{PCWSTR, PWSTR},
+    };
+
+    use super::*;
+    use crate::services::ServiceSupervisor;
+
+    fn grant_builtin_users_read(path: &Path) {
+        let mut wide: Vec<u16> = OsStr::new(path).encode_wide().collect();
+        wide.push(0);
+        let raw = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | WRITE_DAC.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .unwrap();
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+
+        let mut old_dacl: *mut ACL = ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let get_status = unsafe {
+            GetSecurityInfo(
+                HANDLE(handle.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut old_dacl),
+                None,
+                Some(&mut sd),
+            )
+        };
+        assert_eq!(get_status.0, 0);
+
+        let mut sid_size = 68u32;
+        let mut sid_buf = vec![0u8; sid_size as usize];
+        unsafe {
+            CreateWellKnownSid(
+                WinBuiltinUsersSid,
+                None,
+                Some(PSID(sid_buf.as_mut_ptr().cast())),
+                &mut sid_size,
+            )
+        }
+        .unwrap();
+
+        let ea = [EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_GENERIC_READ.0,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: Default::default(),
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: PWSTR(sid_buf.as_mut_ptr().cast()),
+            },
+        }];
+
+        let mut new_dacl: *mut ACL = ptr::null_mut();
+        let build_status = unsafe { SetEntriesInAclW(Some(&ea), Some(old_dacl), &mut new_dacl) };
+        assert_eq!(build_status.0, 0);
+
+        let set_status = unsafe {
+            SetSecurityInfo(
+                HANDLE(handle.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(new_dacl),
+                None,
+            )
+        };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(new_dacl.cast())));
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        assert_eq!(set_status.0, 0);
+    }
+
+    #[test]
+    fn windows_storage_enforces_protected_owner_only_dacl_and_rejects_broad_users_ace() {
+        block_on(async {
+            let fixture = tempdir().unwrap();
+            let app_data = isolated_app_data(&fixture);
+            let store = SettingsRepository::open(&app_data).await.unwrap();
+            store
+                .set_motion_preference(MotionPreference::Reduced)
+                .await
+                .unwrap();
+            store.pool.close().await;
+
+            let storage = app_data.join("storage");
+            let db_path = storage.join("settings.sqlite3");
+
+            // Verify storage directory itself has a protected owner-only DACL.
+            let mut dir_wide: Vec<u16> = OsStr::new(&storage).encode_wide().collect();
+            dir_wide.push(0);
+            let dir_raw = unsafe {
+                CreateFileW(
+                    PCWSTR(dir_wide.as_ptr()),
+                    FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            }
+            .unwrap();
+            let dir_handle = unsafe { OwnedHandle::from_raw_handle(dir_raw.0) };
+            storage_path::verify_owner_only_dacl(&dir_handle, true).unwrap();
+
+            // Adding BUILTIN\Users read ACE to a sidecar must fail closed with PermissionDenied.
+            let wal_path = storage.join("settings.sqlite3-wal");
+            fs::write(&wal_path, b"").unwrap();
+            grant_builtin_users_read(&wal_path);
+            let sidecar_err = SettingsRepository::open(&app_data).await;
+            assert!(
+                matches!(sidecar_err, Err(SettingsError::StoragePath(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            fs::remove_file(&wal_path).unwrap();
+
+            // Adding BUILTIN\Users read ACE to settings.sqlite3 must fail closed with PermissionDenied.
+            grant_builtin_users_read(&db_path);
+            let db_err = SettingsRepository::open(&app_data).await;
+            assert!(
+                matches!(db_err, Err(SettingsError::StoragePath(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+        });
+    }
+
+    #[test]
+    fn windows_storage_rejects_ntfs_junction_and_hardlink_without_touching_target() {
+        block_on(async {
+            // 1. NTFS directory junction for storage/ must be rejected without writing to target.
+            let junction_fixture = tempdir().unwrap();
+            let app_data = isolated_app_data(&junction_fixture);
+            fs::create_dir_all(&app_data).unwrap();
+            let outside_dir = junction_fixture.path().join("outside-dir");
+            fs::create_dir(&outside_dir).unwrap();
+            let storage = app_data.join("storage");
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    storage.to_str().unwrap(),
+                    outside_dir.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "mklink /J should succeed for standard users"
+            );
+
+            let junction_err = SettingsRepository::open(&app_data).await;
+            assert!(
+                matches!(junction_err, Err(SettingsError::StoragePath(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            assert!(!outside_dir.join("settings.sqlite3").exists());
+
+            // 2. Hardlinked settings.sqlite3 (nNumberOfLinks > 1) must be rejected without altering target.
+            let hardlink_fixture = tempdir().unwrap();
+            let app_data = isolated_app_data(&hardlink_fixture);
+            let store = SettingsRepository::open(&app_data).await.unwrap();
+            store.pool.close().await;
+            let db_path = app_data.join("storage").join("settings.sqlite3");
+            fs::remove_file(&db_path).unwrap();
+
+            let outside_file = hardlink_fixture.path().join("outside-file");
+            fs::write(&outside_file, "unaltered").unwrap();
+            fs::hard_link(&outside_file, &db_path).unwrap();
+
+            let hardlink_err = SettingsRepository::open(&app_data).await;
+            assert!(
+                matches!(hardlink_err, Err(SettingsError::StoragePath(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "unaltered");
+        });
+    }
+
+    #[test]
+    fn windows_profile_lock_enforces_single_owner_and_allows_secondary_open() {
+        block_on(async {
+            let fixture = tempdir().unwrap();
+            let app_data = isolated_app_data(&fixture);
+
+            let first_lock = ServiceSupervisor::acquire_profile_lock(&app_data).await;
+            assert!(first_lock.is_acquired());
+            assert!(!first_lock.is_held_by_other());
+
+            let primary = SettingsRepository::open(&app_data).await.unwrap();
+            primary
+                .set_motion_preference(MotionPreference::Reduced)
+                .await
+                .unwrap();
+
+            let second_lock = ServiceSupervisor::acquire_profile_lock(&app_data).await;
+            assert!(!second_lock.is_acquired());
+            assert!(second_lock.is_held_by_other());
+
+            let secondary = SettingsRepository::open_secondary(&app_data).await.unwrap();
+            assert_eq!(
+                secondary.get().await.unwrap().motion_preference,
+                MotionPreference::Reduced
+            );
+
+            secondary.pool.close().await;
+            primary.pool.close().await;
+            drop(second_lock);
+            drop(first_lock);
+
+            let third_lock = ServiceSupervisor::acquire_profile_lock(&app_data).await;
+            assert!(third_lock.is_acquired());
+        });
+    }
 }

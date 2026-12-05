@@ -1790,6 +1790,8 @@ test('ProcessesPanel renders Sampling, Paused, Unavailable, Stale, and Partial/T
   );
   expect(samplingMarkup).toContain('>Sampling</span>');
   expect(samplingMarkup).toContain('Sampling running processes');
+  expect(samplingMarkup).toContain('Waiting for a fresh sample');
+  expect(samplingMarkup).not.toContain('/proc');
 
   const pausedMarkup = renderToStaticMarkup(
     <ProcessesPanel data={{ ...emptyMonitor, active: false, now: baseTime }} />,
@@ -2931,6 +2933,35 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
   });
   expect(refreshCount).toBe(2);
 
+  // Windows native backend messages take precedence over POSIX fallback copy.
+  const winClose = await executeProcessSignal(target, 'terminate', {
+    signalFn: async () => ({
+      outcome: 'sent',
+      message: 'Sent close request (WM_CLOSE) to worker.exe (PID 4200).',
+    }),
+    onRefresh,
+  });
+  expect(winClose).toEqual({
+    targetId: '4200:1000',
+    tone: 'neutral',
+    message: 'Sent close request (WM_CLOSE) to worker.exe (PID 4200).',
+  });
+  expect(refreshCount).toBe(3);
+
+  const winTerminate = await executeProcessSignal(target, 'kill', {
+    signalFn: async () => ({
+      outcome: 'sent',
+      message: 'Terminated worker.exe (PID 4200).',
+    }),
+    onRefresh,
+  });
+  expect(winTerminate).toEqual({
+    targetId: '4200:1000',
+    tone: 'neutral',
+    message: 'Terminated worker.exe (PID 4200).',
+  });
+  expect(refreshCount).toBe(4);
+
   const exited = await executeProcessSignal(target, 'terminate', {
     signalFn: async () => ({ outcome: 'alreadyExited' }),
     onRefresh,
@@ -2940,7 +2971,7 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
     tone: 'warning',
     message: 'worker (PID 4200) had already exited.',
   });
-  expect(refreshCount).toBe(3);
+  expect(refreshCount).toBe(5);
 
   const cancelled = await executeProcessSignal(target, 'kill', {
     signalFn: async () => ({ outcome: 'cancelled' }),
@@ -2951,7 +2982,7 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
     tone: 'neutral',
     message: 'Process action cancelled.',
   });
-  expect(refreshCount).toBe(3);
+  expect(refreshCount).toBe(5);
 
   const permissionDenied = await executeProcessSignal(target, 'terminate', {
     signalFn: async () => {
@@ -2968,7 +2999,7 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
     tone: 'danger',
     message: 'Only processes owned by your user account can be signaled.',
   });
-  expect(refreshCount).toBe(3);
+  expect(refreshCount).toBe(5);
 
   const serviceRunning = await executeProcessSignal(target, 'kill', {
     signalFn: async () => {
@@ -2985,7 +3016,7 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
     tone: 'danger',
     message: 'Process belongs to managed service "api" in project "web". Stop it from Services instead.',
   });
-  expect(refreshCount).toBe(3);
+  expect(refreshCount).toBe(5);
 
   const fallbackError = await executeProcessSignal(target, 'terminate', {
     signalFn: async () => {
@@ -2998,7 +3029,7 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
     tone: 'danger',
     message: 'DevOS could not signal the selected process.',
   });
-  expect(refreshCount).toBe(3);
+  expect(refreshCount).toBe(5);
 });
 
 test('continuous mode resets demand.armed and retries when selectProcesses or selectGpu fails', async () => {
@@ -3112,4 +3143,88 @@ test('Selected process summary uses role="status" only on exit and barShift flip
   const panelRect = { left: 0, top: 0, width: 800, height: 500 };
   expect(computeContextMenuBuckets(240, 420, panelRect)).toEqual({ xBucket: 2, yBucket: 8 });
   expect(computeContextMenuBuckets(240, 420 + 42, panelRect)).toEqual({ xBucket: 2, yBucket: 9 });
+});
+
+test('StorageDiskCard formats Windows drive mount points and escapes bidi control characters', () => {
+  const sampledAt = '2026-12-06T00:00:00.000Z';
+  const diskIo = resolveSubsystem(
+    { ...emptyMonitor, active: true, now: Date.parse(sampledAt) },
+    'diskIo',
+  );
+  const sharedWinStorage = resolveSubsystem(
+    {
+      ...emptyMonitor,
+      active: true,
+      now: Date.parse(sampledAt),
+      storage: {
+        sampledAt,
+        reading: {
+          status: 'ready',
+          mounts: [
+            {
+              id: 'root',
+              label: 'System & Home',
+              mountPoint: 'C:\\',
+              filesystem: 'ntfs',
+              sharedHome: true,
+              totalBytes: 500 * 1024 ** 3,
+              usedBytes: 200 * 1024 ** 3,
+              availableBytes: 300 * 1024 ** 3,
+            },
+          ],
+          issue: null,
+        },
+      },
+    },
+    'storage',
+  );
+  const sharedMarkup = renderToStaticMarkup(
+    <StorageDiskCard storage={sharedWinStorage} diskIo={diskIo} />,
+  );
+  expect(sharedMarkup).toContain('System &amp; Home');
+  expect(sharedMarkup).toContain('C:\\ · Shared ntfs volume');
+  expect(sharedMarkup).not.toContain('(/ &amp; /home)');
+
+  const splitWinStorage = resolveSubsystem(
+    {
+      ...emptyMonitor,
+      active: true,
+      now: Date.parse(sampledAt),
+      storage: {
+        sampledAt,
+        reading: {
+          status: 'ready',
+          mounts: [
+            {
+              id: 'root',
+              label: 'System',
+              mountPoint: 'C:\\',
+              filesystem: 'ntfs',
+              sharedHome: false,
+              totalBytes: 500 * 1024 ** 3,
+              usedBytes: 200 * 1024 ** 3,
+              availableBytes: 300 * 1024 ** 3,
+            },
+            {
+              id: 'home',
+              label: 'Home',
+              mountPoint: 'D:\\\u202e',
+              filesystem: 'refs',
+              sharedHome: false,
+              totalBytes: 1000 * 1024 ** 3,
+              usedBytes: 100 * 1024 ** 3,
+              availableBytes: 900 * 1024 ** 3,
+            },
+          ],
+          issue: null,
+        },
+      },
+    },
+    'storage',
+  );
+  const splitMarkup = renderToStaticMarkup(
+    <StorageDiskCard storage={splitWinStorage} diskIo={diskIo} />,
+  );
+  expect(splitMarkup).toContain('C:\\ · ntfs');
+  expect(splitMarkup).toContain('D:\\\\u{202e} · refs');
 });

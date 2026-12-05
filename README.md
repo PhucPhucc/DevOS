@@ -12,6 +12,8 @@ Phase 6 adds Automation & Profiles with saved ordered profiles (up to 12 steps t
 
 The Phase 7 preview adds Debian/Ubuntu and Arch package inventory, native Linux packages, and workspace-aware polling on Niri. See the tested combinations in [Linux distribution adapters](docs/modules/08-integrations.md#verification).
 
+The Phase 8–9 native Windows 11 x64 preview adds the desktop shell (`DWMWA_CLOAKED`/`IsIconic` visibility pausing), Protected Owner-Only NTFS storage and Settings, Workspace project registration (`ntfs:v1:` / `refs:v1:` identity) with native Win32 dialogs, Job-Object-confined Gitoxide status, read-only Windows editor discovery with shell-free `.exe` launch, unprivileged host telemetry (CPU, RAM, Pagefile Swap, local Storage deduplicated by `VolumeSerialNumber`, `PhysicalDriveN` Disk I/O, `GetIfTable2` Network I/O), IPv4/IPv6 TCP/UDP listening ports with `TokenUser` SID ownership and NTFS Workspace attribution, demand-gated GPU telemetry (DXGI VRAM, PDH GPU Engine counters, optional pinned `System32\nvidia-smi.exe`), and a standard-user NSIS installer, while returning truthful unavailable states for `loadAverage`, `thermals`, System Processes, owned services, Docker, Linux/dotfiles, and profiles. See [Native Windows Preview](docs/modules/09-windows.md#verification).
+
 The [roadmap](docs/ROADMAP.md) defers bounded project discovery and favorites beyond Phase 1.
 
 The Phase 0 optimized binary was smoke-tested offline on Fedora 44 x86_64 with nested Niri 26.04 on Wayland and WebKitGTK 2.54.2. GNOME Wayland was not tested.
@@ -67,6 +69,17 @@ sudo pacman -U ./devos-0.6.0-1-x86_64.pkg.tar.zst
 Remove the application with `sudo apt remove dev-os`, `sudo dnf remove dev-os`, or `sudo pacman -R devos`, respectively. DevOS keeps user data under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.phucphucc.devos/`. See the [Phase 7 verification notes](docs/modules/08-integrations.md#verification) for tested distro and desktop combinations.
 
 For Intel `i915` engine load and GPU power on systems that restrict performance counters, install the optional companion with a DevOS build that includes S3.2 support. [Install, enroll, and revoke Intel GPU access](docs/modules/04-system.md#install-the-optional-intel-gpu-companion)
+
+## Windows preview installer
+
+On Windows 11 x64 with Rust (`x86_64-pc-windows-msvc`), Bun, Visual Studio C++ Build Tools, Windows 10/11 SDK, WebView2 Runtime, and NSIS installed, build the standard-user NSIS installer without Administrator elevation:
+
+```powershell
+bun install --frozen-lockfile
+bun run package:windows
+```
+
+The script writes `src-tauri/target/release/bundle/nsis/DevOS_0.6.0_x64-setup.exe` (`currentUser` install mode) and prints its SHA-256 checksum. Run the installer as a standard user; DevOS installs under `%LOCALAPPDATA%\DevOS\` and stores private SQLite data under `%LOCALAPPDATA%\io.github.phucphucc.devos\storage\` with a Protected Owner-Only NTFS DACL. Uninstalling removes the application binary while leaving user data intact. See [Native Windows Preview](docs/modules/09-windows.md#verification).
 
 ## Documentation
 Start with [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Database](docs/DATABASE.md), [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md). Module specifications live in `docs/modules/`.

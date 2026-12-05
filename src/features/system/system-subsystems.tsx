@@ -338,9 +338,12 @@ export const StorageDiskCard = memo(function StorageDiskCard({
             {mounts.map((mount) => {
               const pct = formatUsagePercent(mount.usedBytes, mount.totalBytes);
               const fsName = safeSubsystemText(mount.filesystem);
+              const mpText = safeSubsystemText(mount.mountPoint);
               const scopeText = mount.sharedHome
-                ? `Shared ${fsName} pool (/ & /home)`
-                : `${mount.mountPoint} · ${fsName}`;
+                ? mount.mountPoint === '/'
+                  ? `Shared ${fsName} pool (/ & /home)`
+                  : `${mpText} · Shared ${fsName} volume`
+                : `${mpText} · ${fsName}`;
               return (
                 <div className="subsystem-mount" key={mount.id}>
                   <div className="subsystem-row-head">

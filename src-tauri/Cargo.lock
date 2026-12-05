@@ -810,6 +810,7 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+ "windows",
  "zbus",
 ]
 

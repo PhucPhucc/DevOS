@@ -1,13 +1,14 @@
+#[cfg(target_os = "linux")]
 use gtk::{gio::prelude::Cast, prelude::WidgetExt};
 use serde::{Deserialize, Serialize};
 use tauri::{Runtime, State, Webview, ipc::Request};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+use super::workspace::on_main_window;
 use super::{
     ErrorCode, IpcError, startup_error, storage_state,
-    workspace::{
-        ProjectDialogs, ProjectRequest, dialog_busy, on_main_window, project_error, validate,
-    },
+    workspace::{ProjectDialogs, ProjectRequest, dialog_busy, project_error, validate},
 };
 use crate::{
     editor::{AppCatalog, EditorApp, open_folder},
@@ -124,29 +125,59 @@ async fn open_in_session<R: Runtime>(
     let state = storage_state(webview)?;
     let projects = state.inner().as_ref().map_err(startup_error)?.projects();
     open_project(projects, project_id, choice, async |target, app_id| {
-        on_main_window(webview, move |window| {
-            let catalog = AppCatalog::installed();
-            let Some(app) = catalog.resolve(&app_id) else {
-                return Ok(false);
-            };
-            let (path, _root) = target.verify_root().map_err(project_error)?;
-            let context = window.display().app_launch_context().ok_or_else(|| {
+        #[cfg(target_os = "linux")]
+        {
+            on_main_window(webview, move |window| {
+                let catalog = AppCatalog::installed();
+                let Some(app) = catalog.resolve(&app_id) else {
+                    return Ok(false);
+                };
+                let (path, _root) = target.verify_root().map_err(project_error)?;
+                let context = window.display().app_launch_context().ok_or_else(|| {
+                    IpcError::new(
+                        ErrorCode::EditorLaunchFailed,
+                        "DevOS could not start a desktop launch request.",
+                        true,
+                    )
+                })?;
+                open_folder(app, path, Some(context.upcast_ref())).map_err(|_| {
+                    IpcError::new(
+                        ErrorCode::EditorLaunchFailed,
+                        "The desktop could not open the project with this app.",
+                        true,
+                    )
+                })?;
+                Ok(true)
+            })
+            .await
+        }
+        #[cfg(windows)]
+        {
+            let _ = webview;
+            tauri::async_runtime::spawn_blocking(move || {
+                let catalog = AppCatalog::installed();
+                let Some(app) = catalog.resolve(&app_id) else {
+                    return Ok(false);
+                };
+                let (path, _root) = target.verify_root().map_err(project_error)?;
+                open_folder(app, path).map_err(|_| {
+                    IpcError::new(
+                        ErrorCode::EditorLaunchFailed,
+                        "DevOS could not launch this application for the project folder.",
+                        true,
+                    )
+                })?;
+                Ok(true)
+            })
+            .await
+            .map_err(|_| {
                 IpcError::new(
                     ErrorCode::EditorLaunchFailed,
-                    "DevOS could not start a desktop launch request.",
+                    "DevOS could not launch this application for the project folder.",
                     true,
                 )
-            })?;
-            open_folder(app, path, Some(context.upcast_ref())).map_err(|_| {
-                IpcError::new(
-                    ErrorCode::EditorLaunchFailed,
-                    "The desktop could not open the project with this app.",
-                    true,
-                )
-            })?;
-            Ok(true)
-        })
-        .await
+            })?
+        }
     })
     .await
 }

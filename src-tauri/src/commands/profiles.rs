@@ -1,12 +1,17 @@
 mod runner;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use gtk::{Dialog, ResponseType, ScrolledWindow, TextView, prelude::*};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tauri::{Manager, Runtime, Webview, ipc::Request};
+#[cfg(target_os = "linux")]
 use tokio::{
     sync::Semaphore,
     task::JoinSet,
@@ -14,25 +19,28 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+use crate::repositories::profiles::Step;
+use crate::repositories::profiles::{self, Action, Id, Profile, RepoError, Summary};
+#[cfg(target_os = "linux")]
 use crate::{
     linux::{PreparedUnitAction, UnitAction, UnitActionResult},
-    repositories::{
-        profiles::{self, Action, Id, Profile, RepoError, Step, Summary},
-        services::{AutomationReview, env::ExecutionEnv, validation::display_text},
-    },
+    repositories::services::{AutomationReview, env::ExecutionEnv, validation::display_text},
     services::{ServiceSupervisor, SupervisorError},
 };
 
+use super::{EmptyRequest, ErrorCode, IpcError, startup_error, storage_state, validate_request};
+#[cfg(target_os = "linux")]
 use super::{
-    EmptyRequest, ErrorCode, IpcError,
     linux::{LinuxReads, action_error},
     services::{supervisor_error, supervisor_unavailable},
-    startup_error, storage_state, validate_request,
     workspace::{ProjectDialogs, on_main_window},
 };
 
 pub(crate) use runner::ProfileRunner;
-use runner::{Outcome, Queued, Reason, Run, RunSummary, now};
+#[cfg(target_os = "linux")]
+use runner::{Outcome, Queued, Reason, now};
+use runner::{Run, RunSummary};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -107,6 +115,7 @@ struct PreviewStep {
     readiness: Readiness,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 enum Readiness {
@@ -114,6 +123,7 @@ enum Readiness {
     Blocked { code: ErrorCode },
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Serialize)]
 #[serde(
     tag = "outcome",
@@ -125,6 +135,7 @@ pub(super) enum StartResult {
     Accepted { run_id: Id },
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
 pub(super) enum DeleteResult {
@@ -152,7 +163,15 @@ pub(super) async fn create_profile<R: Runtime>(
     request: Request<'_>,
 ) -> Result<Profile, IpcError> {
     let input: CreateRequest = validate(&webview, request)?;
-    save(&webview, None, input.name, input.steps).await
+    #[cfg(target_os = "linux")]
+    {
+        save(&webview, None, input.name, input.steps).await
+    }
+    #[cfg(windows)]
+    {
+        validate_windows_profile_input(&input.name, &input.steps)?;
+        Err(windows_profiles_unavailable())
+    }
 }
 
 #[tauri::command]
@@ -162,15 +181,25 @@ pub(super) async fn update_profile<R: Runtime>(
 ) -> Result<Profile, IpcError> {
     let input: UpdateRequest = validate(&webview, request)?;
     check_revision(input.expected_revision)?;
-    save(
-        &webview,
-        Some((input.profile_id, input.expected_revision)),
-        input.name,
-        input.steps,
-    )
-    .await
+    #[cfg(target_os = "linux")]
+    {
+        save(
+            &webview,
+            Some((input.profile_id, input.expected_revision)),
+            input.name,
+            input.steps,
+        )
+        .await
+    }
+    #[cfg(windows)]
+    {
+        let _ = input.profile_id;
+        validate_windows_profile_input(&input.name, &input.steps)?;
+        Err(windows_profiles_unavailable())
+    }
 }
 
+#[cfg(target_os = "linux")]
 async fn save<R: Runtime>(
     webview: &Webview<R>,
     previous: Option<(Id, i64)>,
@@ -195,34 +224,42 @@ pub(super) async fn delete_profile<R: Runtime>(
 ) -> Result<DeleteResult, IpcError> {
     let input: DeleteRequest = validate(&webview, request)?;
     check_revision(input.expected_revision)?;
-    owner(&webview)?;
-    let runner = runner(&webview);
-    let _edit = runner.edits.try_lock().map_err(|_| busy())?;
-    if !runner.edit_allowed(Some(input.profile_id)) {
-        return Err(busy());
+    #[cfg(windows)]
+    {
+        let _ = input.profile_id;
+        Err(windows_profiles_unavailable())
     }
-    let pool = pool(&webview)?;
-    let profile = profiles::read(&pool, input.profile_id)
-        .await
-        .map_err(repo_error)?;
-    if profile.summary.revision != input.expected_revision {
-        return Err(changed());
+    #[cfg(target_os = "linux")]
+    {
+        owner(&webview)?;
+        let runner = runner(&webview);
+        let _edit = runner.edits.try_lock().map_err(|_| busy())?;
+        if !runner.edit_allowed(Some(input.profile_id)) {
+            return Err(busy());
+        }
+        let pool = pool(&webview)?;
+        let profile = profiles::read(&pool, input.profile_id)
+            .await
+            .map_err(repo_error)?;
+        if profile.summary.revision != input.expected_revision {
+            return Err(changed());
+        }
+        let dialogs = webview.state::<ProjectDialogs>();
+        let modal = dialogs.try_lock_modal_owned().map_err(|_| busy())?;
+        let description = format!(
+            "Delete {} and its {} saved steps?",
+            display_text(&profile.summary.name),
+            profile.summary.step_count
+        );
+        if !confirm(&webview, modal, "Delete profile", "Delete", description).await? {
+            return Ok(DeleteResult::Cancelled);
+        }
+        owner(&webview)?;
+        profiles::delete(&pool, input.profile_id, input.expected_revision)
+            .await
+            .map_err(repo_error)?;
+        Ok(DeleteResult::Deleted)
     }
-    let dialogs = webview.state::<ProjectDialogs>();
-    let modal = dialogs.try_lock_modal_owned().map_err(|_| busy())?;
-    let description = format!(
-        "Delete {} and its {} saved steps?",
-        display_text(&profile.summary.name),
-        profile.summary.step_count
-    );
-    if !confirm(&webview, modal, "Delete profile", "Delete", description).await? {
-        return Ok(DeleteResult::Cancelled);
-    }
-    owner(&webview)?;
-    profiles::delete(&pool, input.profile_id, input.expected_revision)
-        .await
-        .map_err(repo_error)?;
-    Ok(DeleteResult::Deleted)
 }
 
 #[tauri::command]
@@ -231,16 +268,24 @@ pub(super) async fn preview_profile<R: Runtime>(
     request: Request<'_>,
 ) -> Result<Preview, IpcError> {
     let input: ProfileRequest = validate(&webview, request)?;
-    let runner = runner(&webview);
-    let _permit = runner.previews.try_acquire().map_err(|_| busy())?;
-    let profile = profiles::read(&pool(&webview)?, input.profile_id)
-        .await
-        .map_err(repo_error)?;
-    let supervisor = webview
-        .try_state::<ServiceSupervisor>()
-        .map(|state| state.inner().clone());
-    let reviewed = inspect(&profile, supervisor).await;
-    Ok(preview(profile, &reviewed, runner.session))
+    #[cfg(windows)]
+    {
+        let _ = input.profile_id;
+        Err(windows_profiles_unavailable())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let runner = runner(&webview);
+        let _permit = runner.previews.try_acquire().map_err(|_| busy())?;
+        let profile = profiles::read(&pool(&webview)?, input.profile_id)
+            .await
+            .map_err(repo_error)?;
+        let supervisor = webview
+            .try_state::<ServiceSupervisor>()
+            .map(|state| state.inner().clone());
+        let reviewed = inspect(&profile, supervisor).await;
+        Ok(preview(profile, &reviewed, runner.session))
+    }
 }
 
 #[tauri::command]
@@ -258,82 +303,90 @@ pub(super) async fn run_profile<R: Runtime>(
     {
         return Err(invalid());
     }
-    let supervisor = owner(&webview)?;
-    let runner = runner(&webview);
-    let reservation = {
-        let _edit = runner.edits.try_lock().map_err(|_| busy())?;
-        runner.reserve(input.profile_id).ok_or_else(busy)?
-    };
-    let pool = pool(&webview)?;
-    let profile = profiles::read(&pool, input.profile_id)
-        .await
-        .map_err(repo_error)?;
-    if profile.summary.revision != input.expected_revision {
-        return Err(changed());
+    #[cfg(windows)]
+    {
+        let _ = input.profile_id;
+        Err(windows_profiles_unavailable())
     }
-    let mut reviewed = {
-        let _permit = runner.previews.try_acquire().map_err(|_| busy())?;
-        inspect(&profile, Some(supervisor.clone())).await
-    };
-    let preview = preview(profile.clone(), &reviewed, runner.session);
-    let token = preview.preview_token.as_ref().ok_or_else(|| {
-        IpcError::new(
-            ErrorCode::ProfileNotRunnable,
-            "Review the profile and resolve any blocked steps.",
-            false,
+    #[cfg(target_os = "linux")]
+    {
+        let supervisor = owner(&webview)?;
+        let runner = runner(&webview);
+        let reservation = {
+            let _edit = runner.edits.try_lock().map_err(|_| busy())?;
+            runner.reserve(input.profile_id).ok_or_else(busy)?
+        };
+        let pool = pool(&webview)?;
+        let profile = profiles::read(&pool, input.profile_id)
+            .await
+            .map_err(repo_error)?;
+        if profile.summary.revision != input.expected_revision {
+            return Err(changed());
+        }
+        let mut reviewed = {
+            let _permit = runner.previews.try_acquire().map_err(|_| busy())?;
+            inspect(&profile, Some(supervisor.clone())).await
+        };
+        let preview = preview(profile.clone(), &reviewed, runner.session);
+        let token = preview.preview_token.as_ref().ok_or_else(|| {
+            IpcError::new(
+                ErrorCode::ProfileNotRunnable,
+                "Review the profile and resolve any blocked steps.",
+                false,
+            )
+        })?;
+        if &input.preview_token != token {
+            return Err(changed());
+        }
+
+        let dialogs = webview.state::<ProjectDialogs>();
+        let modal = dialogs.try_lock_modal_owned().map_err(|_| busy())?;
+        if !confirm(
+            &webview,
+            modal,
+            "Confirm profile run",
+            "Run profile",
+            run_description(&preview),
         )
-    })?;
-    if &input.preview_token != token {
-        return Err(changed());
-    }
+        .await?
+        {
+            return Ok(StartResult::Cancelled);
+        }
 
-    let dialogs = webview.state::<ProjectDialogs>();
-    let modal = dialogs.try_lock_modal_owned().map_err(|_| busy())?;
-    if !confirm(
-        &webview,
-        modal,
-        "Confirm profile run",
-        "Run profile",
-        run_description(&preview),
-    )
-    .await?
-    {
-        return Ok(StartResult::Cancelled);
-    }
+        let current = profiles::read(&pool, input.profile_id)
+            .await
+            .map_err(repo_error)?;
+        if current != profile {
+            return Err(changed());
+        }
+        owner(&webview)?;
+        let mut prepared: Vec<_> = reviewed
+            .iter_mut()
+            .map(|item| item.as_mut().expect("checked preview"))
+            .collect();
+        {
+            let _permit = runner.previews.try_acquire().map_err(|_| busy())?;
+            revalidate(&mut prepared, &supervisor).await?;
+        }
 
-    let current = profiles::read(&pool, input.profile_id)
-        .await
-        .map_err(repo_error)?;
-    if current != profile {
-        return Err(changed());
+        let gate = webview.state::<Arc<LinuxReads>>().unit_action.clone();
+        let targets = preview.steps.into_iter().map(|step| step.target).collect();
+        let steps = reviewed
+            .into_iter()
+            .map(|item| item.expect("checked preview"))
+            .collect();
+        let run_id = reservation.accept(profile, targets).ok_or_else(busy)?;
+        tauri::async_runtime::spawn(async move {
+            runner
+                .drive(run_id, steps, |step| {
+                    let supervisor = supervisor.clone();
+                    let gate = gate.clone();
+                    async move { dispatch(step, &supervisor, &gate).await }
+                })
+                .await;
+        });
+        Ok(StartResult::Accepted { run_id })
     }
-    owner(&webview)?;
-    let mut prepared: Vec<_> = reviewed
-        .iter_mut()
-        .map(|item| item.as_mut().expect("checked preview"))
-        .collect();
-    {
-        let _permit = runner.previews.try_acquire().map_err(|_| busy())?;
-        revalidate(&mut prepared, &supervisor).await?;
-    }
-
-    let gate = webview.state::<Arc<LinuxReads>>().unit_action.clone();
-    let targets = preview.steps.into_iter().map(|step| step.target).collect();
-    let steps = reviewed
-        .into_iter()
-        .map(|item| item.expect("checked preview"))
-        .collect();
-    let run_id = reservation.accept(profile, targets).ok_or_else(busy)?;
-    tauri::async_runtime::spawn(async move {
-        runner
-            .drive(run_id, steps, |step| {
-                let supervisor = supervisor.clone();
-                let gate = gate.clone();
-                async move { dispatch(step, &supervisor, &gate).await }
-            })
-            .await;
-    });
-    Ok(StartResult::Accepted { run_id })
 }
 
 #[tauri::command]
@@ -353,17 +406,74 @@ pub(super) async fn cancel_profile<R: Runtime>(
     request: Request<'_>,
 ) -> Result<Run, IpcError> {
     let input: RunRequest = validate(&webview, request)?;
-    owner(&webview)?;
-    runner(&webview)
-        .cancel(input.run_id)
-        .ok_or_else(run_missing)
+    #[cfg(windows)]
+    {
+        let _ = input.run_id;
+        Err(windows_profiles_unavailable())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        owner(&webview)?;
+        runner(&webview)
+            .cancel(input.run_id)
+            .ok_or_else(run_missing)
+    }
 }
 
+#[cfg(windows)]
+fn validate_windows_profile_input(name: &str, steps: &[Action]) -> Result<(), IpcError> {
+    use std::collections::HashSet;
+
+    use crate::{
+        linux::valid_service_name,
+        repositories::services::validation::has_forbidden_control_or_bidi,
+    };
+
+    if name.is_empty()
+        || name.len() > 120
+        || name != name.trim()
+        || has_forbidden_control_or_bidi(name)
+        || steps.len() > 12
+    {
+        return Err(invalid());
+    }
+    let mut services = HashSet::new();
+    let mut units = HashSet::new();
+    for action in steps {
+        match action {
+            Action::StartOwnedService { service_id } => {
+                if !services.insert(service_id.0) {
+                    return Err(invalid());
+                }
+            }
+            Action::StartUserUnit { unit_name }
+            | Action::StopUserUnit { unit_name }
+            | Action::RestartUserUnit { unit_name } => {
+                if !valid_service_name(unit_name) || !units.insert(unit_name.as_str()) {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_profiles_unavailable() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "Automation profiles are not yet available in the Windows preview.",
+        false,
+    )
+}
+
+#[cfg(target_os = "linux")]
 enum Prepared {
     Owned { id: Id, review: AutomationReview },
     Unit { action: Box<PreparedUnitAction> },
 }
 
+#[cfg(target_os = "linux")]
 async fn inspect(
     profile: &Profile,
     supervisor: Option<ServiceSupervisor>,
@@ -429,6 +539,7 @@ async fn inspect(
     results
 }
 
+#[cfg(target_os = "linux")]
 async fn prepare(
     action: Action,
     supervisor: Option<&ServiceSupervisor>,
@@ -458,6 +569,7 @@ async fn prepare(
         .map_err(|err| action_error(err).code)
 }
 
+#[cfg(target_os = "linux")]
 async fn revalidate(
     steps: &mut [&mut Prepared],
     supervisor: &ServiceSupervisor,
@@ -503,6 +615,7 @@ async fn revalidate(
     })?
 }
 
+#[cfg(target_os = "linux")]
 async fn dispatch(step: Prepared, supervisor: &ServiceSupervisor, gate: &Semaphore) -> Outcome {
     match step {
         Prepared::Owned { id, review } => {
@@ -534,6 +647,7 @@ async fn dispatch(step: Prepared, supervisor: &ServiceSupervisor, gate: &Semapho
     }
 }
 
+#[cfg(target_os = "linux")]
 fn preview(profile: Profile, review: &[Result<Prepared, ErrorCode>], session: Uuid) -> Preview {
     let preview_token = if !review.is_empty() && review.iter().all(Result::is_ok) {
         let stamps: Vec<_> = review
@@ -589,6 +703,7 @@ fn preview(profile: Profile, review: &[Result<Prepared, ErrorCode>], session: Uu
     }
 }
 
+#[cfg(target_os = "linux")]
 fn target(step: &Step) -> String {
     match &step.action {
         Action::StartOwnedService { service_id } => service_id.0.to_string(),
@@ -598,6 +713,7 @@ fn target(step: &Step) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run_description(preview: &Preview) -> String {
     let mut text = format!("Run {}?\n\n", display_text(&preview.profile.summary.name));
     for (step, entry) in preview.profile.steps.iter().zip(&preview.steps) {
@@ -622,6 +738,7 @@ fn run_description(preview: &Preview) -> String {
     text
 }
 
+#[cfg(target_os = "linux")]
 async fn confirm<R: Runtime>(
     webview: &Webview<R>,
     modal: tokio::sync::OwnedMutexGuard<()>,
@@ -696,6 +813,7 @@ fn runner<R: Runtime>(webview: &Webview<R>) -> Arc<ProfileRunner> {
     webview.state::<Arc<ProfileRunner>>().inner().clone()
 }
 
+#[cfg(target_os = "linux")]
 fn owner<R: Runtime>(webview: &Webview<R>) -> Result<ServiceSupervisor, IpcError> {
     let state = webview
         .try_state::<ServiceSupervisor>()
@@ -712,6 +830,7 @@ fn check_revision(revision: i64) -> Result<(), IpcError> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn busy() -> IpcError {
     IpcError::new(
         ErrorCode::ProfileBusy,
@@ -795,6 +914,7 @@ pub(super) fn target_in_use() -> IpcError {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn profile_unit_error(error: crate::linux::UnitActionError) -> IpcError {
     match error {
         crate::linux::UnitActionError::Changed => changed(),
@@ -809,7 +929,7 @@ pub(super) fn is_target_constraint(error: &sqlx::Error) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::linux::{InventoryIssue, UnitActionError};

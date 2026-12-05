@@ -1,14 +1,26 @@
+#[cfg(target_os = "linux")]
+mod root;
+#[cfg(windows)]
+#[path = "root_windows.rs"]
 mod root;
 
-use std::{
-    os::fd::OwnedFd,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub(crate) type VerifiedDirHandle = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub(crate) type VerifiedDirHandle = std::os::windows::io::OwnedHandle;
+
+pub(crate) use root::Probe;
+#[cfg(target_os = "linux")]
+pub(crate) use root::linux_btrfs_fsid;
+#[cfg(target_os = "linux")]
+use root::parse_btrfs_v1;
+#[cfg(windows)]
+use root::parse_windows_fs_v1;
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use root::{DirStat, FilesystemProbe, RootProbe, linux_stat_dir};
-pub(crate) use root::{Probe, linux_btrfs_fsid};
-use root::{RootIdentity, VerifiedRoot, parse_btrfs_v1, selected_path};
+use root::{RootIdentity, VerifiedRoot, selected_path};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -114,6 +126,7 @@ pub(crate) struct StoredProject {
     root_identity: Option<String>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 impl StoredProject {
     pub(crate) fn from_parts(
         id: String,
@@ -180,6 +193,7 @@ impl StoredProject {
         Ok(self.project(state, manifests, can_reverify))
     }
 
+    #[cfg(target_os = "linux")]
     fn is_eligible_for_reverify(&self, identity: &RootIdentity) -> bool {
         self.root_identity.is_none()
             && identity.root_identity.starts_with("btrfs:v1:")
@@ -187,6 +201,11 @@ impl StoredProject {
             && self.inode == identity.inode
             && self.birth_time == identity.birth_time
             && self.device != identity.device
+    }
+
+    #[cfg(windows)]
+    fn is_eligible_for_reverify(&self, _identity: &RootIdentity) -> bool {
+        false
     }
 
     fn match_identity(&self, identity: &RootIdentity) -> IdentityMatch {
@@ -201,6 +220,7 @@ impl StoredProject {
                     IdentityMatch::Changed
                 }
             }
+            #[cfg(target_os = "linux")]
             Some(stored) if stored.starts_with("btrfs:v1:") => {
                 let Some(stored_parsed) = parse_btrfs_v1(stored) else {
                     return IdentityMatch::Unavailable;
@@ -217,6 +237,7 @@ impl StoredProject {
                     IdentityMatch::Changed
                 }
             }
+            #[cfg(target_os = "linux")]
             Some(stored) if stored.starts_with("posix:v1:") => {
                 if stored == identity.root_identity
                     && self.device == identity.device
@@ -228,18 +249,43 @@ impl StoredProject {
                     IdentityMatch::Changed
                 }
             }
+            #[cfg(windows)]
+            Some(stored) if stored.starts_with("ntfs:v1:") || stored.starts_with("refs:v1:") => {
+                let Some(stored_parsed) = parse_windows_fs_v1(stored) else {
+                    return IdentityMatch::Unavailable;
+                };
+                if !(identity.root_identity.starts_with("ntfs:v1:")
+                    || identity.root_identity.starts_with("refs:v1:"))
+                {
+                    return IdentityMatch::Changed;
+                }
+                let Some(fresh_parsed) = parse_windows_fs_v1(&identity.root_identity) else {
+                    return IdentityMatch::Unavailable;
+                };
+                if stored_parsed == fresh_parsed {
+                    IdentityMatch::Match
+                } else {
+                    IdentityMatch::Changed
+                }
+            }
             Some(_) => IdentityMatch::Unavailable,
         }
     }
 
-    pub(crate) fn verified_root(&self) -> Result<OwnedFd, ProjectError> {
-        self.verified_root_with_probe(&Probe::Linux)
+    pub(crate) fn verified_root(&self) -> Result<VerifiedDirHandle, ProjectError> {
+        self.verified_root_with_probe(&Probe::default())
     }
 
-    pub(crate) fn verified_root_with_probe(&self, probe: &Probe) -> Result<OwnedFd, ProjectError> {
+    pub(crate) fn verified_root_with_probe(
+        &self,
+        probe: &Probe,
+    ) -> Result<VerifiedDirHandle, ProjectError> {
         let root = VerifiedRoot::open_with_probe(&self.canonical_path, probe)?;
         match self.match_identity(&root.identity) {
+            #[cfg(target_os = "linux")]
             IdentityMatch::Match => Ok(root.into_fd()),
+            #[cfg(windows)]
+            IdentityMatch::Match => Ok(root.into_handle()),
             IdentityMatch::Changed => Err(ProjectError::Root(RootState::Changed)),
             IdentityMatch::Unavailable => Err(ProjectError::Root(RootState::Unavailable)),
         }
@@ -277,7 +323,7 @@ pub(crate) struct ProjectEditorTarget {
 }
 
 impl ProjectEditorTarget {
-    pub(crate) fn verify_root(&self) -> Result<(&Path, OwnedFd), ProjectError> {
+    pub(crate) fn verify_root(&self) -> Result<(&Path, VerifiedDirHandle), ProjectError> {
         Ok((
             Path::new(&self.project.canonical_path),
             self.project.verified_root()?,
@@ -294,10 +340,11 @@ impl<'a> ProjectRepository<'a> {
     pub(super) fn new(pool: &'a SqlitePool) -> Self {
         Self {
             pool,
-            probe: Probe::Linux,
+            probe: Probe::default(),
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_probe(pool: &'a SqlitePool, probe: Probe) -> Self {
         Self { pool, probe }
     }
@@ -510,7 +557,10 @@ impl<'a> ProjectRepository<'a> {
             .ok_or(ProjectError::NotFound)
     }
 
-    pub(crate) async fn open_registered_root(&self, id: Uuid) -> Result<OwnedFd, ProjectError> {
+    pub(crate) async fn open_registered_root(
+        &self,
+        id: Uuid,
+    ) -> Result<VerifiedDirHandle, ProjectError> {
         let row = self.stored_project(id).await?;
         let probe = self.probe.clone();
         tauri::async_runtime::spawn_blocking(move || row.verified_root_with_probe(&probe))
@@ -611,5 +661,7 @@ impl<'a> ProjectRepository<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_windows;

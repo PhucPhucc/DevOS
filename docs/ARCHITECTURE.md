@@ -15,18 +15,20 @@ src-tauri/
     main.rs            # app entrypoint, Git worker dispatch, and per-run service shim dispatch
     commands.rs        # IPC error codes, webview label check, and Settings/System/Listener/Editor handlers
     commands/          # Workspace, Owned Services, Containers, Linux, and Profiles command handlers
-    containers/        # opt-in bounded HTTP/1.1 Docker Unix-socket inventory, lifecycle actions, and streaming logs
-    editor.rs          # GIO DesktopAppInfo discovery and folder launch handoff (+ editor/)
-    git_status/        # Landlock-confined Gitoxide status worker
-    listeners.rs       # /proc/net socket tables and /proc/<pid>/fd attribution (+ listeners/)
-    linux/             # OS, packages, systemd, and dotfile preview, backup and restore
-    metrics.rs         # /proc and /sys CPU, memory, swap, load, storage, disk, network, thermals (+ metrics/)
-    repositories/      # SQLite settings, project registry, root identity, and service definitions/runs
-    services/          # ServiceSupervisor, per-run subreaper shim, bounded logs, loopback health probes
-    webview.rs         # navigation policy, hidden-start reveal, and close-confirmation flow
+    containers/        # opt-in bounded HTTP/1.1 Docker Unix-socket inventory, lifecycle actions, and streaming logs (+ windows.rs unavailable adapter)
+    editor.rs          # Linux GIO DesktopAppInfo discovery and folder launch (+ editor/windows.rs shell-free .exe adapter)
+    git_status/        # Landlock-confined (Linux) and Job-Object-confined (Windows) Gitoxide status worker
+    listeners.rs       # /proc/net socket tables and /proc/<pid>/fd attribution (+ listeners/windows.rs IP Helper & TokenUser SID adapter)
+    linux/             # OS, packages, systemd, and dotfile preview, backup and restore (+ windows.rs visibility channel & unavailable adapters)
+    metrics.rs         # /proc and /sys host telemetry, GPU, and processes (+ metrics/windows.rs + windows/{storage,disk_io,network,gpu}.rs Win32/DXGI/PDH adapters)
+    repositories/      # SQLite settings (POSIX 0700/0600 & Windows Protected Owner-Only DACL), project registry (`root.rs` / `root_windows.rs`), services, profiles
+    services/          # ServiceSupervisor, per-run subreaper shim, bounded logs, loopback health probes (+ windows.rs ProfileLock & read-only runs)
+    webview.rs         # navigation policy, hidden-start reveal, DWMWA_CLOAKED/IsIconic Windows visibility sync, and close-confirmation flow
+    windows_dialogs.rs # Windows IFileOpenDialog folder picker and plain-text TaskDialogIndirect confirmation
   capabilities/        # explicit 52-command allowlist for the local main webview
   migrations/          # embedded SQLx migration files (0001..0009)
-  tests/               # IPC capability, Landlock Git worker, and real service-shim integration tests
+  tauri.windows.conf.json # Windows-only production CSP (`http://ipc.localhost`), icon, and currentUser NSIS bundle config
+  tests/               # IPC capability, cross-platform Git worker, and Linux service-shim integration tests
 tests/                 # Bun scaffold policy, IPC normalization, and workbench UI tests
 docs/
 ```
@@ -112,7 +114,7 @@ type IpcError = {
 };
 ```
 
-`updatedAt` is a UTC ISO 8601 timestamp on saved values. The renderer normalizes unexpected transport rejections to a safe `INTERNAL` error. Production loads `tauri://localhost` and permits only the `ipc:` scheme in `connect-src`. Development uses the exact loopback Vite origin with its own CSP. The native navigation policy also rejects new windows.
+`updatedAt` is a UTC ISO 8601 timestamp on saved values. The renderer normalizes unexpected transport rejections to a safe `INTERNAL` error. Production loads `tauri://localhost` on Linux (permitting only `connect-src ipc:`) and `http://tauri.localhost` on Windows (merging `tauri.windows.conf.json` to permit `connect-src ipc: http://ipc.localhost;`). Development uses the exact loopback Vite origin (`http://127.0.0.1:1420`) with its own CSP. The native navigation policy also rejects new windows. On Windows Preview, all 52 declared commands remain validated and typed; Phase 9 implements native unprivileged Win32 adapters for core host telemetry, IPv4/IPv6 listeners with Workspace attribution, demand-gated DXGI/PDH/`nvidia-smi.exe` GPU telemetry, and `DWMWA_CLOAKED`/`IsIconic` visibility pausing, while remaining domains without a Windows adapter (`loadAverage`, `thermals`, System Processes & `signal_system_process`, owned service supervision, Docker, Linux/dotfiles, and automation profiles) return truthful `unavailable` DTOs or typed `UNAVAILABLE` / `DOCKER_DISABLED` / `DOCKER_UNAVAILABLE` errors rather than mock metrics. See [Native Windows Preview](modules/09-windows.md).
 
 Owned-service logs use the typed `get_service_run_logs` request/response cursor contract (`serviceId`, `runId`, `sequence`, `timestamp`, `stream`, bounded plain-text entries, and `afterSequence` / `beforeSequence` reconciliation), keeping `core:event:*` disabled on the `main` webview.
 ## State

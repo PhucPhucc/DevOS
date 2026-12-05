@@ -1,3 +1,5 @@
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -113,7 +115,7 @@ pub(crate) struct OwnedChoice {
 }
 
 pub(crate) async fn owned_choices(pool: &SqlitePool) -> Result<Vec<OwnedChoice>, RepoError> {
-    use super::services::validation::display_text;
+    use super::services::validation::{display_path_text, display_text};
 
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT s.id, s.name, p.canonical_path FROM service_definitions s JOIN projects p ON p.id = s.project_id
@@ -123,7 +125,7 @@ pub(crate) async fn owned_choices(pool: &SqlitePool) -> Result<Vec<OwnedChoice>,
         .into_iter()
         .map(|(id, service, path)| OwnedChoice {
             id,
-            label: format!("{} — {}", display_text(&service), display_text(&path)),
+            label: format!("{} — {}", display_text(&service), display_path_text(&path)),
         })
         .collect())
 }

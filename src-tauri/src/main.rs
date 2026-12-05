@@ -1,24 +1,69 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+use devos::services::shim;
 use devos::{
     commands, git_status,
     repositories::settings::{SettingsError, SettingsRepository, storage_path},
-    services::{ServiceSupervisor, shim},
+    services::ServiceSupervisor,
     webview,
 };
 use tauri::Manager;
+
+#[cfg(windows)]
+fn is_elevated_admin() -> bool {
+    use std::mem::size_of;
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    // SAFETY: Standard Win32 process token query against the current pseudo-handle.
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
 
 fn main() -> ExitCode {
     if git_status::is_worker_request(std::env::args_os()) {
         if git_status::parse_worker_request(std::env::args_os()).is_none() {
             return ExitCode::FAILURE;
         }
-        // SAFETY: This is the first action of a fresh single-threaded worker, before GTK or
-        // any runtime threads. No Rust objects own inherited descriptors >= 3.
-        let descriptors_closed = unsafe { shim::close_extra_fds_from(3) };
-        return git_status::run_worker(descriptors_closed);
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: This is the first action of a fresh single-threaded worker, before GTK or
+            // any runtime threads. No Rust objects own inherited descriptors >= 3.
+            let descriptors_closed = unsafe { shim::close_extra_fds_from(3) };
+            return git_status::run_worker(descriptors_closed);
+        }
+        #[cfg(windows)]
+        {
+            return git_status::run_worker();
+        }
     }
 
+    #[cfg(target_os = "linux")]
     if shim::is_shim_request(std::env::args_os()) {
         let Some(request) = shim::parse_shim_request(std::env::args_os()) else {
             return ExitCode::FAILURE;
@@ -29,6 +74,22 @@ fn main() -> ExitCode {
         // objects own descriptors >= 3 yet.
         let descriptors_closed = unsafe { shim::close_extra_fds_from(shim::SHIM_FIRST_CLOSED_FD) };
         return unsafe { shim::run_shim(request, descriptors_closed) };
+    }
+
+    #[cfg(windows)]
+    {
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--devos-service-shim")
+        {
+            return ExitCode::FAILURE;
+        }
+        if is_elevated_admin() {
+            eprintln!(
+                "DevOS security error: run DevOS as a standard user without Administrator elevation."
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     let context = tauri::generate_context!();

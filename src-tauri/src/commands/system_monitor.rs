@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+#[cfg(target_os = "linux")]
 use gtk::{ButtonsType, MessageDialog, MessageType, ResponseType, prelude::*};
 use serde::Deserialize;
 use tauri::{
@@ -22,6 +23,7 @@ use super::{
     ErrorCode, IpcError, operation_error, startup_error, storage_state, validate_request,
     workspace::ProjectDialogs,
 };
+use crate::webview::is_window_effectively_visible;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,14 +80,14 @@ pub(super) async fn set_system_monitoring<R: Runtime>(
     let active = match monitoring {
         MonitoringRequest::Session(SessionRequest { active }) => active,
         MonitoringRequest::Gpu(GpuSelection { gpu_selected }) => {
-            if gpu_selected && !matches!(webview.window().is_visible(), Ok(true)) {
+            if gpu_selected && !is_window_effectively_visible(&webview.window()) {
                 return Err(paused());
             }
             metrics.select_gpu(gpu_selected);
             return Ok(());
         }
         MonitoringRequest::Processes(ProcessesSelection { processes_selected }) => {
-            if processes_selected && !matches!(webview.window().is_visible(), Ok(true)) {
+            if processes_selected && !is_window_effectively_visible(&webview.window()) {
                 return Err(paused());
             }
             metrics.select_processes(processes_selected);
@@ -97,7 +99,7 @@ pub(super) async fn set_system_monitoring<R: Runtime>(
         session.stop(&metrics);
         return Ok(());
     }
-    if !matches!(webview.window().is_visible(), Ok(true)) {
+    if !is_window_effectively_visible(&webview.window()) {
         return Err(paused());
     }
     let revision = session.reserve_configuration();
@@ -137,7 +139,7 @@ pub(super) async fn read_system_monitor<R: Runtime>(
         "This window cannot read continuous system monitoring.",
         "The monitoring read request is invalid.",
     )?;
-    if refresh && !matches!(webview.window().is_visible(), Ok(true)) {
+    if refresh && !is_window_effectively_visible(&webview.window()) {
         return Err(paused());
     }
     webview
@@ -159,7 +161,7 @@ pub(super) async fn signal_system_process<R: Runtime>(
         "This window cannot control system processes.",
         "The process signal request is invalid.",
     )?;
-    if !matches!(webview.window().is_visible(), Ok(true)) {
+    if !is_window_effectively_visible(&webview.window()) {
         return Err(signal_window_error());
     }
     let metrics = webview
@@ -197,55 +199,98 @@ pub(super) async fn signal_system_process<R: Runtime>(
             }
             return Ok(ProcessSignalResult {
                 outcome: ProcessSignalOutcome::AlreadyExited,
+                message: None,
             });
         }
         PrepareOutcome::Ready(prepared) => prepared,
     };
 
-    let (title, primary, secondary, confirm_label, is_destructive) = prepared.confirmation();
-    let message_type = if is_destructive {
-        MessageType::Warning
-    } else {
-        MessageType::Question
-    };
+    let (title, primary, secondary, confirm_label, is_warning) = prepared.confirmation();
     let (sender, mut receiver) = channel(1);
     let window = webview.window();
-    webview
-        .run_on_main_thread(move || {
-            let result = window
-                .gtk_window()
-                .map_err(|_| signal_window_error())
-                .map(|parent| {
-                    let dialog = MessageDialog::builder()
-                        .transient_for(&parent)
-                        .modal(true)
-                        .message_type(message_type)
-                        .buttons(ButtonsType::None)
-                        .use_markup(false)
-                        .title(title)
-                        .text(primary)
-                        .secondary_text(secondary)
-                        .build();
-                    dialog.set_secondary_use_markup(false);
-                    dialog.add_button("Cancel", ResponseType::Cancel);
-                    dialog.add_button(confirm_label, ResponseType::Accept);
-                    dialog.set_default_response(ResponseType::Cancel);
-                    let confirmed = dialog.run() == ResponseType::Accept;
-                    dialog.close();
-                    confirmed
-                });
-            let _ = sender.try_send(result);
-        })
-        .map_err(|_| signal_window_error())?;
+    #[cfg(target_os = "linux")]
+    {
+        let message_type = if is_warning {
+            MessageType::Warning
+        } else {
+            MessageType::Question
+        };
+        webview
+            .run_on_main_thread(move || {
+                let result = window
+                    .gtk_window()
+                    .map_err(|_| signal_window_error())
+                    .map(|parent| {
+                        let dialog = MessageDialog::builder()
+                            .transient_for(&parent)
+                            .modal(true)
+                            .message_type(message_type)
+                            .buttons(ButtonsType::None)
+                            .use_markup(false)
+                            .title(title)
+                            .text(primary)
+                            .secondary_text(secondary)
+                            .build();
+                        dialog.set_secondary_use_markup(false);
+                        dialog.add_button("Cancel", ResponseType::Cancel);
+                        dialog.add_button(confirm_label, ResponseType::Accept);
+                        dialog.set_default_response(ResponseType::Cancel);
+                        let confirmed = dialog.run() == ResponseType::Accept;
+                        dialog.close();
+                        confirmed
+                    });
+                let _ = sender.try_send(result);
+            })
+            .map_err(|_| signal_window_error())?;
+    }
+    #[cfg(windows)]
+    {
+        webview
+            .run_on_main_thread(move || {
+                let result = window
+                    .hwnd()
+                    .map_err(|_| signal_window_error())
+                    .and_then(|hwnd| {
+                        crate::windows_dialogs::confirm_dialog(
+                            windows::Win32::Foundation::HWND(hwnd.0),
+                            title,
+                            &primary,
+                            &secondary,
+                            confirm_label,
+                            is_warning,
+                        )
+                        .map_err(|_| signal_window_error())
+                    });
+                let _ = sender.try_send(result);
+            })
+            .map_err(|_| signal_window_error())?;
+    }
     let confirmed = receiver.recv().await.ok_or_else(signal_window_error)??;
     drop(dialog);
     if !confirmed {
         return Ok(ProcessSignalResult {
             outcome: ProcessSignalOutcome::Cancelled,
+            message: None,
         });
     }
 
-    let outcome = spawn_blocking(move || prepared.execute())
+    #[cfg(target_os = "linux")]
+    let result = {
+        let outcome = spawn_blocking(move || prepared.execute())
+            .await
+            .map_err(|_| {
+                signal_error(ProcessSignalError::ReadFailed(
+                    "DevOS could not complete the process action.",
+                ))
+            })?
+            .map_err(signal_error)?;
+        ProcessSignalResult {
+            outcome,
+            message: None,
+        }
+    };
+    #[cfg(windows)]
+    let result = spawn_blocking(move || prepared.execute())
         .await
         .map_err(|_| {
             signal_error(ProcessSignalError::ReadFailed(
@@ -253,8 +298,9 @@ pub(super) async fn signal_system_process<R: Runtime>(
             ))
         })?
         .map_err(signal_error)?;
+
     if matches!(
-        outcome,
+        result.outcome,
         ProcessSignalOutcome::Sent | ProcessSignalOutcome::AlreadyExited
     ) {
         metrics.invalidate_after_process_signal().await;
@@ -262,15 +308,15 @@ pub(super) async fn signal_system_process<R: Runtime>(
             session.invalidate_coalesce();
         }
     }
-    Ok(ProcessSignalResult { outcome })
+    Ok(result)
 }
 
 fn signal_window_error() -> IpcError {
-    IpcError::new(
-        ErrorCode::Unavailable,
-        "The native Linux window is unavailable.",
-        true,
-    )
+    #[cfg(windows)]
+    let message = "The native Windows window is unavailable.";
+    #[cfg(not(windows))]
+    let message = "The native Linux window is unavailable.";
+    IpcError::new(ErrorCode::Unavailable, message, true)
 }
 
 fn signal_error(error: ProcessSignalError) -> IpcError {

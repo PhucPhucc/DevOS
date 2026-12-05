@@ -1,20 +1,27 @@
 mod repository;
+#[cfg(windows)]
+mod windows;
 
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
+use std::{ffi::OsString, process::ExitCode, time::Duration};
+#[cfg(target_os = "linux")]
 use std::{
-    ffi::OsString,
     io::{self, Write},
     os::fd::OwnedFd,
-    process::{ExitCode, Stdio},
-    time::Duration,
+    process::Stdio,
 };
 
+#[cfg(target_os = "linux")]
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus,
 };
+#[cfg(target_os = "linux")]
 use rustix::process::{Resource, Rlimit, fchdir, setrlimit};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+#[cfg(target_os = "linux")]
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 const WORKER_ARGUMENT: &str = "--devos-git-status-worker";
@@ -84,6 +91,7 @@ impl GitStatus {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) async fn sample(root: OwnedFd) -> GitStatus {
     let mut command = Command::new("/proc/self/exe");
     command
@@ -96,6 +104,12 @@ pub(crate) async fn sample(root: OwnedFd) -> GitStatus {
     }
 }
 
+#[cfg(windows)]
+pub(crate) async fn sample(root: OwnedHandle) -> GitStatus {
+    windows::sample(root).await
+}
+
+#[cfg(target_os = "linux")]
 async fn supervise(mut command: Command, deadline: Duration) -> Result<Status, Unavailable> {
     let mut child = command
         .stdout(Stdio::piped())
@@ -141,6 +155,7 @@ pub fn parse_worker_request(mut arguments: impl Iterator<Item = OsString>) -> Op
     arguments.next().is_none().then_some(())
 }
 
+#[cfg(target_os = "linux")]
 pub fn run_worker(descriptors_closed: bool) -> ExitCode {
     let root = io::stdin();
     let status = if descriptors_closed && confine(&root).is_ok() {
@@ -161,6 +176,12 @@ pub fn run_worker(descriptors_closed: bool) -> ExitCode {
     }
 }
 
+#[cfg(windows)]
+pub fn run_worker() -> ExitCode {
+    windows::run_worker()
+}
+
+#[cfg(target_os = "linux")]
 fn confine(root: &io::Stdin) -> Result<(), ()> {
     setrlimit(
         Resource::As,
@@ -194,6 +215,7 @@ fn confine(root: &io::Stdin) -> Result<(), ()> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn confinement_denies_outside_reads_writes_and_execution() {
         const OUTSIDE_FILE: &str = "DEVOS_TEST_GIT_OUTSIDE_FILE";
@@ -249,6 +271,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn worker_output_flood_is_rejected_without_buffering_the_stream() {
         tauri::async_runtime::block_on(async {
@@ -261,6 +284,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn timeout_and_missing_worker_are_unavailable() {
         tauri::async_runtime::block_on(async {

@@ -1,28 +1,42 @@
+#[cfg(target_os = "linux")]
 use std::{sync::Arc, time::Duration};
 
+#[cfg(target_os = "linux")]
 use gtk::{ButtonsType, MessageDialog, MessageType, ResponseType, prelude::*};
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, Runtime, Webview, ipc::Request};
+#[cfg(target_os = "linux")]
+use tauri::Manager;
+use tauri::{Runtime, Webview, ipc::Request};
+#[cfg(target_os = "linux")]
 use tokio::{sync::Semaphore, time::timeout};
 use uuid::Uuid;
 
+#[cfg(windows)]
+use crate::linux::dotfiles::{
+    self, ConfigBackup, DotfileError, DotfilePreview, DotfileTarget,
+    restore::{RestorePreview, RestoreResult},
+};
+#[cfg(target_os = "linux")]
 use crate::{
     linux::dotfiles::{
         self, ConfigBackup, DotfileError, DotfilePreview, DotfileTarget, DotfileWriteGate,
     },
     services::ServiceSupervisor,
 };
+#[cfg(target_os = "linux")]
 use dotfiles::restore::{PreparedRestore, RestorePreview, RestoreResult, lookup_backup};
 
-use super::{
-    EmptyRequest, ErrorCode, IpcError, startup_error, storage_state, validate_request,
-    workspace::{ProjectDialogs, on_main_window},
-};
+#[cfg(target_os = "linux")]
+use super::workspace::{ProjectDialogs, on_main_window};
+use super::{EmptyRequest, ErrorCode, IpcError, startup_error, storage_state, validate_request};
 
+#[cfg_attr(windows, derive(Default))]
 pub(super) struct DotfileOperations {
+    #[cfg(target_os = "linux")]
     read: Arc<Semaphore>,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for DotfileOperations {
     fn default() -> Self {
         Self {
@@ -57,6 +71,7 @@ struct RestoreRequest {
     expected_revision: String,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
 pub(super) enum BackupResult {
@@ -70,10 +85,18 @@ pub(super) async fn preview_config_change<R: Runtime>(
     request: Request<'_>,
 ) -> Result<DotfilePreview, IpcError> {
     let PreviewRequest { target } = validate(&webview, request)?;
-    read_source(&webview, move || {
-        Ok(dotfiles::read_source(&dotfiles::config_root()?, target)?.preview())
-    })
-    .await
+    #[cfg(target_os = "linux")]
+    {
+        read_source(&webview, move || {
+            Ok(dotfiles::read_source(&dotfiles::config_root()?, target)?.preview())
+        })
+        .await
+    }
+    #[cfg(windows)]
+    {
+        let _ = target;
+        Err(windows_dotfiles_unavailable())
+    }
 }
 
 #[tauri::command]
@@ -105,54 +128,62 @@ pub(super) async fn create_config_backup<R: Runtime>(
             false,
         ));
     }
-    let supervisor = webview
-        .try_state::<ServiceSupervisor>()
-        .ok_or_else(profile_error)?;
-    supervisor
-        .ensure_profile_owner()
-        .map_err(|_| profile_error())?;
-    let storage = storage_state(&webview)?;
-    let repository = storage.inner().as_ref().map_err(startup_error)?;
-    let writes = webview.state::<Arc<DotfileWriteGate>>().inner().clone();
-    let permit = writes.try_admit().ok_or_else(busy)?;
-    let (root, prepared) = read_source(&webview, move || {
-        let root = dotfiles::config_root()?;
-        let source = dotfiles::read_source(&root, target)?;
-        if !source.matches_checksum(&expected_sha256) {
-            return Err(DotfileError::Changed);
-        }
-        Ok((root, source))
-    })
-    .await?;
-    let path = prepared.display_path();
-    let confirmed = confirm(
-        &webview,
-        "Confirm dotfile backup",
-        "Create a backup of this file?",
-        "Create backup",
-        format!("{path}\n\nDevOS will keep a private copy of the original file."),
-        MessageType::Question,
-    )
-    .await?;
-    if !confirmed {
-        return Ok(BackupResult::Cancelled);
+    #[cfg(windows)]
+    {
+        let _ = target;
+        Err(windows_dotfiles_unavailable())
     }
+    #[cfg(target_os = "linux")]
+    {
+        let supervisor = webview
+            .try_state::<ServiceSupervisor>()
+            .ok_or_else(profile_error)?;
+        supervisor
+            .ensure_profile_owner()
+            .map_err(|_| profile_error())?;
+        let storage = storage_state(&webview)?;
+        let repository = storage.inner().as_ref().map_err(startup_error)?;
+        let writes = webview.state::<Arc<DotfileWriteGate>>().inner().clone();
+        let permit = writes.try_admit().ok_or_else(busy)?;
+        let (root, prepared) = read_source(&webview, move || {
+            let root = dotfiles::config_root()?;
+            let source = dotfiles::read_source(&root, target)?;
+            if !source.matches_checksum(&expected_sha256) {
+                return Err(DotfileError::Changed);
+            }
+            Ok((root, source))
+        })
+        .await?;
+        let path = prepared.display_path();
+        let confirmed = confirm(
+            &webview,
+            "Confirm dotfile backup",
+            "Create a backup of this file?",
+            "Create backup",
+            format!("{path}\n\nDevOS will keep a private copy of the original file."),
+            MessageType::Question,
+        )
+        .await?;
+        if !confirmed {
+            return Ok(BackupResult::Cancelled);
+        }
 
-    let source = read_source(&webview, move || prepared.recheck(&root)).await?;
-    supervisor
-        .ensure_profile_owner()
-        .map_err(|_| profile_error())?;
-    let data = data_dir(&webview)?;
-    let pool = repository.pool().clone();
-    // Keep the write slot for the worker's lifetime, even if the IPC caller goes away.
-    let backup = tauri::async_runtime::spawn(async move {
-        let _permit = permit;
-        dotfiles::create_backup(&pool, data, source, &writes).await
-    })
-    .await
-    .map_err(|_| dotfile_error(DotfileError::Storage))?
-    .map_err(dotfile_error)?;
-    Ok(BackupResult::Created { backup })
+        let source = read_source(&webview, move || prepared.recheck(&root)).await?;
+        supervisor
+            .ensure_profile_owner()
+            .map_err(|_| profile_error())?;
+        let data = data_dir(&webview)?;
+        let pool = repository.pool().clone();
+        // Keep the write slot for the worker's lifetime, even if the IPC caller goes away.
+        let backup = tauri::async_runtime::spawn(async move {
+            let _permit = permit;
+            dotfiles::create_backup(&pool, data, source, &writes).await
+        })
+        .await
+        .map_err(|_| dotfile_error(DotfileError::Storage))?
+        .map_err(dotfile_error)?;
+        Ok(BackupResult::Created { backup })
+    }
 }
 
 #[tauri::command]
@@ -161,16 +192,24 @@ pub(super) async fn preview_config_restore<R: Runtime>(
     request: Request<'_>,
 ) -> Result<RestorePreview, IpcError> {
     let RestorePreviewRequest { backup_id } = validate(&webview, request)?;
-    let storage = storage_state(&webview)?;
-    let repository = storage.inner().as_ref().map_err(startup_error)?;
-    let record = lookup_backup(repository.pool(), backup_id)
+    #[cfg(windows)]
+    {
+        let _ = backup_id;
+        Err(windows_dotfiles_unavailable())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let storage = storage_state(&webview)?;
+        let repository = storage.inner().as_ref().map_err(startup_error)?;
+        let record = lookup_backup(repository.pool(), backup_id)
+            .await
+            .map_err(dotfile_error)?;
+        let data = data_dir(&webview)?;
+        read_source(&webview, move || {
+            Ok(PreparedRestore::inspect(dotfiles::config_root()?, data, record)?.preview())
+        })
         .await
-        .map_err(dotfile_error)?;
-    let data = data_dir(&webview)?;
-    read_source(&webview, move || {
-        Ok(PreparedRestore::inspect(dotfiles::config_root()?, data, record)?.preview())
-    })
-    .await
+    }
 }
 
 #[tauri::command]
@@ -189,64 +228,82 @@ pub(super) async fn restore_config_backup<R: Runtime>(
             false,
         ));
     }
-    let supervisor = webview
-        .try_state::<ServiceSupervisor>()
-        .ok_or_else(profile_error)?;
-    supervisor
-        .ensure_profile_owner()
-        .map_err(|_| profile_error())?;
-    let storage = storage_state(&webview)?;
-    let repository = storage.inner().as_ref().map_err(startup_error)?;
-    let writes = webview.state::<Arc<DotfileWriteGate>>().inner().clone();
-    let permit = writes.try_admit().ok_or_else(busy)?;
-    let record = lookup_backup(repository.pool(), backup_id)
-        .await
-        .map_err(dotfile_error)?;
-    let data = data_dir(&webview)?;
-    let checked_revision = expected_revision.clone();
-    let prepared = read_source(&webview, move || {
-        let prepared = PreparedRestore::inspect(dotfiles::config_root()?, data, record)?;
-        if !prepared.matches_revision(&checked_revision) {
-            return Err(DotfileError::Changed);
-        }
-        Ok(prepared)
-    })
-    .await?;
-    if prepared.already_matches() {
-        return Ok(RestoreResult::Unchanged);
-    }
-    let path = prepared.display_path();
-    let effect = if prepared.target_exists() {
-        "DevOS will back up the current file, then replace it with the selected backup."
-    } else {
-        "DevOS will recreate the missing file from the selected backup."
-    };
-    if !confirm(
-        &webview,
-        "Confirm dotfile restore",
-        "Restore this configuration file?",
-        "Restore",
-        format!("{path}\n\n{effect}"),
-        MessageType::Warning,
-    )
-    .await?
+    #[cfg(windows)]
     {
-        return Ok(RestoreResult::Cancelled);
+        let _ = backup_id;
+        Err(windows_dotfiles_unavailable())
     }
-    let prepared = read_source(&webview, move || prepared.recheck(&expected_revision)).await?;
-    supervisor
-        .ensure_profile_owner()
-        .map_err(|_| profile_error())?;
-    let pool = repository.pool().clone();
-    tauri::async_runtime::spawn(async move {
-        let _permit = permit;
-        prepared.restore(&pool, &writes).await
-    })
-    .await
-    .map_err(|_| dotfile_error(DotfileError::Storage))?
-    .map_err(dotfile_error)
+    #[cfg(target_os = "linux")]
+    {
+        let supervisor = webview
+            .try_state::<ServiceSupervisor>()
+            .ok_or_else(profile_error)?;
+        supervisor
+            .ensure_profile_owner()
+            .map_err(|_| profile_error())?;
+        let storage = storage_state(&webview)?;
+        let repository = storage.inner().as_ref().map_err(startup_error)?;
+        let writes = webview.state::<Arc<DotfileWriteGate>>().inner().clone();
+        let permit = writes.try_admit().ok_or_else(busy)?;
+        let record = lookup_backup(repository.pool(), backup_id)
+            .await
+            .map_err(dotfile_error)?;
+        let data = data_dir(&webview)?;
+        let checked_revision = expected_revision.clone();
+        let prepared = read_source(&webview, move || {
+            let prepared = PreparedRestore::inspect(dotfiles::config_root()?, data, record)?;
+            if !prepared.matches_revision(&checked_revision) {
+                return Err(DotfileError::Changed);
+            }
+            Ok(prepared)
+        })
+        .await?;
+        if prepared.already_matches() {
+            return Ok(RestoreResult::Unchanged);
+        }
+        let path = prepared.display_path();
+        let effect = if prepared.target_exists() {
+            "DevOS will back up the current file, then replace it with the selected backup."
+        } else {
+            "DevOS will recreate the missing file from the selected backup."
+        };
+        if !confirm(
+            &webview,
+            "Confirm dotfile restore",
+            "Restore this configuration file?",
+            "Restore",
+            format!("{path}\n\n{effect}"),
+            MessageType::Warning,
+        )
+        .await?
+        {
+            return Ok(RestoreResult::Cancelled);
+        }
+        let prepared = read_source(&webview, move || prepared.recheck(&expected_revision)).await?;
+        supervisor
+            .ensure_profile_owner()
+            .map_err(|_| profile_error())?;
+        let pool = repository.pool().clone();
+        tauri::async_runtime::spawn(async move {
+            let _permit = permit;
+            prepared.restore(&pool, &writes).await
+        })
+        .await
+        .map_err(|_| dotfile_error(DotfileError::Storage))?
+        .map_err(dotfile_error)
+    }
 }
 
+#[cfg(windows)]
+fn windows_dotfiles_unavailable() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "Linux dotfile management is only available on Linux.",
+        false,
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn data_dir<R: Runtime>(webview: &Webview<R>) -> Result<std::path::PathBuf, IpcError> {
     webview
         .app_handle()
@@ -262,6 +319,7 @@ fn valid_digest(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+#[cfg(target_os = "linux")]
 async fn confirm<R: Runtime>(
     webview: &Webview<R>,
     title: &'static str,
@@ -294,6 +352,7 @@ async fn confirm<R: Runtime>(
     .await
 }
 
+#[cfg(target_os = "linux")]
 async fn read_source<R: Runtime, T: Send + 'static>(
     webview: &Webview<R>,
     read: impl FnOnce() -> Result<T, DotfileError> + Send + 'static,
@@ -338,6 +397,7 @@ fn validate<T: serde::de::DeserializeOwned, R: Runtime>(
     Ok(input)
 }
 
+#[cfg(target_os = "linux")]
 fn busy() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
@@ -346,6 +406,7 @@ fn busy() -> IpcError {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn profile_error() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
@@ -354,6 +415,7 @@ fn profile_error() -> IpcError {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn dotfile_error(error: DotfileError) -> IpcError {
     let (code, message, retryable) = match error {
         DotfileError::Missing => (
@@ -418,4 +480,15 @@ fn dotfile_error(error: DotfileError) -> IpcError {
         ),
     };
     IpcError::new(code, message, retryable)
+}
+
+#[cfg(windows)]
+fn dotfile_error(error: DotfileError) -> IpcError {
+    match error {
+        DotfileError::Storage => IpcError::new(
+            ErrorCode::Unavailable,
+            "DevOS could not complete the backup storage operation.",
+            true,
+        ),
+    }
 }

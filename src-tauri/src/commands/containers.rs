@@ -1,15 +1,27 @@
+#[cfg(target_os = "linux")]
 use gtk::{ButtonsType, MessageDialog, MessageType, ResponseType, prelude::*};
 use serde::Deserialize;
-use tauri::{Manager, Runtime, State, Webview, async_runtime::channel, ipc::Request};
+#[cfg(target_os = "linux")]
+use tauri::async_runtime::channel;
+use tauri::{Manager, Runtime, State, Webview, ipc::Request};
 
 use super::{
     ErrorCode, IpcError, operation_error, startup_error, storage_state, validate_request,
     workspace::ProjectDialogs,
 };
+#[cfg(target_os = "linux")]
 use crate::containers::{
     ContainerAction, ContainerActionError, ContainerActionResult, ContainerDetail,
     ContainerDetailError, ContainerInventorySnapshot, ContainerLogError, ContainerLogsDto,
     Containers, PrepareActionOutcome, PreparedContainerAction,
+};
+#[cfg(windows)]
+use crate::{
+    containers::{
+        ContainerAction, ContainerActionResult, ContainerDetail, ContainerInventorySnapshot,
+        ContainerLogsDto, Containers, validate_container_id,
+    },
+    services::LogQueryCursor,
 };
 
 #[derive(Deserialize)]
@@ -83,8 +95,16 @@ pub(super) async fn list_containers<R: Runtime>(
         return Ok(Containers::disabled_snapshot());
     }
 
-    let projects = repository.projects().list().await.unwrap_or_default();
-    Ok(containers.inventory(&projects).await)
+    #[cfg(target_os = "linux")]
+    {
+        let projects = repository.projects().list().await.unwrap_or_default();
+        Ok(containers.inventory(&projects).await)
+    }
+
+    #[cfg(windows)]
+    {
+        Ok(Containers::windows_unavailable_snapshot())
+    }
 }
 
 #[tauri::command]
@@ -99,6 +119,16 @@ pub(super) async fn get_container_details<R: Runtime>(
         "The container detail request is invalid.",
     )?;
 
+    #[cfg(windows)]
+    if validate_container_id(&input.container_id).is_none() {
+        return Err(IpcError::new(
+            ErrorCode::InvalidInput,
+            "The container ID is invalid.",
+            false,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
     let containers = webview.try_state::<Containers>().ok_or_else(|| {
         IpcError::new(
             ErrorCode::DockerUnavailable,
@@ -106,6 +136,14 @@ pub(super) async fn get_container_details<R: Runtime>(
             false,
         )
     })?;
+    #[cfg(windows)]
+    if webview.try_state::<Containers>().is_none() {
+        return Err(IpcError::new(
+            ErrorCode::DockerUnavailable,
+            "Container monitoring is unavailable.",
+            false,
+        ));
+    }
 
     let state = storage_state(&webview)?;
     let repository = state.inner().as_ref().map_err(startup_error)?;
@@ -122,11 +160,23 @@ pub(super) async fn get_container_details<R: Runtime>(
         ));
     }
 
-    let projects = repository.projects().list().await.unwrap_or_default();
-    containers
-        .inspect_container(&input.container_id, &projects)
-        .await
-        .map_err(map_detail_error)
+    #[cfg(target_os = "linux")]
+    {
+        let projects = repository.projects().list().await.unwrap_or_default();
+        containers
+            .inspect_container(&input.container_id, &projects)
+            .await
+            .map_err(map_detail_error)
+    }
+
+    #[cfg(windows)]
+    {
+        Err(IpcError::new(
+            ErrorCode::DockerUnavailable,
+            "Docker container inspection is not yet available in the Windows preview.",
+            false,
+        ))
+    }
 }
 
 #[tauri::command]
@@ -142,75 +192,115 @@ pub(super) async fn container_action<R: Runtime>(
         "The container action request is invalid.",
     )?;
 
-    let _dialog = dialogs
-        .try_lock_modal()
-        .map_err(|_| container_dialog_busy())?;
-
-    let containers = webview.try_state::<Containers>().ok_or_else(|| {
-        IpcError::new(
-            ErrorCode::DockerUnavailable,
-            "Container management is unavailable.",
-            false,
-        )
-    })?;
-
-    let state = storage_state(&webview)?;
-    let repository = state.inner().as_ref().map_err(startup_error)?;
-    let settings = repository
-        .get()
-        .await
-        .map_err(|error| operation_error(&error))?;
-
-    if !settings.docker_enabled {
-        return Err(IpcError::new(
-            ErrorCode::DockerDisabled,
-            "Docker integration is disabled in Settings.",
-            false,
-        ));
-    }
-
-    let projects = repository.projects().list().await.unwrap_or_default();
-    let prepared = match containers
-        .prepare_action(&input.container_id, input.action, &projects)
-        .await
-        .map_err(map_action_error)?
+    #[cfg(windows)]
     {
-        PrepareActionOutcome::AlreadyInState(detail) => {
-            return Ok(ContainerActionResult::AlreadyInState { detail });
+        let _ = (&dialogs, input.action);
+        if validate_container_id(&input.container_id).is_none() {
+            return Err(IpcError::new(
+                ErrorCode::InvalidInput,
+                "The container ID is invalid.",
+                false,
+            ));
         }
-        PrepareActionOutcome::NeedsConfirmation(prepared) => prepared,
-    };
-
-    let dialog_copy = format_action_confirmation(&prepared);
-    let confirmed = on_containers_main_window(&webview, move |parent| {
-        let dialog = MessageDialog::builder()
-            .transient_for(parent)
-            .modal(true)
-            .message_type(dialog_copy.message_type)
-            .buttons(ButtonsType::None)
-            .use_markup(false)
-            .title(dialog_copy.title)
-            .text(dialog_copy.primary)
-            .secondary_text(dialog_copy.secondary)
-            .build();
-        dialog.set_secondary_use_markup(false);
-        dialog.add_button("Cancel", ResponseType::Cancel);
-        dialog.add_button(dialog_copy.confirm_label, ResponseType::Accept);
-        dialog.set_default_response(ResponseType::Cancel);
-        let accepted = dialog.run() == ResponseType::Accept;
-        dialog.close();
-        Ok(accepted)
-    })
-    .await?;
-
-    if !confirmed {
-        return Ok(ContainerActionResult::Cancelled);
+        if webview.try_state::<Containers>().is_none() {
+            return Err(IpcError::new(
+                ErrorCode::DockerUnavailable,
+                "Container management is unavailable.",
+                false,
+            ));
+        }
+        let state = storage_state(&webview)?;
+        let repository = state.inner().as_ref().map_err(startup_error)?;
+        let settings = repository
+            .get()
+            .await
+            .map_err(|error| operation_error(&error))?;
+        if !settings.docker_enabled {
+            return Err(IpcError::new(
+                ErrorCode::DockerDisabled,
+                "Docker integration is disabled in Settings.",
+                false,
+            ));
+        }
+        Err(IpcError::new(
+            ErrorCode::DockerUnavailable,
+            "Docker container actions are not yet available in the Windows preview.",
+            false,
+        ))
     }
 
-    containers
-        .commit_action(&prepared, &projects)
-        .await
-        .map_err(map_action_error)
+    #[cfg(target_os = "linux")]
+    {
+        let _dialog = dialogs
+            .try_lock_modal()
+            .map_err(|_| container_dialog_busy())?;
+
+        let containers = webview.try_state::<Containers>().ok_or_else(|| {
+            IpcError::new(
+                ErrorCode::DockerUnavailable,
+                "Container management is unavailable.",
+                false,
+            )
+        })?;
+
+        let state = storage_state(&webview)?;
+        let repository = state.inner().as_ref().map_err(startup_error)?;
+        let settings = repository
+            .get()
+            .await
+            .map_err(|error| operation_error(&error))?;
+
+        if !settings.docker_enabled {
+            return Err(IpcError::new(
+                ErrorCode::DockerDisabled,
+                "Docker integration is disabled in Settings.",
+                false,
+            ));
+        }
+
+        let projects = repository.projects().list().await.unwrap_or_default();
+        let prepared = match containers
+            .prepare_action(&input.container_id, input.action, &projects)
+            .await
+            .map_err(map_action_error)?
+        {
+            PrepareActionOutcome::AlreadyInState(detail) => {
+                return Ok(ContainerActionResult::AlreadyInState { detail });
+            }
+            PrepareActionOutcome::NeedsConfirmation(prepared) => prepared,
+        };
+
+        let dialog_copy = format_action_confirmation(&prepared);
+        let confirmed = on_containers_main_window(&webview, move |parent| {
+            let dialog = MessageDialog::builder()
+                .transient_for(parent)
+                .modal(true)
+                .message_type(dialog_copy.message_type)
+                .buttons(ButtonsType::None)
+                .use_markup(false)
+                .title(dialog_copy.title)
+                .text(dialog_copy.primary)
+                .secondary_text(dialog_copy.secondary)
+                .build();
+            dialog.set_secondary_use_markup(false);
+            dialog.add_button("Cancel", ResponseType::Cancel);
+            dialog.add_button(dialog_copy.confirm_label, ResponseType::Accept);
+            dialog.set_default_response(ResponseType::Cancel);
+            let accepted = dialog.run() == ResponseType::Accept;
+            dialog.close();
+            Ok(accepted)
+        })
+        .await?;
+
+        if !confirmed {
+            return Ok(ContainerActionResult::Cancelled);
+        }
+
+        containers
+            .commit_action(&prepared, &projects)
+            .await
+            .map_err(map_action_error)
+    }
 }
 
 #[tauri::command]
@@ -224,6 +314,20 @@ pub(super) async fn get_container_logs<R: Runtime>(
         "This window cannot access container logs.",
         "The container logs request is invalid.",
     )?;
+
+    #[cfg(windows)]
+    {
+        if validate_container_id(&input.container_id).is_none() {
+            return Err(IpcError::new(
+                ErrorCode::InvalidInput,
+                "The container ID is invalid.",
+                false,
+            ));
+        }
+        LogQueryCursor::validate(input.after_sequence, input.before_sequence, input.limit)
+            .map_err(|message| IpcError::new(ErrorCode::InvalidInput, message, false))?;
+        let _ = input.session_id;
+    }
 
     let containers = webview.try_state::<Containers>().ok_or_else(|| {
         IpcError::new(
@@ -249,18 +353,31 @@ pub(super) async fn get_container_logs<R: Runtime>(
         ));
     }
 
-    containers
-        .get_container_logs(
-            &input.container_id,
-            input.session_id.as_deref(),
-            input.after_sequence,
-            input.before_sequence,
-            input.limit,
-        )
-        .await
-        .map_err(map_log_error)
+    #[cfg(target_os = "linux")]
+    {
+        containers
+            .get_container_logs(
+                &input.container_id,
+                input.session_id.as_deref(),
+                input.after_sequence,
+                input.before_sequence,
+                input.limit,
+            )
+            .await
+            .map_err(map_log_error)
+    }
+
+    #[cfg(windows)]
+    {
+        Err(IpcError::new(
+            ErrorCode::DockerUnavailable,
+            "Docker container logs are not yet available in the Windows preview.",
+            false,
+        ))
+    }
 }
 
+#[cfg(target_os = "linux")]
 struct ActionConfirmationCopy {
     message_type: MessageType,
     title: &'static str,
@@ -269,6 +386,7 @@ struct ActionConfirmationCopy {
     confirm_label: &'static str,
 }
 
+#[cfg(target_os = "linux")]
 fn format_action_confirmation(prepared: &PreparedContainerAction) -> ActionConfirmationCopy {
     let compose_line = prepared
         .compose
@@ -318,6 +436,7 @@ fn format_action_confirmation(prepared: &PreparedContainerAction) -> ActionConfi
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn on_containers_main_window<T: Send + 'static, R: Runtime>(
     webview: &Webview<R>,
     run: impl FnOnce(&gtk::ApplicationWindow) -> Result<T, IpcError> + Send + 'static,
@@ -339,6 +458,7 @@ async fn on_containers_main_window<T: Send + 'static, R: Runtime>(
         .ok_or_else(containers_window_unavailable)?
 }
 
+#[cfg(target_os = "linux")]
 fn container_dialog_busy() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
@@ -347,6 +467,7 @@ fn container_dialog_busy() -> IpcError {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn containers_window_unavailable() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
@@ -355,6 +476,7 @@ fn containers_window_unavailable() -> IpcError {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn map_detail_error(error: ContainerDetailError) -> IpcError {
     match error {
         ContainerDetailError::InvalidId => IpcError::new(
@@ -383,6 +505,7 @@ fn map_detail_error(error: ContainerDetailError) -> IpcError {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn map_action_error(error: ContainerActionError) -> IpcError {
     match error {
         ContainerActionError::InvalidId => IpcError::new(
@@ -424,6 +547,7 @@ fn map_action_error(error: ContainerActionError) -> IpcError {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn map_log_error(error: ContainerLogError) -> IpcError {
     match error {
         ContainerLogError::InvalidId => IpcError::new(

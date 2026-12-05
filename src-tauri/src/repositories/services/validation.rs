@@ -67,6 +67,39 @@ pub fn display_text(value: &str) -> String {
     display
 }
 
+pub fn display_path_text(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let is_windows_drive =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if !is_windows_drive {
+        return display_text(value);
+    }
+
+    let mut display = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                let mut lookahead = chars.clone();
+                if lookahead.next() == Some('u') && lookahead.next() == Some('{') {
+                    display.push_str("\\u{5c}");
+                } else {
+                    display.push('\\');
+                }
+            }
+            '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' => {
+                display.extend(character.escape_unicode());
+            }
+            _ if character.is_control() => display.extend(character.escape_unicode()),
+            _ => display.push(character),
+        }
+    }
+    display
+}
+
 pub fn validate_name(raw: &str) -> Result<String, ServiceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()

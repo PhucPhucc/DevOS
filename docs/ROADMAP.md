@@ -12,6 +12,7 @@ Implement phases in order. Each gate requires tests and documentation updates.
 | 6 | Profiles and sequential automation | Preview, cancellation and partial failure tests |
 | 7 | Multi-distro Linux support (Debian/Ubuntu, Arch), packaging, and Wayland compositor adapters | Separate security and compatibility review across Fedora, Ubuntu/Debian, and Arch |
 | 8 | Proposed native Windows preview, beginning with the shell, settings, and Workspace | Install and open as a standard user on Windows 11 x64, register a project, open it in an editor, and verify persistence after restart |
+| 9 | Windows host telemetry, listening ports & Workspace attribution, and demand-gated GPU parity | Standard-user Windows 11 x64 telemetry, TCP/UDP listeners, DXGI/PDH/optional `nvidia-smi.exe` GPU verification, zero `PROCESS_VM_READ`, and NSIS smoke test |
 
 No deadline is assumed. Do not implement future-phase modules as placeholders that imply operational functionality. Begin each phase with an approved implementation plan.
 
@@ -23,4 +24,4 @@ Phase 6 implements saved profiles, ordered service actions, cancellation, and pa
 
 Phase 7 produced the `v0.6.0` Linux preview. The tested distro and compositor combinations, plus the remaining compatibility checks, are recorded in the [Phase 7 verification](modules/08-integrations.md#verification).
 
-Phase 8 will start after approval of its implementation plan. The Windows preview will enable features as their native adapters and security checks are verified. Podman and external application integrations (such as LifeOS/OpenDeck) remain out of scope.
+Phase 8 delivered the initial native Windows 11 x64 preview covering the shell, Protected Owner-Only NTFS Settings storage, Workspace registration (`ntfs:v1:` / `refs:v1:`) with Win32 dialogs, Job-Object-confined Git status, read-only Windows editor discovery and shell-free `.exe` launch, and standard-user NSIS packaging. Phase 9 extended the Windows 11 x64 preview with unprivileged host telemetry (CPU, RAM, Pagefile Swap, Storage capacity, PhysicalDrive Disk I/O, Network I/O, and `DWMWA_CLOAKED`/`IsIconic` visibility pausing), IPv4/IPv6 TCP/UDP listening ports with `TokenUser` SID ownership and NTFS `FILE_ID_INFO` Workspace attribution, and demand-gated GPU telemetry (DXGI, PDH English GPU Engine counters, and optional pinned `System32\nvidia-smi.exe`), while keeping `loadAverage`, `thermals`, System Processes, owned services, Docker, Linux/dotfiles, and profiles truthfully unavailable on Windows. See [Native Windows Preview verification](modules/09-windows.md#verification). Podman and external application integrations (such as LifeOS/OpenDeck) remain out of scope.

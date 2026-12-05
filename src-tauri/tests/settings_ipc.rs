@@ -1,11 +1,13 @@
 use devos::{
     commands,
-    repositories::{
-        services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
-        settings::{SettingsError, SettingsRepository},
-    },
-    services::{ServiceRunState, ServiceSupervisor},
+    repositories::settings::{SettingsError, SettingsRepository},
+    services::ServiceSupervisor,
     webview,
+};
+#[cfg(target_os = "linux")]
+use devos::{
+    repositories::services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+    services::ServiceRunState,
 };
 use serde_json::{Value, json};
 use tauri::{
@@ -17,7 +19,10 @@ use tauri::{
     webview::InvokeRequest,
 };
 
+#[cfg(target_os = "linux")]
 const APP_ORIGIN: &str = "tauri://localhost/";
+#[cfg(windows)]
+const APP_ORIGIN: &str = "http://tauri.localhost/";
 
 fn app(temporary: &tempfile::TempDir) -> App<MockRuntime> {
     let mut context = tauri::generate_context!();
@@ -607,10 +612,24 @@ fn snapshot_ipc_returns_typed_metrics_and_rejects_unexpected_fields() {
             let mounts = snapshot["storage"]["mounts"].as_array().unwrap();
             assert!(!mounts.is_empty());
             assert_eq!(mounts[0]["id"], "root");
-            assert_eq!(mounts[0]["mountPoint"], "/");
-            for mount in mounts {
-                let mp = mount["mountPoint"].as_str().unwrap();
-                assert!(matches!(mp, "/" | "/home"), "unexpected mountPoint {mp}");
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(mounts[0]["mountPoint"], "/");
+                for mount in mounts {
+                    let mp = mount["mountPoint"].as_str().unwrap();
+                    assert!(matches!(mp, "/" | "/home"), "unexpected mountPoint {mp}");
+                }
+            }
+            #[cfg(windows)]
+            {
+                for mount in mounts {
+                    let mp = mount["mountPoint"].as_str().unwrap();
+                    assert!(!mp.is_empty(), "empty Windows mountPoint");
+                    assert!(
+                        !mp.starts_with(r"\\?\") && !mp.chars().any(char::is_control),
+                        "unexpected Windows mountPoint {mp}"
+                    );
+                }
             }
         }
         "unavailable" => assert_eq!(snapshot["storage"]["issue"]["source"], "storage"),
@@ -653,6 +672,7 @@ fn snapshot_ipc_returns_typed_metrics_and_rejects_unexpected_fields() {
     assert_eq!(snapshot.as_object().unwrap().len(), 9);
 }
 
+#[cfg(target_os = "linux")]
 fn assert_process_snapshot_schema(processes: &Value) {
     assert!(processes["sampledAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(processes["status"], "ready");
@@ -684,6 +704,7 @@ fn assert_process_snapshot_schema(processes: &Value) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn process_monitoring_ipc_enforces_strict_schema_and_continuous_deselection() {
     let temporary = tempfile::tempdir().unwrap();
@@ -798,6 +819,7 @@ fn process_monitoring_ipc_enforces_strict_schema_and_continuous_deselection() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_starttime(pid: u32) -> u64 {
     let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
     let rparen = raw.windows(2).rposition(|w| w == b") ").unwrap();
@@ -810,6 +832,7 @@ fn read_proc_starttime(pid: u32) -> u64 {
         .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_state_and_starttime(pid: u32) -> Option<(String, u64)> {
     let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     let rparen = raw.windows(2).rposition(|w| w == b") ")?;
@@ -820,6 +843,7 @@ fn read_proc_state_and_starttime(pid: u32) -> Option<(String, u64)> {
     Some((state, starttime))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
     use std::{
@@ -1231,6 +1255,7 @@ fn capability_reports_pending_and_denied_storage_with_safe_errors() {
     assert!(!denied.to_string().contains("private path fixture"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn service_commands_validate_payloads_reject_extra_fields_and_report_missing_targets() {
     let temporary = tempfile::tempdir().unwrap();
@@ -1402,6 +1427,7 @@ fn service_commands_validate_payloads_reject_extra_fields_and_report_missing_tar
     assert_eq!(subdir_tracked["code"], "INVALID_INPUT");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn reverify_ipc_rejects_ineligible_and_replaced_records_before_gtk() {
     use sqlx::Connection;
@@ -1524,6 +1550,7 @@ fn reverify_ipc_rejects_ineligible_and_replaced_records_before_gtk() {
     block_on(conn.close()).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
     let temporary = tempfile::tempdir().unwrap();
@@ -1689,6 +1716,7 @@ fn lifecycle_ipc_validates_payloads_capabilities_and_supervisor_errors() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn repro_f05_mutations_enforce_profile_ownership_active_run_checks_and_locks() {
     use std::{
@@ -2143,52 +2171,625 @@ fn profile_ipc_rejects_nested_shell_and_extra_fields_and_checks_ownership() {
     assert!(app.manage(Ok::<_, SettingsError>(repository)));
     assert!(app.manage(supervisor));
 
-    let saved = invoke(
+    #[cfg(target_os = "linux")]
+    {
+        let saved = invoke(
+            &main,
+            "create_profile",
+            APP_ORIGIN,
+            json!({"name":"Fixture","steps":[]}),
+        )
+        .unwrap();
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(saved["steps"], json!([]));
+        let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
+        assert_eq!(list["profiles"][0]["id"], saved["id"]);
+        assert!(list["latestRun"].is_null());
+        let preview = invoke(
+            &main,
+            "preview_profile",
+            APP_ORIGIN,
+            json!({"profileId": saved["id"]}),
+        )
+        .unwrap();
+        assert!(preview["previewToken"].is_null());
+        assert_eq!(
+            invoke(
+                &main,
+                "run_profile",
+                APP_ORIGIN,
+                json!({
+                    "profileId": saved["id"], "expectedRevision": 1, "previewToken":"b".repeat(64)
+                })
+            )
+            .unwrap_err()["code"],
+            "PROFILE_NOT_RUNNABLE"
+        );
+        assert_eq!(
+            invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+            "PROFILE_RUN_NOT_FOUND"
+        );
+        assert_eq!(
+            invoke(
+                &main,
+                "update_profile",
+                APP_ORIGIN,
+                json!({
+                    "profileId": saved["id"], "expectedRevision": 2, "name":"Stale", "steps":[]
+                })
+            )
+            .unwrap_err()["code"],
+            "PROFILE_CHANGED"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
+        assert_eq!(list["profiles"], json!([]));
+        assert!(list["latestRun"].is_null());
+        assert_eq!(
+            invoke(
+                &main,
+                "create_profile",
+                APP_ORIGIN,
+                json!({"name":"Fixture","steps":[]}),
+            )
+            .unwrap_err()["code"],
+            "UNAVAILABLE"
+        );
+        assert_eq!(
+            invoke(
+                &main,
+                "preview_profile",
+                APP_ORIGIN,
+                json!({"profileId": id})
+            )
+            .unwrap_err()["code"],
+            "UNAVAILABLE"
+        );
+        assert_eq!(
+            invoke(
+                &main,
+                "run_profile",
+                APP_ORIGIN,
+                json!({
+                    "profileId": id, "expectedRevision": 1, "previewToken": "b".repeat(64)
+                })
+            )
+            .unwrap_err()["code"],
+            "UNAVAILABLE"
+        );
+        assert_eq!(
+            invoke(&main, "get_profile_run", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+            "PROFILE_RUN_NOT_FOUND"
+        );
+        assert_eq!(
+            invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+            "UNAVAILABLE"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let supervisor = block_on(ServiceSupervisor::open(
+        &app_data,
+        repository.pool().clone(),
+    ));
+    assert!(app.manage(supervisor));
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+    main.show().unwrap();
+
+    // Containers enabled -> truthful daemonUnavailable / DOCKER_UNAVAILABLE
+    invoke(
         &main,
-        "create_profile",
+        "update_settings",
         APP_ORIGIN,
-        json!({"name":"Fixture","steps":[]}),
+        json!({"dockerEnabled": true}),
     )
     .unwrap();
-    assert_eq!(saved["revision"], 1);
-    assert_eq!(saved["steps"], json!([]));
-    let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
-    assert_eq!(list["profiles"][0]["id"], saved["id"]);
-    assert!(list["latestRun"].is_null());
-    let preview = invoke(
-        &main,
-        "preview_profile",
-        APP_ORIGIN,
-        json!({"profileId": saved["id"]}),
-    )
-    .unwrap();
-    assert!(preview["previewToken"].is_null());
+    let containers = invoke(&main, "list_containers", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(containers["adapterStatus"], "daemonUnavailable");
     assert_eq!(
         invoke(
             &main,
-            "run_profile",
+            "get_container_details",
             APP_ORIGIN,
-            json!({
-                "profileId": saved["id"], "expectedRevision": 1, "previewToken":"b".repeat(64)
-            })
+            json!({"containerId": "abcdef012345"})
         )
         .unwrap_err()["code"],
-        "PROFILE_NOT_RUNNABLE"
-    );
-    assert_eq!(
-        invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
-        "PROFILE_RUN_NOT_FOUND"
+        "DOCKER_UNAVAILABLE"
     );
     assert_eq!(
         invoke(
             &main,
-            "update_profile",
+            "container_action",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345", "action": "start"})
+        )
+        .unwrap_err()["code"],
+        "DOCKER_UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "get_container_logs",
+            APP_ORIGIN,
+            json!({"containerId": "abcdef012345"})
+        )
+        .unwrap_err()["code"],
+        "DOCKER_UNAVAILABLE"
+    );
+
+    // Linux inventory & dotfiles -> truthful unavailable / sourceMissing
+    let os_info = invoke(&main, "get_os_info", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(os_info["distribution"]["status"], "unavailable");
+    assert_eq!(os_info["distribution"]["issue"], "sourceMissing");
+    let packages = invoke(&main, "list_packages", APP_ORIGIN, json!({})).unwrap();
+    assert!(packages["native"].is_null());
+    assert_eq!(packages["flatpakUser"]["status"], "unavailable");
+    assert_eq!(
+        invoke(&main, "list_units", APP_ORIGIN, json!({"scope": "user"})).unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "user_unit_action",
+            APP_ORIGIN,
+            json!({"unitName": "demo.service", "action": "restart"})
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "preview_config_change",
+            APP_ORIGIN,
+            json!({"target": "niri"})
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(&main, "list_config_backups", APP_ORIGIN, json!({})).unwrap(),
+        json!([])
+    );
+
+    // System process signaling: validates format, PID 1/4 guards, and nonexistent targets cleanly.
+    assert_eq!(
+        invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({"processId": "bad", "action": "terminate"})
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({"processId": "1:100", "action": "terminate"})
+        )
+        .unwrap_err()["code"],
+        "PERMISSION_DENIED"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({"processId": "4:100", "action": "terminate"})
+        )
+        .unwrap_err()["code"],
+        "PERMISSION_DENIED"
+    );
+    let exited_res = invoke(
+        &main,
+        "signal_system_process",
+        APP_ORIGIN,
+        json!({"processId": "42424242:100", "action": "terminate"}),
+    )
+    .unwrap();
+    assert_eq!(exited_res, json!({"outcome": "alreadyExited"}));
+
+    // Services read-only & supervisor unavailable on Windows preview
+    let defs = invoke(&main, "list_service_definitions", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(defs["services"], json!([]));
+    let runs = invoke(&main, "list_service_runs", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(runs["supervisorAvailable"], false);
+    assert_eq!(runs["runs"], json!([]));
+    let id = uuid::Uuid::new_v4();
+    assert_eq!(
+        invoke(
+            &main,
+            "create_service_definition",
             APP_ORIGIN,
             json!({
-                "profileId": saved["id"], "expectedRevision": 2, "name":"Stale", "steps":[]
+                "projectId": id,
+                "name": "API",
+                "executable": "bun",
+                "args": ["run", "dev"],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null
             })
         )
         .unwrap_err()["code"],
-        "PROFILE_CHANGED"
+        "UNAVAILABLE"
     );
+    assert_eq!(
+        invoke(
+            &main,
+            "create_service_definition",
+            APP_ORIGIN,
+            json!({
+                "projectId": id,
+                "name": "   ",
+                "executable": "bun",
+                "args": [],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null
+            })
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        invoke(&main, "start_service", APP_ORIGIN, json!({"serviceId": id})).unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "get_service_run_logs",
+            APP_ORIGIN,
+            json!({"runId": id})
+        )
+        .unwrap_err()["code"],
+        "SERVICE_RUN_NOT_FOUND"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_gpu_and_processes_demand_gating_and_schema() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+
+    // Neither GPU nor Processes selected -> omitted from snapshot (9 keys).
+    let base = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    assert!(base.get("gpu").is_none());
+    assert!(base.get("processes").is_none());
+    assert_eq!(base["loadAverage"]["status"], "unavailable");
+    assert_eq!(base["thermals"]["status"], "unavailable");
+
+    // Select GPU -> snapshot includes typed `gpu` payload without Linux `i915` hints.
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"gpuSelected": true}),
+    )
+    .unwrap();
+    let with_gpu = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    let gpu = with_gpu.get("gpu").expect("gpu snapshot present");
+    assert!(gpu["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert!(gpu["devices"].is_array());
+    assert!(gpu["truncated"].is_boolean());
+    for device in gpu["devices"].as_array().unwrap() {
+        assert!(device["id"].as_str().unwrap().starts_with("luid:"));
+        assert_ne!(device["driver"].as_str(), Some("i915"));
+        assert!(device.get("intelCounterAccess").is_none());
+    }
+
+    // Select Processes -> snapshot includes live 7-key Windows ProcessEntry inventory.
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"processesSelected": true}),
+    )
+    .unwrap();
+    let with_both = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    let procs = with_both
+        .get("processes")
+        .expect("processes snapshot present");
+    assert!(procs["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(procs["status"], "ready");
+    assert!(procs["truncated"].is_boolean());
+    assert!(
+        procs["issue"].is_null(),
+        "expected healthy Windows host to report Live (issue: null), got {}",
+        procs["issue"]
+    );
+    let entries = procs["processes"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    let self_pid = std::process::id();
+    let mut saw_self = false;
+    for entry in entries {
+        let obj = entry.as_object().unwrap();
+        assert_eq!(obj.len(), 7);
+        for key in [
+            "id",
+            "pid",
+            "name",
+            "cpuStatus",
+            "cpuPercent",
+            "cpuIssue",
+            "memoryBytes",
+        ] {
+            assert!(obj.contains_key(key), "missing ProcessEntry key {key}");
+        }
+        for forbidden in [
+            "cmdline", "environ", "args", "env", "uid", "gid", "sid", "exe", "cwd", "path",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "unexpected ProcessEntry key {forbidden}"
+            );
+        }
+        let pid = entry["pid"].as_u64().unwrap();
+        assert_ne!(pid, 0);
+        assert_ne!(pid, 4);
+        if pid == u64::from(self_pid) {
+            saw_self = true;
+        }
+    }
+    assert!(
+        saw_self,
+        "current process should appear in Windows process list"
+    );
+
+    // Deselect both -> both omitted again.
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"gpuSelected": false}),
+    )
+    .unwrap();
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"processesSelected": false}),
+    )
+    .unwrap();
+    let cleared = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    assert!(cleared.get("gpu").is_none());
+    assert!(cleared.get("processes").is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_signal_system_process_ipc_validates_payloads_guards_and_native_window_fail_closed() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let app_data = temporary.path().join("app-data");
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let supervisor = block_on(ServiceSupervisor::open(
+        &app_data,
+        repository.pool().clone(),
+    ));
+    assert!(app.manage(supervisor));
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+    main.show().unwrap();
+
+    // 1. Malformed or extra-field payloads are rejected with INVALID_INPUT.
+    for body in [
+        json!({}),
+        json!({"processId": "2:1"}),
+        json!({"action": "terminate"}),
+        json!({"processId": "2:1", "action": "stop"}),
+        json!({"processId": "2:1", "action": "terminate", "extra": true}),
+        json!({"processId": "02:1", "action": "terminate"}),
+        json!({"processId": "2:01", "action": "terminate"}),
+        json!({"processId": "2:0", "action": "terminate"}),
+        json!({"processId": "1:0", "action": "terminate"}),
+        json!({"processId": "not-a-pid", "action": "terminate"}),
+        json!(null),
+        json!([]),
+    ] {
+        assert_eq!(
+            invoke(&main, "signal_system_process", APP_ORIGIN, body.clone()).unwrap_err()["code"],
+            "INVALID_INPUT",
+            "accepted malformed payload {body}"
+        );
+    }
+
+    // 2. PID 1, PID 4, and self PID are rejected with PERMISSION_DENIED before dialogs.
+    let self_pid = std::process::id();
+    for (id, expected_substr) in [
+        ("1:100".to_owned(), "PID 1"),
+        ("4:100".to_owned(), "PID 4"),
+        (format!("{self_pid}:100"), "cannot terminate itself"),
+    ] {
+        let err = invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({"processId": id, "action": "terminate"}),
+        )
+        .unwrap_err();
+        assert_eq!(err["code"], "PERMISSION_DENIED");
+        assert!(
+            err["message"].as_str().unwrap().contains(expected_substr),
+            "unexpected error for {id}: {err}"
+        );
+    }
+
+    // 3. Stale or nonexistent process returns alreadyExited without a message field.
+    let stale = invoke(
+        &main,
+        "signal_system_process",
+        APP_ORIGIN,
+        json!({"processId": "42424242:123456", "action": "kill"}),
+    )
+    .unwrap();
+    assert_eq!(stale, json!({"outcome": "alreadyExited"}));
+    assert!(stale.get("message").is_none());
+
+    // 4. Obtain a real live process from `get_system_snapshot` and verify protected or MockRuntime handling.
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"processesSelected": true}),
+    )
+    .unwrap();
+    let snap = invoke(&main, "get_system_snapshot", APP_ORIGIN, json!({})).unwrap();
+    let entries = snap["processes"]["processes"].as_array().unwrap();
+    if let Some(explorer) = entries.iter().find(|p| {
+        p["name"]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case("explorer.exe")
+    }) {
+        let err = invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({"processId": explorer["id"], "action": "terminate"}),
+        )
+        .unwrap_err();
+        assert_eq!(err["code"], "PERMISSION_DENIED");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("Critical desktop session")
+        );
+    }
+
+    // 5. Continuous monitoring observes `processes` when selected and omits it when deselected.
+    invoke(
+        &main,
+        "update_settings",
+        APP_ORIGIN,
+        json!({"monitoringMode": "continuous", "monitoringIntervalMs": 1000}),
+    )
+    .unwrap();
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"active": true}),
+    )
+    .unwrap();
+    let samples = invoke(
+        &main,
+        "read_system_monitor",
+        APP_ORIGIN,
+        json!({"refresh": true}),
+    )
+    .unwrap();
+    let latest_snap = &samples.as_array().unwrap().last().unwrap()["snapshot"];
+    assert_eq!(latest_snap["processes"]["status"], "ready");
+    let last_seq = samples.as_array().unwrap().last().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"processesSelected": false}),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let next_samples = invoke(
+        &main,
+        "read_system_monitor",
+        APP_ORIGIN,
+        json!({"refresh": true, "afterSequence": last_seq}),
+    )
+    .unwrap();
+    let next_snap = &next_samples.as_array().unwrap().last().unwrap()["snapshot"];
+    assert!(next_snap.get("processes").is_none());
+
+    invoke(
+        &main,
+        "set_system_monitoring",
+        APP_ORIGIN,
+        json!({"active": false}),
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_live_listeners_observe_local_tcp_and_udp_binds_with_owner_scope_and_process_name() {
+    use std::net::{TcpListener, UdpSocket};
+
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let main = app.get_webview_window("main").unwrap();
+
+    let inventory = invoke(&main, "list_listeners", APP_ORIGIN, json!({})).unwrap();
+    let counts = invoke(&main, "get_listener_counts", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(inventory["tables"], counts["tables"]);
+    assert_eq!(inventory["sampledAt"], counts["sampledAt"]);
+
+    let tables = inventory["tables"].as_array().unwrap();
+    assert_eq!(tables.len(), 4);
+    let tcp4_status = tables[0]["status"].as_str().unwrap();
+    if tcp4_status != "unavailable" {
+        let listeners = inventory["listeners"].as_array().unwrap();
+        let tcp_row = listeners
+            .iter()
+            .find(|row| {
+                row["protocol"] == "tcp"
+                    && row["addressFamily"] == "ipv4"
+                    && row["localAddress"] == "127.0.0.1"
+                    && row["localPort"] == tcp_port
+            })
+            .expect("expected live TCPv4 listener row");
+        assert_eq!(tcp_row["ownerScope"], "mine");
+        assert_eq!(tcp_row["isWildcard"], false);
+        assert!(tcp_row["inode"].is_null());
+        assert!(tcp_row["ownerUid"].is_null());
+
+        let udp_row = listeners
+            .iter()
+            .find(|row| {
+                row["protocol"] == "udp"
+                    && row["addressFamily"] == "ipv4"
+                    && row["localAddress"] == "127.0.0.1"
+                    && row["localPort"] == udp_port
+            })
+            .expect("expected live UDPv4 listener row");
+        assert_eq!(udp_row["ownerScope"], "mine");
+
+        // `get_listener_processes` remains paused when the window is not focused on `#/services`.
+        assert_eq!(
+            invoke(&main, "get_listener_processes", APP_ORIGIN, json!({})).unwrap_err()["code"],
+            "UNAVAILABLE"
+        );
+    }
+
+    drop((tcp, udp));
 }

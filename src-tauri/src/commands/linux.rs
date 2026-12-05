@@ -1,14 +1,23 @@
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use gtk::{ButtonsType, MessageDialog, MessageType, ResponseType, prelude::*};
 use serde::{Deserialize, de::DeserializeOwned};
-use tauri::{Manager, Runtime, State, Webview, async_runtime::channel, ipc::Request};
+#[cfg(target_os = "linux")]
+use tauri::async_runtime::channel;
+use tauri::{Manager, Runtime, State, Webview, ipc::Request};
 use tokio::{sync::Semaphore, time::timeout};
 
+#[cfg(target_os = "linux")]
 use crate::linux::{
     InventoryIssue, OsInfo, PackageInventory, PreparedUnitAction, UnitAction, UnitActionError,
     UnitActionResult, UnitInventory, UnitScope, list_packages as read_packages,
     list_units as read_units, read_os_info, valid_service_name,
+};
+#[cfg(windows)]
+use crate::linux::{
+    OsInfo, PackageInventory, UnitAction, UnitActionResult, UnitInventory, UnitScope,
+    list_packages as read_packages, read_os_info, valid_service_name,
 };
 
 use super::{EmptyRequest, ErrorCode, IpcError, validate_request, workspace::ProjectDialogs};
@@ -16,8 +25,11 @@ use super::{EmptyRequest, ErrorCode, IpcError, validate_request, workspace::Proj
 pub(super) struct LinuxReads {
     os: std::sync::Arc<Semaphore>,
     packages: Semaphore,
+    #[cfg(target_os = "linux")]
     user_units: Semaphore,
+    #[cfg(target_os = "linux")]
     system_units: Semaphore,
+    #[cfg(target_os = "linux")]
     pub(super) unit_action: std::sync::Arc<Semaphore>,
 }
 
@@ -26,8 +38,11 @@ impl Default for LinuxReads {
         Self {
             os: std::sync::Arc::new(Semaphore::new(1)),
             packages: Semaphore::new(1),
+            #[cfg(target_os = "linux")]
             user_units: Semaphore::new(1),
+            #[cfg(target_os = "linux")]
             system_units: Semaphore::new(1),
+            #[cfg(target_os = "linux")]
             unit_action: std::sync::Arc::new(Semaphore::new(1)),
         }
     }
@@ -91,13 +106,25 @@ pub(super) async fn list_units<R: Runtime>(
     request: Request<'_>,
 ) -> Result<UnitInventory, IpcError> {
     let UnitRequest { scope } = validate_read(&webview, request)?;
-    let reads = webview.state::<std::sync::Arc<LinuxReads>>();
-    let gate = match scope {
-        UnitScope::User => &reads.user_units,
-        UnitScope::System => &reads.system_units,
-    };
-    let _permit = gate.try_acquire().map_err(|_| busy())?;
-    read_units(scope).await.map_err(unit_error)
+    #[cfg(target_os = "linux")]
+    {
+        let reads = webview.state::<std::sync::Arc<LinuxReads>>();
+        let gate = match scope {
+            UnitScope::User => &reads.user_units,
+            UnitScope::System => &reads.system_units,
+        };
+        let _permit = gate.try_acquire().map_err(|_| busy())?;
+        read_units(scope).await.map_err(unit_error)
+    }
+    #[cfg(windows)]
+    {
+        let _ = scope;
+        Err(IpcError::new(
+            ErrorCode::Unavailable,
+            "systemd unit inspection is only available on Linux.",
+            false,
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,66 +147,82 @@ pub(super) async fn user_unit_action<R: Runtime>(
         "The user service action request is invalid.",
     )?;
     if !valid_service_name(&input.unit_name) {
-        return Err(action_error(UnitActionError::InvalidName));
+        return Err(IpcError::new(
+            ErrorCode::InvalidInput,
+            "Select an exact systemd user service name.",
+            false,
+        ));
     }
     if !matches!(webview.window().is_visible(), Ok(true)) {
         return Err(action_window_error());
     }
-    let reads = webview.state::<std::sync::Arc<LinuxReads>>();
-    let _action = reads.unit_action.try_acquire().map_err(|_| {
-        IpcError::new(
+    #[cfg(windows)]
+    {
+        let _ = (&dialogs, input.action);
+        Err(IpcError::new(
             ErrorCode::Unavailable,
-            "A user service action is already in progress.",
-            true,
-        )
-    })?;
-    let dialog = dialogs.try_lock_modal().map_err(|_| {
-        IpcError::new(
-            ErrorCode::Unavailable,
-            "Wait for the current dialog to finish.",
-            true,
-        )
-    })?;
-    let prepared = PreparedUnitAction::prepare(input.unit_name, input.action)
-        .await
-        .map_err(action_error)?;
-    let (primary, secondary) = prepared.confirmation();
-    let confirm_label = input.action.label();
-    let (sender, mut receiver) = channel(1);
-    let window = webview.window();
-    webview
-        .run_on_main_thread(move || {
-            let result = window
-                .gtk_window()
-                .map_err(|_| action_window_error())
-                .map(|parent| {
-                    let dialog = MessageDialog::builder()
-                        .transient_for(&parent)
-                        .modal(true)
-                        .message_type(MessageType::Question)
-                        .buttons(ButtonsType::None)
-                        .use_markup(false)
-                        .title("Confirm user service action")
-                        .text(primary)
-                        .secondary_text(secondary)
-                        .build();
-                    dialog.set_secondary_use_markup(false);
-                    dialog.add_button("Cancel", ResponseType::Cancel);
-                    dialog.add_button(confirm_label, ResponseType::Accept);
-                    dialog.set_default_response(ResponseType::Cancel);
-                    let confirmed = dialog.run() == ResponseType::Accept;
-                    dialog.close();
-                    confirmed
-                });
-            let _ = sender.try_send(result);
-        })
-        .map_err(|_| action_window_error())?;
-    let confirmed = receiver.recv().await.ok_or_else(action_window_error)??;
-    drop(dialog);
-    if !confirmed {
-        return Ok(UnitActionResult::Cancelled);
+            "systemd user service actions are only available on Linux.",
+            false,
+        ))
     }
-    prepared.execute().await.map_err(action_error)
+    #[cfg(target_os = "linux")]
+    {
+        let reads = webview.state::<std::sync::Arc<LinuxReads>>();
+        let _action = reads.unit_action.try_acquire().map_err(|_| {
+            IpcError::new(
+                ErrorCode::Unavailable,
+                "A user service action is already in progress.",
+                true,
+            )
+        })?;
+        let dialog = dialogs.try_lock_modal().map_err(|_| {
+            IpcError::new(
+                ErrorCode::Unavailable,
+                "Wait for the current dialog to finish.",
+                true,
+            )
+        })?;
+        let prepared = PreparedUnitAction::prepare(input.unit_name, input.action)
+            .await
+            .map_err(action_error)?;
+        let (primary, secondary) = prepared.confirmation();
+        let confirm_label = input.action.label();
+        let (sender, mut receiver) = channel(1);
+        let window = webview.window();
+        webview
+            .run_on_main_thread(move || {
+                let result = window
+                    .gtk_window()
+                    .map_err(|_| action_window_error())
+                    .map(|parent| {
+                        let dialog = MessageDialog::builder()
+                            .transient_for(&parent)
+                            .modal(true)
+                            .message_type(MessageType::Question)
+                            .buttons(ButtonsType::None)
+                            .use_markup(false)
+                            .title("Confirm user service action")
+                            .text(primary)
+                            .secondary_text(secondary)
+                            .build();
+                        dialog.set_secondary_use_markup(false);
+                        dialog.add_button("Cancel", ResponseType::Cancel);
+                        dialog.add_button(confirm_label, ResponseType::Accept);
+                        dialog.set_default_response(ResponseType::Cancel);
+                        let confirmed = dialog.run() == ResponseType::Accept;
+                        dialog.close();
+                        confirmed
+                    });
+                let _ = sender.try_send(result);
+            })
+            .map_err(|_| action_window_error())?;
+        let confirmed = receiver.recv().await.ok_or_else(action_window_error)??;
+        drop(dialog);
+        if !confirmed {
+            return Ok(UnitActionResult::Cancelled);
+        }
+        prepared.execute().await.map_err(action_error)
+    }
 }
 
 fn action_window_error() -> IpcError {
@@ -190,6 +233,7 @@ fn action_window_error() -> IpcError {
     )
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn action_error(error: UnitActionError) -> IpcError {
     let (code, message, retryable) = match error {
         UnitActionError::InvalidName => (
@@ -227,6 +271,7 @@ pub(super) fn action_error(error: UnitActionError) -> IpcError {
     IpcError::new(code, message, retryable)
 }
 
+#[cfg(target_os = "linux")]
 fn unit_error(issue: InventoryIssue) -> IpcError {
     let (code, message) = match issue {
         InventoryIssue::SourceMissing => (

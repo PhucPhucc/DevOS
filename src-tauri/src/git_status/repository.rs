@@ -1,8 +1,9 @@
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashSet,
     fs::{self, Metadata},
     io,
-    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -27,9 +28,7 @@ pub(super) fn sample() -> Result<Status, Unavailable> {
         .config_overrides(["gitoxide.objects.noReplace=true"]);
     let repo = gix::open_opts(".", options).map_err(git_error)?;
     let worktree = repo.workdir().ok_or(Unavailable::UnsupportedRepository)?;
-    let opened = fs::metadata(worktree).map_err(io_error)?;
-    let selected = fs::metadata(".").map_err(io_error)?;
-    if (opened.dev(), opened.ino()) != (selected.dev(), selected.ino()) {
+    if !same_directory_identity(worktree, Path::new("."))? {
         return Err(Unavailable::UnsupportedRepository);
     }
 
@@ -115,8 +114,8 @@ pub(super) fn sample() -> Result<Status, Unavailable> {
 
 fn check_layout() -> Result<(), Unavailable> {
     match symlink_metadata(".git")? {
-        Some(metadata) if metadata.is_dir() => {}
-        Some(metadata) if metadata.is_file() => return Err(Unavailable::GitFile),
+        Some(metadata) if is_plain_dir(&metadata) => {}
+        Some(metadata) if is_plain_file(&metadata) => return Err(Unavailable::GitFile),
         Some(_) => return Err(Unavailable::UnsupportedRepository),
         None => return Err(Unavailable::NotRepository),
     }
@@ -127,7 +126,7 @@ fn check_layout() -> Result<(), Unavailable> {
         ".git/refs",
         ".git/info",
     ] {
-        if symlink_metadata(path)?.is_some_and(|metadata| !metadata.is_dir()) {
+        if symlink_metadata(path)?.is_some_and(|metadata| !is_plain_dir(&metadata)) {
             return Err(Unavailable::UnsupportedRepository);
         }
     }
@@ -152,11 +151,125 @@ fn check_layout() -> Result<(), Unavailable> {
         ".git/packed-refs",
         ".git/shallow",
     ] {
-        if symlink_metadata(path)?.is_some_and(|metadata| !metadata.is_file()) {
+        if symlink_metadata(path)?.is_some_and(|metadata| !is_plain_file(&metadata)) {
             return Err(Unavailable::UnsupportedRepository);
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_plain_dir(metadata: &Metadata) -> bool {
+    metadata.is_dir()
+}
+
+#[cfg(target_os = "linux")]
+fn is_plain_file(metadata: &Metadata) -> bool {
+    metadata.is_file()
+}
+
+#[cfg(windows)]
+fn is_plain_dir(metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.is_dir() && (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+}
+
+#[cfg(windows)]
+fn is_plain_file(metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.is_file() && (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+}
+
+#[cfg(target_os = "linux")]
+fn same_directory_identity(first: &Path, second: &Path) -> Result<bool, Unavailable> {
+    let opened = fs::metadata(first).map_err(io_error)?;
+    let selected = fs::metadata(second).map_err(io_error)?;
+    Ok((opened.dev(), opened.ino()) == (selected.dev(), selected.ino()))
+}
+
+#[cfg(windows)]
+fn same_directory_identity(first: &Path, second: &Path) -> Result<bool, Unavailable> {
+    let first_id = read_windows_dir_id(first)?;
+    let second_id = read_windows_dir_id(second)?;
+    Ok(first_id == second_id)
+}
+
+#[cfg(windows)]
+pub(super) fn read_windows_dir_id(path: &Path) -> Result<(u64, [u8; 16]), Unavailable> {
+    use std::{
+        mem::size_of,
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+    };
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HANDLE},
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+                GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(Unavailable::UnsupportedRepository);
+    }
+    wide.push(0);
+
+    // SAFETY: `wide` is NUL-terminated UTF-16 and flags prevent following reparse points.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|err| {
+        let code = err.code().0 as u32 & 0xFFFF;
+        if code == ERROR_ACCESS_DENIED.0 || code == ERROR_SHARING_VIOLATION.0 {
+            Unavailable::AccessDenied
+        } else {
+            Unavailable::ReadFailed
+        }
+    })?;
+    // SAFETY: `CreateFileW` returned a valid owned kernel handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is valid and `info` is writable storage.
+    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info) }
+        .map_err(|_| Unavailable::ReadFailed)?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return Err(Unavailable::UnsupportedRepository);
+    }
+
+    let mut id_info = FILE_ID_INFO::default();
+    // SAFETY: `handle` is valid and `id_info` is writable storage sized for `FileIdInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(handle.as_raw_handle()),
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(|_| Unavailable::UnsupportedRepository)?;
+    Ok((id_info.VolumeSerialNumber, id_info.FileId.Identifier))
 }
 
 fn symlink_metadata(path: impl AsRef<Path>) -> Result<Option<Metadata>, Unavailable> {
@@ -168,8 +281,17 @@ fn symlink_metadata(path: impl AsRef<Path>) -> Result<Option<Metadata>, Unavaila
 }
 
 fn has_env_component(path: &BStr) -> bool {
-    path.split(|byte| *byte == b'/')
-        .any(|name| name == b".env" || name.starts_with(b".env."))
+    path.split(|byte| *byte == b'/').any(|name| {
+        #[cfg(windows)]
+        {
+            name.eq_ignore_ascii_case(b".env")
+                || (name.len() >= 5 && name[..5].eq_ignore_ascii_case(b".env."))
+        }
+        #[cfg(not(windows))]
+        {
+            name == b".env" || name.starts_with(b".env.")
+        }
+    })
 }
 
 fn divergence(repo: &gix::Repository, head: &gix::Head<'_>) -> Option<(u64, u64)> {

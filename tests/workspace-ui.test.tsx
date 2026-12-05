@@ -3,7 +3,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MutationObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { GitSample } from '../src/features/workspace/project-git-status';
-import { workspaceMutationOptions, workspaceProjects, workspaceSelection } from '../src/features/workspace/workspace-data';
+import { displayPath, workspaceMutationOptions, workspaceProjects, workspaceSelection } from '../src/features/workspace/workspace-data';
 import { WorkspacePage } from '../src/features/workspace/workspace-page';
 import type { IpcError } from '../src/ipc/settings';
 import type { Project, RemoveResult, ReverifyResult } from '../src/ipc/workspace';
@@ -359,4 +359,23 @@ test('removing a project invalidates service runs and removes cached project scr
     else Reflect.deleteProperty(globalThis, 'window');
     client.clear();
   }
+});
+
+test('displayPath preserves Windows drive separators while escaping literal unicode spoofs and controls', () => {
+  expect(displayPath('C:\\Users\\dev\\DevOS')).toBe('C:\\Users\\dev\\DevOS');
+  expect(displayPath('C:\\Users\\dev\\spoof\\u{202e}\n\u{202e}')).toBe(
+    'C:\\Users\\dev\\spoof\\u{5c}u{202e}\\u{a}\\u{202e}',
+  );
+  expect(displayPath('/tmp/a\\b\n\u{202e}')).toBe('/tmp/a\\\\b\\u{a}\\u{202e}');
+
+  const client = new QueryClient();
+  const winProject: Project = {
+    ...project,
+    canonicalPath: 'C:\\Users\\dev\\DevOS',
+    name: 'DevOS',
+  };
+  client.setQueryData(workspaceProjects.queryKey, { projects: [winProject] });
+  const markup = renderWorkspace(client, winProject.id);
+  expect(markup).toContain('C:\\Users\\dev\\DevOS');
+  expect(markup).not.toContain('C:\\\\Users');
 });

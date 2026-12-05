@@ -1,6 +1,9 @@
 use tauri::{Manager, Runtime, State, Webview, ipc::Request};
 
-use crate::listeners::{ListenerCounts, ListenerSnapshot, Listeners, ProcessSnapshot, ReadError};
+use crate::{
+    listeners::{ListenerCounts, ListenerSnapshot, Listeners, ProcessSnapshot, ReadError},
+    webview::is_window_effectively_visible,
+};
 
 use super::{EmptyRequest, ErrorCode, IpcError, Storage, validate_request};
 
@@ -36,7 +39,7 @@ pub(super) async fn get_listener_processes<R: Runtime>(
     if !webview
         .url()
         .is_ok_and(|url| url.fragment() == Some("/services"))
-        || !matches!(window.is_visible(), Ok(true))
+        || !is_window_effectively_visible(&window)
         || !matches!(window.is_focused(), Ok(true))
     {
         return Err(read_error(ReadError::Paused));

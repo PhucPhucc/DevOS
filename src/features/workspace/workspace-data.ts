@@ -7,14 +7,28 @@ import {
 } from '../../ipc/workspace';
 
 export function displayPath(value: string) {
-  return Array.from(value, (character) => {
-    if (character === '\\') return '\\\\';
-    const code = character.codePointAt(0)!;
+  const isWindowsDrive = /^[A-Za-z]:\\/.test(value);
+  let display = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.codePointAt(index)!;
+    const character = String.fromCodePoint(code);
+    if (code > 0xffff) index += 1;
+
+    if (character === '\\') {
+      if (isWindowsDrive) {
+        display += value.startsWith('\\u{', index) ? '\\u{5c}' : '\\';
+      } else {
+        display += '\\\\';
+      }
+      continue;
+    }
+
     const control = code < 32 || (code >= 127 && code <= 159);
     const bidi = code === 0x061c || (code >= 0x200e && code <= 0x200f)
       || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x206f);
-    return control || bidi ? `\\u{${code.toString(16)}}` : character;
-  }).join('');
+    display += control || bidi ? `\\u{${code.toString(16)}}` : character;
+  }
+  return display;
 }
 
 export function workspaceSelection(projects: readonly Project[], search: string, selectedId?: string): {

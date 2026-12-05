@@ -6,7 +6,7 @@ import { getGitStatus, type GitStatus, type GitUnavailableReason } from '../../i
 const unavailable: Record<GitUnavailableReason, string> = {
   notRepository: 'This folder is not a Git repository.',
   accessDenied: 'DevOS cannot read this Git repository. Check the folder permissions.',
-  engineUnavailable: 'The Git status worker or its Linux sandbox is unavailable.',
+  engineUnavailable: 'The Git status worker or its sandbox is unavailable.',
   unsupportedRepository: 'This Git repository layout is unsupported.',
   gitFile: 'This folder uses a Git file, as linked worktrees and submodule checkouts do.',
   externalObjectStore: 'This repository uses an alternate Git object store.',

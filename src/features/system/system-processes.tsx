@@ -94,9 +94,10 @@ export async function executeProcessSignal(
         targetId: target.id,
         tone: 'neutral',
         message:
-          action === 'kill'
+          result.message ??
+          (action === 'kill'
             ? `Sent SIGKILL to ${target.name} (PID ${target.pid}).`
-            : `Sent SIGTERM to ${target.name} (PID ${target.pid}).`,
+            : `Sent SIGTERM to ${target.name} (PID ${target.pid}).`),
       };
     }
     if (result.outcome === 'alreadyExited') {
@@ -983,7 +984,7 @@ function ProcessesPanelView({
           ) : (
             <EmptyState
               title="Sampling running processes"
-              detail={statusMessage ?? 'Collecting baseline CPU usage from /proc.'}
+              detail={statusMessage ?? 'Collecting baseline CPU usage.'}
             />
           )
         ) : allProcesses.length === 0 ? (

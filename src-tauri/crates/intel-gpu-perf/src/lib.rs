@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},

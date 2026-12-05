@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import productionConfig from '../src-tauri/tauri.conf.json';
+import windowsConfig from '../src-tauri/tauri.windows.conf.json';
 import developmentConfig from '../src-tauri/tauri.dev.conf.json';
 import capability from '../src-tauri/capabilities/devos-main.json';
 import viteConfig from '../vite.config';
@@ -85,13 +86,27 @@ test('the selected capability grants only the declared commands to the main webv
 
 test('the development HTTP response sends its own CSP and production excludes dev sources', () => {
   const devCsp = developmentConfig.app.security.devCsp;
+  const expectedViteCsp = process.platform === 'win32'
+    ? devCsp.replace(
+      "connect-src 'self' ipc: ws://127.0.0.1:1420;",
+      "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420;",
+    )
+    : devCsp;
   const productionCsp = productionConfig.app.security.csp;
-  expect(viteConfig.server?.headers?.['Content-Security-Policy']).toBe(devCsp);
+  const windowsProductionCsp = windowsConfig.app.security.csp;
+  expect(viteConfig.server?.headers?.['Content-Security-Policy']).toBe(expectedViteCsp);
   expect(devCsp).toContain('ws://127.0.0.1:1420');
   expect(productionCsp).not.toContain('127.0.0.1');
   expect(productionCsp).not.toContain("'unsafe-inline'");
+  expect(productionCsp).not.toContain('http://ipc.localhost');
   expect(productionCsp).toContain('connect-src ipc:;');
   expect(productionCsp).toContain("frame-src 'none'");
+  expect(windowsProductionCsp).not.toContain('127.0.0.1');
+  expect(windowsProductionCsp).not.toContain("'unsafe-inline'");
+  expect(windowsProductionCsp).toContain('connect-src ipc: http://ipc.localhost;');
+  expect(windowsProductionCsp).toContain("frame-src 'none'");
+  expect(windowsConfig.bundle.icon).toContain('icons/icon.ico');
+  expect(windowsConfig.bundle.windows.nsis.installMode).toBe('currentUser');
 });
 
 test('desktop stylesheet enforces the type scale hierarchy and 11px minimum text floor', async () => {

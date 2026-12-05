@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test ./tests",
     "package:linux": "bash scripts/package-linux.sh",
+    "package:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1",
     "tauri": "tauri",
     "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json"
   },
