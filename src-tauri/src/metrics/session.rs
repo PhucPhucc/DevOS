@@ -92,6 +92,10 @@ impl SystemMonitorSession {
         self.completed.send_replace(());
     }
 
+    pub(crate) fn invalidate_coalesce(&self) {
+        self.state.lock().unwrap().started = None;
+    }
+
     pub(crate) async fn read(
         &self,
         refresh: bool,

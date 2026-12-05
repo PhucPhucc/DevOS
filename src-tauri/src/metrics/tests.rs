@@ -2069,3 +2069,28 @@ fn observed_snapshot_process_demand_cancel_omits_processes_and_reselect_resets_b
         assert_eq!(p6.processes.as_ref().unwrap()[0].cpu_status, Status::Ready);
     });
 }
+
+#[test]
+fn observed_snapshot_enforces_command_deadline_when_gpu_probe_hangs() {
+    async_runtime::block_on(async {
+        let metrics = Metrics::default();
+        metrics.select_gpu(true);
+        let guard = metrics.gpu.cache.lock().await;
+        let started = Instant::now();
+        let snapshot = metrics
+            .observed_snapshot(started)
+            .await
+            .expect("GPU timeout must degrade only GPU while keeping CPU/RAM snapshot");
+        let elapsed = started.elapsed();
+        drop(guard);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "observed_snapshot should complete near COMMAND_DEADLINE, took {elapsed:?}"
+        );
+        assert_ne!(snapshot.memory.status, Status::Unavailable);
+        let gpu_snap = snapshot
+            .gpu
+            .expect("selected GPU should report timeout snapshot");
+        assert_eq!(gpu_snap.issue, Some(gpu::GpuIssue::Timeout));
+    });
+}

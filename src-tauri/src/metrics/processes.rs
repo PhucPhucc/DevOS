@@ -374,6 +374,7 @@ pub(super) struct ParsedProcStat<'a> {
     pub(super) sanitized_name: String,
     pub(super) state: char,
     pub(super) ppid: u32,
+    pub(super) pgrp: u32,
     pub(super) utime: u64,
     pub(super) stime: u64,
     pub(super) start_time_ticks: u64,
@@ -436,7 +437,8 @@ pub(super) fn parse_proc_stat(
     }
     let state = state_token.as_bytes()[0] as char;
     let ppid = parse_u32_pid(fields.next())?;
-    for _ in 0..9 {
+    let pgrp = parse_u32_pid(fields.next())?;
+    for _ in 0..8 {
         fields.next().ok_or(IssueCode::MalformedData)?;
     }
     let utime = parse_u64(fields.next())?;
@@ -453,6 +455,7 @@ pub(super) fn parse_proc_stat(
         sanitized_name,
         state,
         ppid,
+        pgrp,
         utime,
         stime,
         start_time_ticks,
@@ -468,8 +471,8 @@ fn parse_proc_stat_sample(
 ) -> Result<Option<RawProcessSample>, IssueCode> {
     let stat = parse_proc_stat(expected_pid, bytes)?;
 
-    // Exclude Linux kernel threads so 0-byte kernel workers do not clutter the list.
-    if is_kernel_thread(expected_pid, stat.ppid, stat.vsize) {
+    // Exclude Linux kernel threads and dead/zombie tasks from live process inventory.
+    if is_kernel_thread(expected_pid, stat.ppid, stat.vsize) || matches!(stat.state, 'Z' | 'X') {
         return Ok(None);
     }
 
@@ -689,6 +692,21 @@ impl ProcessSampler {
         }
     }
 
+    pub(super) async fn invalidate_cache(&self) {
+        self.state.lock().await.cache = None;
+    }
+
+    pub(super) fn timeout_snapshot(&self) -> Option<ProcessesSnapshot> {
+        if !self.demand.borrow().selected {
+            return None;
+        }
+        let sampled_at = OffsetDateTime::now_utc().format(&Rfc3339).ok()?;
+        Some(ProcessesSnapshot::unavailable(
+            sampled_at,
+            IssueCode::ReadFailed,
+        ))
+    }
+
     pub(super) async fn sample(
         &self,
         requested_at: Instant,
@@ -743,6 +761,10 @@ impl ProcessSampler {
 
                 let outcome = timeout(PROCESS_SCAN_TIMEOUT, job).await;
                 if *self.demand.borrow() != demand {
+                    *state = BaselineState {
+                        demand_revision: self.demand.borrow().revision,
+                        ..BaselineState::default()
+                    };
                     return None;
                 }
 
@@ -1020,11 +1042,42 @@ mod tests {
             4201,
             StatFixture {
                 pid: 4201,
+                comm: "tiny-proc",
+                state: 'S',
+                utime: 5,
+                stime: 5,
+                starttime: 1200,
+                vsize: 0,
+                rss_pages: 0,
+                ..Default::default()
+            },
+        );
+        // Dead and zombie processes ('Z' / 'X') are excluded from the live inventory.
+        write_stat_entry(
+            root.path(),
+            4202,
+            StatFixture {
+                pid: 4202,
                 comm: "zombie-child",
                 state: 'Z',
                 utime: 5,
                 stime: 5,
-                starttime: 1200,
+                starttime: 1201,
+                vsize: 0,
+                rss_pages: 0,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            4203,
+            StatFixture {
+                pid: 4203,
+                comm: "dead-child",
+                state: 'X',
+                utime: 5,
+                stime: 5,
+                starttime: 1202,
                 vsize: 0,
                 rss_pages: 0,
                 ..Default::default()

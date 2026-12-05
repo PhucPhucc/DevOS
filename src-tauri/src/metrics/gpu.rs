@@ -32,7 +32,7 @@ const NVIDIA_SMI: &str = "/usr/bin/nvidia-smi";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum GpuIssue {
+pub(super) enum GpuIssue {
     Unsupported,
     Sampling,
     MissingTool,
@@ -143,7 +143,7 @@ impl Device {
 pub(super) struct GpuSnapshot {
     sampled_at: String,
     devices: Vec<Device>,
-    issue: Option<GpuIssue>,
+    pub(super) issue: Option<GpuIssue>,
     truncated: bool,
 }
 
@@ -155,7 +155,7 @@ struct Demand {
 
 pub(super) struct GpuSampler {
     demand: watch::Sender<Demand>,
-    cache: Mutex<Option<(u64, Instant, GpuSnapshot)>>,
+    pub(super) cache: Mutex<Option<(u64, Instant, GpuSnapshot)>>,
     sysfs_gate: Arc<Semaphore>,
     intel: Arc<BlockingMutex<intel::State>>,
     intel_helper: Arc<Mutex<intel_helper::State>>,
@@ -217,12 +217,24 @@ impl GpuSampler {
                 let sampled_at = OffsetDateTime::now_utc().format(&Rfc3339).ok()?;
                 let snapshot = match self.discover(demand).await {
                     Ok((mut cards, truncated)) => {
-                        self.intel_helper
-                            .lock()
-                            .await
-                            .update(&mut cards, demand.revision)
-                            .await;
-                        update_nvidia(&mut cards).await;
+                        let nvidia_ids: Vec<String> = cards
+                            .iter()
+                            .filter_map(|card| card.nvidia_target.clone())
+                            .collect();
+                        let (_, nvidia_readings) = zip(
+                            async {
+                                self.intel_helper
+                                    .lock()
+                                    .await
+                                    .update(&mut cards, demand.revision)
+                                    .await;
+                            },
+                            fetch_nvidia(&nvidia_ids),
+                        )
+                        .await;
+                        if let Some(readings) = nvidia_readings {
+                            apply_nvidia(&mut cards, readings);
+                        }
                         GpuSnapshot {
                             sampled_at,
                             devices: cards.into_iter().map(|card| card.device).collect(),
@@ -252,6 +264,19 @@ impl GpuSampler {
             },
         )
         .await
+    }
+
+    pub(super) fn timeout_snapshot(&self) -> Option<GpuSnapshot> {
+        if !self.demand.borrow().selected {
+            return None;
+        }
+        let sampled_at = OffsetDateTime::now_utc().format(&Rfc3339).ok()?;
+        Some(GpuSnapshot {
+            sampled_at,
+            devices: Vec::new(),
+            issue: Some(GpuIssue::Timeout),
+            truncated: false,
+        })
     }
 
     async fn discover(&self, demand: Demand) -> Result<(Vec<Card>, bool), GpuIssue> {
@@ -554,13 +579,9 @@ fn source_error(error: io::Error) -> GpuIssue {
     }
 }
 
-async fn update_nvidia(cards: &mut [Card]) {
-    let ids = cards
-        .iter()
-        .filter_map(|card| card.nvidia_target.as_deref())
-        .collect::<Vec<_>>();
+async fn fetch_nvidia(ids: &[String]) -> Option<Result<BTreeMap<String, [String; 6]>, GpuIssue>> {
     if ids.is_empty() {
-        return;
+        return None;
     }
     let mut command = Command::new(NVIDIA_SMI);
     command.env_clear().env("PATH", "/usr/bin:/bin").env("LC_ALL", "C").current_dir("/")
@@ -570,7 +591,10 @@ async fn update_nvidia(cards: &mut [Card]) {
             "--id",
             &ids.join(","),
         ]);
-    let readings = run_nvidia(command, NVIDIA_TIMEOUT).await;
+    Some(run_nvidia(command, NVIDIA_TIMEOUT).await)
+}
+
+fn apply_nvidia(cards: &mut [Card], readings: Result<BTreeMap<String, [String; 6]>, GpuIssue>) {
     for card in cards {
         let Some(id) = card.nvidia_target.as_deref() else {
             continue;

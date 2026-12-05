@@ -176,26 +176,25 @@ pub(super) async fn signal_system_process<R: Runtime>(
         )
     })?;
     let key = parse_process_identity(&input.process_id).map_err(signal_error)?;
-    let owned_service = match webview.try_state::<ServiceSupervisor>() {
-        Some(supervisor) => {
-            supervisor
-                .find_owned_process(key.pid, key.start_time_ticks)
-                .await
-        }
-        None => None,
+    let owned_runs = match webview.try_state::<ServiceSupervisor>() {
+        Some(supervisor) => supervisor.active_owned_runs().await,
+        None => Vec::new(),
     };
     let action = input.action;
-    let prepared =
-        spawn_blocking(move || PreparedProcessSignal::prepare(key, action, owned_service))
-            .await
-            .map_err(|_| {
-                signal_error(ProcessSignalError::ReadFailed(
-                    "DevOS could not inspect the target process.",
-                ))
-            })?
-            .map_err(signal_error)?;
+    let prepared = spawn_blocking(move || PreparedProcessSignal::prepare(key, action, &owned_runs))
+        .await
+        .map_err(|_| {
+            signal_error(ProcessSignalError::ReadFailed(
+                "DevOS could not inspect the target process.",
+            ))
+        })?
+        .map_err(signal_error)?;
     let prepared = match prepared {
         PrepareOutcome::AlreadyExited => {
+            metrics.invalidate_after_process_signal().await;
+            if let Some(session) = webview.try_state::<Arc<SystemMonitorSession>>() {
+                session.invalidate_coalesce();
+            }
             return Ok(ProcessSignalResult {
                 outcome: ProcessSignalOutcome::AlreadyExited,
             });
@@ -254,6 +253,15 @@ pub(super) async fn signal_system_process<R: Runtime>(
             ))
         })?
         .map_err(signal_error)?;
+    if matches!(
+        outcome,
+        ProcessSignalOutcome::Sent | ProcessSignalOutcome::AlreadyExited
+    ) {
+        metrics.invalidate_after_process_signal().await;
+        if let Some(session) = webview.try_state::<Arc<SystemMonitorSession>>() {
+            session.invalidate_coalesce();
+        }
+    }
     Ok(ProcessSignalResult { outcome })
 }
 

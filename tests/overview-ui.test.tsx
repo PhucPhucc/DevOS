@@ -257,3 +257,55 @@ test('Overview and System share a single cadence and cached history across route
   expect(reads).toEqual([0, 2_000]);
   client.clear();
 });
+
+test('Overview SystemSummary displays clear statuses and never renders Stale · null', () => {
+  const freshHtml = render({
+    system: {
+      ...emptyMonitor,
+      active: true,
+      now: Date.parse(stamp),
+      snapshot,
+      cpu: { sampledAt: stamp, reading: readyCpu },
+      memory: {
+        sampledAt: stamp,
+        reading: {
+          status: 'ready',
+          usedBytes: 4 * 1024 ** 3,
+          totalBytes: 16 * 1024 ** 3,
+          availableBytes: 12 * 1024 ** 3,
+          issue: null,
+        },
+      },
+    },
+  });
+  expect(freshHtml).toContain('title="Current sample"');
+  expect(freshHtml).toContain('title="Stale · Permission denied."');
+  expect(freshHtml).not.toContain('Stale · null');
+
+  const pausedStaleHtml = render({
+    system: {
+      ...emptyMonitor,
+      active: false,
+      now: Date.parse(stamp),
+      cpu: { sampledAt: stamp, reading: readyCpu },
+    },
+  });
+  expect(pausedStaleHtml).toContain('title="Stale · Paused"');
+  expect(pausedStaleHtml).not.toContain('Stale · null');
+
+  // Even when a cached reading ages out while awaitingFresh is false and snapshot is ready,
+  // Overview falls back to "Waiting for a fresh sample" instead of "Stale · null".
+  const agedStamp = '2026-11-23T11:59:00.000Z';
+  const agedStaleHtml = render({
+    system: {
+      ...emptyMonitor,
+      active: true,
+      awaitingFresh: false,
+      now: Date.parse(stamp),
+      snapshot,
+      cpu: { sampledAt: agedStamp, reading: readyCpu },
+    },
+  });
+  expect(agedStaleHtml).toContain('title="Stale · Waiting for a fresh sample"');
+  expect(agedStaleHtml).not.toContain('Stale · null');
+});

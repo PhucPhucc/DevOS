@@ -297,6 +297,11 @@ impl Metrics {
             .ok()
     }
 
+    pub(crate) async fn invalidate_after_process_signal(&self) {
+        self.processes.invalidate_cache().await;
+        self.state.lock().await.last_started = None;
+    }
+
     pub(crate) async fn snapshot(&self) -> Result<SystemSnapshot, SampleError> {
         self.observed_snapshot(Instant::now()).await
     }
@@ -305,13 +310,23 @@ impl Metrics {
         if self.hidden.load(Ordering::SeqCst) && !self.background.load(Ordering::SeqCst) {
             return Err(SampleError::Paused);
         }
+        let deadline = tokio::time::Instant::from_std(now + COMMAND_DEADLINE);
         let generation = self.visibility_generation.load(Ordering::SeqCst);
         let ((snapshot, gpu), processes) = zip(
-            zip(
-                self.snapshot_procfs(now, Procfs::default()),
-                self.gpu.sample(now),
-            ),
-            self.processes.sample(now, generation),
+            zip(self.snapshot_procfs(now, Procfs::default()), async {
+                match tokio::time::timeout_at(deadline, self.gpu.sample(now)).await {
+                    Ok(gpu) => gpu,
+                    Err(_) => self.gpu.timeout_snapshot(),
+                }
+            }),
+            async {
+                match tokio::time::timeout_at(deadline, self.processes.sample(now, generation))
+                    .await
+                {
+                    Ok(processes) => processes,
+                    Err(_) => self.processes.timeout_snapshot(),
+                }
+            },
         )
         .await;
         let mut snapshot = snapshot?;

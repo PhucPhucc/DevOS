@@ -13,6 +13,15 @@ pub use self::{
     },
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveOwnedServiceRun {
+    pub service_name: String,
+    pub project_name: String,
+    pub leader_pid: Option<u32>,
+    pub leader_starttime: Option<u64>,
+    pub known_pids: HashSet<(u32, u64)>,
+}
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
@@ -334,6 +343,7 @@ impl TestHold {
 #[derive(Clone)]
 pub struct ServiceSupervisor {
     inner: Arc<SupervisorInner>,
+    _profile_lock: Option<Arc<OwnedFd>>,
 }
 
 #[derive(Clone)]
@@ -346,7 +356,6 @@ struct SupervisorInner {
     pool: SqlitePool,
     available: bool,
     issue: Option<String>,
-    _profile_lock: Option<OwnedFd>,
     stop_grace_timeout: Duration,
     probe: Probe,
     project_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -701,7 +710,6 @@ impl ServiceSupervisor {
             pool,
             available,
             issue,
-            _profile_lock: profile_lock,
             stop_grace_timeout,
             probe,
             project_locks: StdMutex::new(HashMap::new()),
@@ -751,7 +759,10 @@ impl ServiceSupervisor {
             test_proc_group_scans: AtomicUsize::new(0),
         });
 
-        Self { inner }
+        Self {
+            inner,
+            _profile_lock: profile_lock.map(Arc::new),
+        }
     }
 
     pub fn is_available(&self) -> bool {
@@ -2700,6 +2711,30 @@ impl ServiceSupervisor {
         } else {
             Err(SupervisorError::RunNotFound)
         }
+    }
+
+    pub async fn active_owned_runs(&self) -> Vec<ActiveOwnedServiceRun> {
+        let locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
+            let runs = self.inner.runs.lock().await;
+            runs.values()
+                .map(|entry| Arc::clone(&entry.record))
+                .collect()
+        };
+        let mut active = Vec::new();
+        for lock in locks {
+            let record = lock.lock().await;
+            if !record.state.is_active() {
+                continue;
+            }
+            active.push(ActiveOwnedServiceRun {
+                service_name: record.service_name.clone(),
+                project_name: record.project_name.clone(),
+                leader_pid: record.leader_pid,
+                leader_starttime: record.leader_starttime,
+                known_pids: record.observed_group_pids.clone(),
+            });
+        }
+        active
     }
 
     pub async fn find_owned_process(&self, pid: u32, starttime: u64) -> Option<(String, String)> {

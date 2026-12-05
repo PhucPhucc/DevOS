@@ -1,4 +1,4 @@
-use std::{collections::HashSet, io, os::fd::OwnedFd, path::Path};
+use std::{collections::HashSet, io, os::fd::OwnedFd, path::Path, time::Duration};
 
 use rustix::{
     fs::{FileType, Mode, fstat, open, openat},
@@ -7,17 +7,19 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::services::pidfd::PidFd;
+use crate::services::{ActiveOwnedServiceRun, pidfd::PidFd};
 
 use super::{
     IssueCode,
     processes::{
-        PIN_PID_DIR_FLAGS, PROC_DIR_FLAGS, ProcessKey, STAT_FILE_FLAGS, STAT_FILE_LIMIT,
-        format_pid_cstr, is_kernel_thread, parse_canonical_pid, parse_proc_stat, read_bounded,
+        PIN_PID_DIR_FLAGS, PROC_DIR_FLAGS, ParsedProcStat, ProcessKey, STAT_FILE_FLAGS,
+        STAT_FILE_LIMIT, format_pid_cstr, is_kernel_thread, parse_canonical_pid, parse_proc_stat,
+        read_bounded,
     },
 };
 
 const MAX_ANCESTOR_HOPS: usize = 64;
+const POST_SIGNAL_EXIT_WAIT: Duration = Duration::from_millis(60);
 
 const CRITICAL_SESSION_COMMS: &[&[u8]] = &[
     b"dbus-daemon",
@@ -69,6 +71,9 @@ pub(crate) enum ProcessSignalError {
 pub(crate) trait SignalHandle: Send + 'static {
     fn has_exited(&self) -> io::Result<bool>;
     fn send_signal(&self, signal: libc::c_int) -> io::Result<()>;
+    fn wait_exited(&self, _timeout: Duration) -> bool {
+        false
+    }
 }
 
 impl SignalHandle for PidFd {
@@ -78,6 +83,10 @@ impl SignalHandle for PidFd {
 
     fn send_signal(&self, signal: libc::c_int) -> io::Result<()> {
         PidFd::send_signal(self, signal)
+    }
+
+    fn wait_exited(&self, timeout: Duration) -> bool {
+        PidFd::wait_exited(self, timeout)
     }
 }
 
@@ -164,9 +173,9 @@ impl PreparedProcessSignal<PidFd> {
     pub(crate) fn prepare(
         key: ProcessKey,
         action: ProcessSignalAction,
-        owned_service: Option<(String, String)>,
+        owned_runs: &[ActiveOwnedServiceRun],
     ) -> Result<PrepareOutcome<PidFd>, ProcessSignalError> {
-        Self::prepare_with_backend(key, action, owned_service, &LinuxSignalBackend)
+        Self::prepare_with_backend(key, action, owned_runs, &LinuxSignalBackend)
     }
 }
 
@@ -174,7 +183,7 @@ impl<H: SignalHandle> PreparedProcessSignal<H> {
     pub(crate) fn prepare_with_backend<B: SignalBackend<Handle = H>>(
         key: ProcessKey,
         action: ProcessSignalAction,
-        owned_service: Option<(String, String)>,
+        owned_runs: &[ActiveOwnedServiceRun],
         backend: &B,
     ) -> Result<PrepareOutcome<H>, ProcessSignalError> {
         if key.pid == 0 || key.start_time_ticks == 0 {
@@ -193,7 +202,7 @@ impl<H: SignalHandle> PreparedProcessSignal<H> {
             ));
         }
 
-        if let Some((service_name, project_name)) = owned_service {
+        if let Some((service_name, project_name)) = match_direct_owned_service(key, owned_runs) {
             return Err(ProcessSignalError::ManagedByServices {
                 service_name,
                 project_name,
@@ -267,11 +276,7 @@ impl<H: SignalHandle> PreparedProcessSignal<H> {
             }
         }
 
-        if parsed.ppid == self_pid {
-            return Err(ProcessSignalError::ProtectedProcess(
-                "DevOS helper and WebKit subprocesses cannot be terminated directly.",
-            ));
-        }
+        check_target_lineage(&proc_dir, self_pid, key, &parsed, owned_runs)?;
 
         check_self_ancestors(&proc_dir, self_pid, key)?;
 
@@ -334,7 +339,11 @@ impl<H: SignalHandle> PreparedProcessSignal<H> {
             ProcessSignalAction::Kill => libc::SIGKILL,
         };
         match self.handle.send_signal(signal) {
-            Ok(()) => Ok(ProcessSignalOutcome::Sent),
+            Ok(()) => {
+                // Brief non-blocking wait so immediate exits settle before the UI refreshes.
+                let _ = self.handle.wait_exited(POST_SIGNAL_EXIT_WAIT);
+                Ok(ProcessSignalOutcome::Sent)
+            }
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
                 Ok(ProcessSignalOutcome::AlreadyExited)
             }
@@ -465,6 +474,117 @@ fn check_self_ancestors(
     Ok(())
 }
 
+fn match_direct_owned_service(
+    key: ProcessKey,
+    owned_runs: &[ActiveOwnedServiceRun],
+) -> Option<(String, String)> {
+    for run in owned_runs {
+        let is_leader =
+            run.leader_pid == Some(key.pid) && run.leader_starttime == Some(key.start_time_ticks);
+        if is_leader || run.known_pids.contains(&(key.pid, key.start_time_ticks)) {
+            return Some((run.service_name.clone(), run.project_name.clone()));
+        }
+    }
+    None
+}
+
+fn match_group_or_identity_owned_service(
+    pid: u32,
+    stat: &ParsedProcStat<'_>,
+    owned_runs: &[ActiveOwnedServiceRun],
+) -> Option<(String, String)> {
+    for run in owned_runs {
+        let is_leader =
+            run.leader_pid == Some(pid) && run.leader_starttime == Some(stat.start_time_ticks);
+        let in_known = run.known_pids.contains(&(pid, stat.start_time_ticks));
+        let in_group = run.leader_pid == Some(stat.pgrp)
+            && run
+                .leader_starttime
+                .is_none_or(|st| stat.start_time_ticks >= st);
+        if is_leader || in_known || in_group {
+            return Some((run.service_name.clone(), run.project_name.clone()));
+        }
+    }
+    None
+}
+
+fn is_internal_devos_helper_comm(raw_comm: &[u8]) -> bool {
+    raw_comm.starts_with(b"WebKit")
+        || raw_comm.starts_with(b"glycin-")
+        || matches!(
+            raw_comm,
+            b"bwrap" | b"xdg-dbus-proxy" | b"intel-gpu-probe" | b"devos"
+        )
+}
+
+fn check_target_lineage(
+    proc_dir: &OwnedFd,
+    self_pid: u32,
+    key: ProcessKey,
+    parsed: &ParsedProcStat<'_>,
+    owned_runs: &[ActiveOwnedServiceRun],
+) -> Result<(), ProcessSignalError> {
+    if let Some((service_name, project_name)) =
+        match_group_or_identity_owned_service(key.pid, parsed, owned_runs)
+    {
+        return Err(ProcessSignalError::ManagedByServices {
+            service_name,
+            project_name,
+        });
+    }
+    if parsed.ppid == self_pid {
+        return Err(ProcessSignalError::ProtectedProcess(
+            "DevOS helper and WebKit subprocesses cannot be terminated directly.",
+        ));
+    }
+
+    let mut stat_buf = [0u8; STAT_FILE_LIMIT + 1];
+    let self_starttime = match open_and_read_pid_stat(proc_dir, self_pid, &mut stat_buf) {
+        Ok(PidStatRead::Stat { len, .. }) => parse_proc_stat(self_pid, &stat_buf[..len])
+            .ok()
+            .map(|stat| stat.start_time_ticks),
+        _ => None,
+    };
+
+    let mut visited = HashSet::new();
+    visited.insert(key.pid);
+    let mut current = parsed.ppid;
+
+    for _hop in 0..MAX_ANCESTOR_HOPS {
+        if current <= 1 || !visited.insert(current) {
+            break;
+        }
+        let len = match open_and_read_pid_stat(proc_dir, current, &mut stat_buf) {
+            Ok(PidStatRead::Stat { len, .. }) => len,
+            Ok(PidStatRead::Gone) | Err(ProcessSignalError::ForeignOwner) => break,
+            Err(err) => return Err(err),
+        };
+        let anc = parse_proc_stat(current, &stat_buf[..len])
+            .map_err(|_| ProcessSignalError::ReadFailed("Process stat data is malformed."))?;
+        if let Some((service_name, project_name)) =
+            match_group_or_identity_owned_service(current, &anc, owned_runs)
+        {
+            return Err(ProcessSignalError::ManagedByServices {
+                service_name,
+                project_name,
+            });
+        }
+        if anc.ppid == self_pid {
+            if self_starttime.is_none_or(|st| anc.start_time_ticks >= st)
+                && is_internal_devos_helper_comm(anc.raw_comm)
+            {
+                return Err(ProcessSignalError::ProtectedProcess(
+                    "DevOS helper and WebKit subprocesses cannot be terminated directly.",
+                ));
+            }
+            break;
+        }
+        current = anc.ppid;
+    }
+
+    Ok(())
+}
+
 fn is_critical_session_process(raw_comm: &[u8], ppid: u32) -> bool {
     (raw_comm == b"systemd" && ppid == 1) || CRITICAL_SESSION_COMMS.contains(&raw_comm)
 }
@@ -502,6 +622,7 @@ mod tests {
         comm: &'a str,
         state: char,
         ppid: u32,
+        pgrp: u32,
         starttime: u64,
         vsize: u64,
     }
@@ -513,6 +634,7 @@ mod tests {
                 comm: "worker",
                 state: 'S',
                 ppid: 1,
+                pgrp: 1,
                 starttime: 500,
                 vsize: 4096,
             }
@@ -523,9 +645,9 @@ mod tests {
         let dir = root.join(dir_pid.to_string());
         fs::create_dir_all(&dir).unwrap();
         let line = format!(
-            "{} ({}) {} {} 1 1 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 {} {} 10 \
+            "{} ({}) {} {} {} 1 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 {} {} 10 \
              18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-            s.pid, s.comm, s.state, s.ppid, s.starttime, s.vsize,
+            s.pid, s.comm, s.state, s.ppid, s.pgrp, s.starttime, s.vsize,
         );
         fs::write(dir.join("stat"), line).unwrap();
     }
@@ -667,7 +789,7 @@ mod tests {
             start_time_ticks: starttime,
         };
         let PrepareOutcome::Ready(prepared) =
-            PreparedProcessSignal::prepare(key, ProcessSignalAction::Terminate, None).unwrap()
+            PreparedProcessSignal::prepare(key, ProcessSignalAction::Terminate, &[]).unwrap()
         else {
             panic!("expected live child to be Ready");
         };
@@ -696,7 +818,7 @@ mod tests {
         };
 
         let PrepareOutcome::Ready(prepared_term) =
-            PreparedProcessSignal::prepare(key, ProcessSignalAction::Terminate, None).unwrap()
+            PreparedProcessSignal::prepare(key, ProcessSignalAction::Terminate, &[]).unwrap()
         else {
             panic!("expected live child to be Ready");
         };
@@ -708,7 +830,7 @@ mod tests {
         assert!(!pidfd.has_exited().unwrap());
 
         let PrepareOutcome::Ready(prepared_kill) =
-            PreparedProcessSignal::prepare(key, ProcessSignalAction::Kill, None).unwrap()
+            PreparedProcessSignal::prepare(key, ProcessSignalAction::Kill, &[]).unwrap()
         else {
             panic!("expected SIGTERM-ignoring child to remain Ready");
         };
@@ -744,7 +866,7 @@ mod tests {
                 start_time_ticks: 1,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
         )
         .unwrap();
         assert!(matches!(outcome, PrepareOutcome::AlreadyExited));
@@ -769,7 +891,7 @@ mod tests {
                 start_time_ticks: 700,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
             &backend,
         )
         .unwrap() else {
@@ -792,7 +914,7 @@ mod tests {
                     start_time_ticks: 700,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
                 &esrch_open,
             )
             .unwrap(),
@@ -807,7 +929,7 @@ mod tests {
                 start_time_ticks: 700,
             },
             ProcessSignalAction::Kill,
-            None,
+            &[],
             &esrch_send,
         )
         .unwrap() else {
@@ -842,7 +964,7 @@ mod tests {
                 start_time_ticks: 500,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
             &backend,
         )
         .unwrap();
@@ -872,7 +994,7 @@ mod tests {
                 start_time_ticks: 500,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
             &backend,
         )
         .unwrap_err();
@@ -887,7 +1009,7 @@ mod tests {
                     start_time_ticks: 500,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
                 &eperm_open,
             )
             .unwrap_err(),
@@ -902,7 +1024,7 @@ mod tests {
                 start_time_ticks: 500,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
             &eperm_send,
         )
         .unwrap() else {
@@ -930,6 +1052,7 @@ mod tests {
                 comm: "kthreadd",
                 state: 'S',
                 ppid: 0,
+                pgrp: 0,
                 starttime: 10,
                 vsize: 0,
             },
@@ -942,6 +1065,7 @@ mod tests {
                 comm: "kworker/0:1",
                 state: 'I',
                 ppid: 2,
+                pgrp: 0,
                 starttime: 20,
                 vsize: 0,
             },
@@ -954,6 +1078,7 @@ mod tests {
                 comm: "defunct",
                 state: 'Z',
                 ppid: 1,
+                pgrp: 4300,
                 starttime: 55,
                 vsize: 0,
             },
@@ -970,7 +1095,7 @@ mod tests {
                         start_time_ticks: starttime,
                     },
                     ProcessSignalAction::Terminate,
-                    None,
+                    &[],
                     &backend,
                 )
                 .unwrap_err(),
@@ -985,7 +1110,7 @@ mod tests {
                     start_time_ticks: 55,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
                 &backend,
             )
             .unwrap(),
@@ -1005,7 +1130,7 @@ mod tests {
                     start_time_ticks: self_starttime,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
             )
             .unwrap_err(),
             ProcessSignalError::ProtectedProcess("DevOS cannot terminate itself.")
@@ -1021,7 +1146,7 @@ mod tests {
                 start_time_ticks: child_starttime,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
         )
         .unwrap_err();
         let _ = direct_child.kill();
@@ -1089,7 +1214,7 @@ mod tests {
                     start_time_ticks: 80,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
                 &backend,
             )
             .unwrap_err(),
@@ -1150,7 +1275,7 @@ mod tests {
                     start_time_ticks: 93,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
                 &backend,
             )
             .unwrap(),
@@ -1226,7 +1351,7 @@ mod tests {
                         start_time_ticks: starttime,
                     },
                     ProcessSignalAction::Terminate,
-                    None,
+                    &[],
                     &backend,
                 )
                 .unwrap_err(),
@@ -1244,7 +1369,7 @@ mod tests {
                     start_time_ticks: 123,
                 },
                 ProcessSignalAction::Terminate,
-                None,
+                &[],
                 &backend,
             )
             .unwrap(),
@@ -1252,6 +1377,13 @@ mod tests {
         ));
 
         // Active ServiceSupervisor run takes precedence with ManagedByServices.
+        let owned = [ActiveOwnedServiceRun {
+            service_name: "API".into(),
+            project_name: "DevOS".into(),
+            leader_pid: Some(3104),
+            leader_starttime: Some(124),
+            known_pids: HashSet::from([(3104, 124)]),
+        }];
         assert_eq!(
             PreparedProcessSignal::prepare_with_backend(
                 ProcessKey {
@@ -1259,7 +1391,7 @@ mod tests {
                     start_time_ticks: 124,
                 },
                 ProcessSignalAction::Terminate,
-                Some(("API".into(), "DevOS".into())),
+                &owned,
                 &backend,
             )
             .unwrap_err(),
@@ -1268,6 +1400,148 @@ mod tests {
                 project_name: "DevOS".into(),
             }
         );
+
+        // Process-group child and reparented setsid descendant of active service also map to ManagedByServices.
+        write_stat_entry(
+            root.path(),
+            3105,
+            StatFixture {
+                pid: 3105,
+                comm: "vite",
+                ppid: 3104,
+                pgrp: 3104,
+                starttime: 125,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            3106,
+            StatFixture {
+                pid: 3106,
+                comm: "setsid-worker",
+                ppid: 3100, // simulates reparenting to shim_pid (in known_pids)
+                pgrp: 3106,
+                starttime: 126,
+                ..Default::default()
+            },
+        );
+        let owned_with_shim = [ActiveOwnedServiceRun {
+            service_name: "API".into(),
+            project_name: "DevOS".into(),
+            leader_pid: Some(3104),
+            leader_starttime: Some(124),
+            known_pids: HashSet::from([(3104, 124), (3100, 120)]),
+        }];
+        for (pid, starttime) in [(3105, 125), (3106, 126)] {
+            assert_eq!(
+                PreparedProcessSignal::prepare_with_backend(
+                    ProcessKey {
+                        pid,
+                        start_time_ticks: starttime,
+                    },
+                    ProcessSignalAction::Kill,
+                    &owned_with_shim,
+                    &backend,
+                )
+                .unwrap_err(),
+                ProcessSignalError::ManagedByServices {
+                    service_name: "API".into(),
+                    project_name: "DevOS".into(),
+                }
+            );
+        }
+
+        // Multi-hop DevOS/WebKit subprocesses (e.g. WebKitWebProcess -> bwrap -> glycin-svg) are protected,
+        // while grandchildren inside a plain child shell remain signalable.
+        write_stat_entry(
+            root.path(),
+            9100,
+            StatFixture {
+                pid: 9100,
+                comm: "WebKitWebProces",
+                ppid: 9000,
+                pgrp: 9000,
+                starttime: 200,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            9101,
+            StatFixture {
+                pid: 9101,
+                comm: "bwrap",
+                ppid: 9100,
+                pgrp: 9101,
+                starttime: 201,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            9102,
+            StatFixture {
+                pid: 9102,
+                comm: "glycin-svg",
+                ppid: 9101,
+                pgrp: 9101,
+                starttime: 202,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            9200,
+            StatFixture {
+                pid: 9200,
+                comm: "sh",
+                ppid: 9000,
+                pgrp: 9200,
+                starttime: 203,
+                ..Default::default()
+            },
+        );
+        write_stat_entry(
+            root.path(),
+            9201,
+            StatFixture {
+                pid: 9201,
+                comm: "sleep",
+                ppid: 9200,
+                pgrp: 9200,
+                starttime: 204,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            PreparedProcessSignal::prepare_with_backend(
+                ProcessKey {
+                    pid: 9102,
+                    start_time_ticks: 202,
+                },
+                ProcessSignalAction::Terminate,
+                &[],
+                &backend,
+            )
+            .unwrap_err(),
+            ProcessSignalError::ProtectedProcess(
+                "DevOS helper and WebKit subprocesses cannot be terminated directly."
+            )
+        );
+        assert!(matches!(
+            PreparedProcessSignal::prepare_with_backend(
+                ProcessKey {
+                    pid: 9201,
+                    start_time_ticks: 204,
+                },
+                ProcessSignalAction::Terminate,
+                &[],
+                &backend,
+            )
+            .unwrap(),
+            PrepareOutcome::Ready(_)
+        ));
     }
 
     #[test]
@@ -1295,7 +1569,7 @@ mod tests {
                 start_time_ticks: 500,
             },
             ProcessSignalAction::Terminate,
-            None,
+            &[],
             &backend,
         )
         .unwrap_err();
@@ -1355,7 +1629,7 @@ mod tests {
                 start_time_ticks: 888,
             },
             ProcessSignalAction::Kill,
-            None,
+            &[],
             &backend,
         )
         .unwrap() else {

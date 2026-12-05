@@ -102,6 +102,16 @@ test('desktop stylesheet enforces the type scale hierarchy and 11px minimum text
   expect(css).toContain('.workspace-row-name { font-size: 16px;');
   expect(css).toContain('.data-table-select {');
   expect(css).toContain('font-size: 15px;');
+  expect(css).toContain('.primary-button:disabled, .primary-button[aria-disabled=\'true\'] {');
+  expect(css).toContain('opacity: 1; background: var(--color-surface-elevated); border-color: var(--color-border); color: var(--color-muted);');
+  expect(css).toContain('.subsystem-card .system-sample-feedback { min-block-size: 29px;');
   expect(css).not.toContain('font-size: 10px');
   expect(css).not.toContain('font-size: 13.5px');
+});
+
+test('production HTML build references no external network origins when built', async () => {
+  const htmlFile = Bun.file(new URL('../dist/index.html', import.meta.url));
+  if (!(await htmlFile.exists())) return;
+  const html = await htmlFile.text();
+  expect(html).not.toMatch(/\bhttps?:\/\//i);
 });

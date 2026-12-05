@@ -206,7 +206,7 @@ export function metricFeedback(data: MonitorData, metric: 'cpu' | 'memory') {
   else if (data.failure) status = data.failure.message;
   else if (latest?.issue) status = issueText[latest.issue.code];
   else if (metric === 'cpu' && latest?.status === 'initializing') status = 'Sampling CPU';
-  else if (data.awaitingFresh || !latest || !last || aged) status = 'Waiting for a fresh sample';
+  else if (data.awaitingFresh || !latest || !last || aged || stale) status = 'Waiting for a fresh sample';
 
   const unavailable = Boolean(data.failure || latest?.status === 'unavailable');
   const badgeLabel = stale ? 'Stale' : !data.active ? 'Paused'

@@ -40,7 +40,7 @@ The build manifest declares 52 application commands across Settings (3), Workspa
 
 - `get_capabilities({})`, `get_settings({})`, and `update_settings({ motionPreference?, dockerEnabled?, monitoringMode?, monitoringIntervalMs? })` manage settings-storage readiness and the persisted `motionPreference` (`system` | `reduced`) and `dockerEnabled` (`false` by default) settings alongside the monitoring mode and interval.
 - `register_project`, `list_projects`, `reverify_project`, `remove_project`, and `get_git_status` manage registered project roots and Landlock-confined Git status; `list_editor_apps`, `open_editor_once`, `open_editor_and_remember`, and `open_saved_editor` handle GIO folder launch. See [Workspace](modules/02-workspace.md#native-contract).
-- `get_system_snapshot({})` returns independently typed CPU, RAM, swap, load average, local storage capacity, whole-disk I/O, non-loopback network throughput and validated interface details, and hardware thermal readings with a UTC sample timestamp. GPU and read-only process readings are optional and carry their own UTC timestamps. `set_system_monitoring({ gpuSelected })` and `set_system_monitoring({ processesSelected })` control GPU and process observation independently. `set_system_monitoring({ active })` controls the opted-in local continuous session and `read_system_monitor` reads its bounded history. `signal_system_process({ processId, action })` sends single-process `SIGTERM` (`terminate`) or `SIGKILL` (`kill`) to a verified same-UID non-protected user-space process via `PidFd` after native GTK confirmation (Processes tab UI controls scheduled for S5.2). See [System Monitor](modules/04-system.md#native-contract).
+- `get_system_snapshot({})` returns independently typed CPU, RAM, swap, load average, local storage capacity, whole-disk I/O, non-loopback network throughput and validated interface details, and hardware thermal readings with a UTC sample timestamp. GPU and read-only process readings are optional and carry their own UTC timestamps. `set_system_monitoring({ gpuSelected })` and `set_system_monitoring({ processesSelected })` control GPU and process observation independently. `set_system_monitoring({ active })` controls the opted-in local continuous session and `read_system_monitor` reads its bounded history. `signal_system_process({ processId, action })` sends single-process `SIGTERM` (`terminate`) or `SIGKILL` (`kill`) to a verified same-UID non-protected user-space process via `PidFd` after native GTK confirmation, invoked from the **Processes** tab selection bar and context menu. See [System Monitor](modules/04-system.md#native-contract).
 - `list_listeners({})`, `get_listener_counts({})`, and `get_listener_processes({})` cover socket-table inventory and process attribution; `list_service_definitions`, `suggest_project_scripts`, `create_service_definition`, `update_service_definition`, `approve_service_definition`, `delete_service_definition`, `start_service`, `stop_service`, `force_stop_service`, `list_service_runs`, and `get_service_run_logs` manage owned service definitions, lifecycle, health, and bounded logs. See [Localhost & Services](modules/03-services.md#native-contract).
 - `list_containers({})`, `get_container_details({ containerId })`, `container_action({ containerId, action })`, and `get_container_logs({ containerId, sessionId?, afterSequence?, beforeSequence?, limit? })` manage opt-in local Docker socket inventory, label-only Compose grouping, secret-free inspection, natively confirmed container `start`/`stop`/`restart`, and bounded `1 MiB`/container cursor-polled logs. See [Container Manager](modules/05-containers.md#native-contract).
 - `get_os_info({})` reads local OS identity. `list_packages({})` samples the installed RPM, user Flatpak, and default system Flatpak inventories independently. `list_units({ scope })` reads runtime and unit file states from the selected systemd manager. `user_unit_action({ unitName, action })` confirms user service actions in GTK and observes their systemd job results. See [Linux Control Center](modules/06-linux.md#native-contract).
@@ -50,10 +50,14 @@ The build manifest declares 52 application commands across Settings (3), Workspa
 
 ```ts
 type MotionPreference = 'system' | 'reduced';
+type MonitoringMode = 'adaptive' | 'continuous';
+type MonitoringInterval = 1_000 | 2_000 | 5_000 | 10_000;
 
 type SettingsDto = {
   motionPreference: MotionPreference;
   dockerEnabled: boolean;
+  monitoringMode: MonitoringMode;
+  monitoringIntervalMs: MonitoringInterval;
   updatedAt: string | null;
 };
 

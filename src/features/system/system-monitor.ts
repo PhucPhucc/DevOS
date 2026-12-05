@@ -207,6 +207,7 @@ export class SystemMonitor {
         if (selected && demand.revision === revision) void this.poll.refresh();
       } catch (error) {
         if (selected && demand.revision === revision) {
+          demand.armed = false;
           const failure = normalizeIpcError(error, errorText).message;
           this.update((data) => ({ ...data, [kind]: { ...data[kind], failure } }));
         }

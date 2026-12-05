@@ -78,6 +78,34 @@ impl PidFd {
         Ok(pfd.revents & libc::POLLIN != 0)
     }
 
+    pub fn wait_exited(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut pfd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let timeout_ms = if remaining.is_zero() {
+                0
+            } else {
+                i32::try_from(remaining.as_millis().clamp(1, i32::MAX as u128)).unwrap_or(i32::MAX)
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for the caller-owned `pidfd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                return pfd.revents & libc::POLLIN != 0;
+            }
+            if rc == 0 {
+                return false;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
     pub fn send_signal(&self, signal: libc::c_int) -> io::Result<()> {
         self.send_signal_with_flags(signal, 0 as libc::c_uint)
     }

@@ -836,9 +836,10 @@ fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
     let project_dir = temporary.path().join("SignalGuardProj");
     std::fs::create_dir(&project_dir).unwrap();
     let svc_bin = temporary.path().join("guard-worker.sh");
+    let child_marker = temporary.path().join("child-pid.txt");
     std::fs::write(
         &svc_bin,
-        "#!/bin/sh\nprintf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30\n",
+        "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s' \"$child\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"\nprintf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\nwait \"$child\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&svc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -862,7 +863,10 @@ fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
                 project_id,
                 name: "GuardWorker".into(),
                 executable: svc_bin.to_str().unwrap().to_owned(),
-                args: vec![pid_marker.to_str().unwrap().to_owned()],
+                args: vec![
+                    pid_marker.to_str().unwrap().to_owned(),
+                    child_marker.to_str().unwrap().to_owned(),
+                ],
                 relative_cwd: String::new(),
                 health_url: None,
                 manifest_source: None,
@@ -890,10 +894,10 @@ fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
     let run_uuid = uuid::Uuid::parse_str(&run_id).unwrap();
 
     let marker_deadline = Instant::now() + Duration::from_secs(5);
-    while !pid_marker.exists() {
+    while !pid_marker.exists() || !child_marker.exists() {
         assert!(
             Instant::now() < marker_deadline,
-            "service leader never wrote PID marker"
+            "service leader never wrote PID markers"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -903,6 +907,12 @@ fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
         .parse::<u32>()
         .unwrap();
     let leader_starttime = read_proc_starttime(leader_pid);
+    let child_pid = std::fs::read_to_string(&child_marker)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let child_starttime = read_proc_starttime(child_pid);
 
     assert!(app.manage(supervisor));
     assert!(app.manage(Ok::<_, SettingsError>(repository)));
@@ -999,29 +1009,38 @@ fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
     let _ = shell.kill();
     let _ = shell.wait();
 
-    // 4. Active ServiceSupervisor run returns SERVICE_RUNNING naming service & project and stays alive.
-    for action in ["terminate", "kill"] {
-        let err = invoke(
-            &main,
-            "signal_system_process",
-            APP_ORIGIN,
-            json!({
-                "processId": format!("{leader_pid}:{leader_starttime}"),
-                "action": action
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(err["code"], "SERVICE_RUNNING");
-        let message = err["message"].as_str().unwrap();
-        assert!(
-            message.contains("GuardWorker"),
-            "missing service name: {message}"
-        );
-        assert!(
-            message.contains("SignalGuardProj"),
-            "missing project name: {message}"
-        );
+    // 4. Active ServiceSupervisor leader and child processes return SERVICE_RUNNING naming service & project and stay alive.
+    for (target_pid, target_starttime) in
+        [(leader_pid, leader_starttime), (child_pid, child_starttime)]
+    {
+        for action in ["terminate", "kill"] {
+            let err = invoke(
+                &main,
+                "signal_system_process",
+                APP_ORIGIN,
+                json!({
+                    "processId": format!("{target_pid}:{target_starttime}"),
+                    "action": action
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err["code"], "SERVICE_RUNNING");
+            let message = err["message"].as_str().unwrap();
+            assert!(
+                message.contains("GuardWorker"),
+                "missing service name: {message}"
+            );
+            assert!(
+                message.contains("SignalGuardProj"),
+                "missing project name: {message}"
+            );
+        }
     }
+
+    let (child_state, observed_child_starttime) =
+        read_proc_state_and_starttime(child_pid).expect("owned service child should remain alive");
+    assert_eq!(observed_child_starttime, child_starttime);
+    assert!(!matches!(child_state.as_str(), "Z" | "X"));
 
     let (proc_state, proc_starttime) = read_proc_state_and_starttime(leader_pid)
         .expect("owned service leader should remain alive");

@@ -128,7 +128,9 @@ function SystemSummary({ data }: { data: MonitorData }) {
       </header>
       <dl className="overview-system-metrics tabular">
         {metrics.map((metric) => {
-          const status = metric.stale ? 'Stale · ' + metric.status : metric.status;
+          const status = metric.stale
+            ? 'Stale · ' + (metric.status ?? 'Waiting for a fresh sample')
+            : metric.status ?? 'Current sample';
           return (
             <div key={metric.field}>
               <dt>{metric.title}</dt>

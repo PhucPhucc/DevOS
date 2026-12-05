@@ -41,7 +41,20 @@ const PERF_ONLY: [CapData; 2] = [
     },
 ];
 
+fn fds_open(fds: &[RawFd]) -> bool {
+    fds.iter()
+        // SAFETY: `fcntl(fd, F_GETFD)` queries descriptor openness without mutating state.
+        .all(|&fd| fd >= 0 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+}
+
+fn stdio_descriptors_open() -> bool {
+    fds_open(&[libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO])
+}
+
 fn main() -> ExitCode {
+    if !stdio_descriptors_open() {
+        return ExitCode::FAILURE;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -58,6 +71,12 @@ fn run() -> io::Result<()> {
             "requires a regular account and takes no arguments",
         ));
     }
+    // Claim and validate stdio pipes before `Probe::open()` can reuse closed descriptors.
+    let mut input = unsafe { File::from_raw_fd(libc::STDIN_FILENO) };
+    let mut output = unsafe { File::from_raw_fd(libc::STDOUT_FILENO) };
+    match_pipe(&input, false).map_err(|error| context("verify stdin pipe", error))?;
+    match_pipe(&output, true).map_err(|error| context("verify stdout pipe", error))?;
+
     set_prctl(libc::PR_SET_DUMPABLE, 0).map_err(|error| context("disable process dumps", error))?;
     let initial = capabilities().map_err(|error| context("inspect initial capabilities", error))?;
     if !perf_only(initial) {
@@ -93,11 +112,6 @@ fn run() -> io::Result<()> {
         .map_err(|issue| io::Error::other(format!("open Intel GPU counters: {issue:?}")))?;
     drop_capabilities().map_err(|error| context("drop and verify capabilities", error))?;
 
-    // These descriptors belong to this process and are no longer used by stdio.
-    let mut input = unsafe { File::from_raw_fd(libc::STDIN_FILENO) };
-    let mut output = unsafe { File::from_raw_fd(libc::STDOUT_FILENO) };
-    match_pipe(&input, false).map_err(|error| context("verify stdin pipe", error))?;
-    match_pipe(&output, true).map_err(|error| context("verify stdout pipe", error))?;
     write_response(&mut output, &READY).map_err(|error| context("write readiness frame", error))?;
     loop {
         if !request_sample(&mut input)? {
@@ -300,5 +314,21 @@ mod tests {
         assert!(!decode_request([].as_slice()).unwrap());
         assert!(decode_request([SAMPLE].as_slice()).unwrap());
         assert!(decode_request(b"run".as_slice()).is_err());
+    }
+
+    #[test]
+    fn closed_and_non_pipe_stdio_descriptors_are_rejected() {
+        let valid_file = tempfile::tempfile().unwrap();
+        let valid_fd = valid_file.as_raw_fd();
+        assert!(fds_open(&[valid_fd]));
+        drop(valid_file);
+        assert!(!fds_open(&[valid_fd]));
+        assert!(!fds_open(&[-1]));
+
+        let non_fifo = tempfile::tempfile().unwrap();
+        assert_eq!(
+            match_pipe(&non_fifo, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

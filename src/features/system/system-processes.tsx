@@ -465,9 +465,12 @@ function ProcessesPanelView({
   } | null>(null);
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const selectedBarRef = useRef<HTMLElement>(null);
+  const dismissButtonRef = useRef<HTMLButtonElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const shouldFocusMenuRef = useRef(false);
+  const hadBarFocusBeforeSignalRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -645,16 +648,17 @@ function ProcessesPanelView({
   const openContextMenuForRow = useCallback(
     (row: SystemProcess, clientX: number, clientY: number) => {
       const target = { id: row.id, pid: row.pid, name: row.name };
+      const barShift = selectedTarget === null ? 42 : 0;
       const { xBucket, yBucket } = computeContextMenuBuckets(
         clientX,
-        clientY,
+        clientY + barShift,
         panelRef.current?.getBoundingClientRect(),
       );
       selectTarget(target);
       shouldFocusMenuRef.current = true;
       setContextMenu({ target, xBucket, yBucket });
     },
-    [selectTarget],
+    [selectTarget, selectedTarget],
   );
 
   const handleSelectRow = (rowId: string) => {
@@ -664,12 +668,32 @@ function ProcessesPanelView({
     selectTarget({ id: match.id, pid: match.pid, name: match.name });
   };
 
+  useEffect(() => {
+    if (pendingSignal !== null || !hadBarFocusBeforeSignalRef.current) return;
+    hadBarFocusBeforeSignalRef.current = false;
+    const bar = selectedBarRef.current;
+    if (bar) {
+      const nextButton =
+        bar.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? dismissButtonRef.current;
+      if (nextButton) {
+        nextButton.focus();
+        return;
+      }
+    }
+    restoreFocusToTable();
+  }, [pendingSignal, restoreFocusToTable]);
+
   const handleSignalTarget = useCallback(
     async (target: SelectedProcessTarget, action: ProcessSignalAction, fromMenu = false) => {
       if (pendingSignal !== null) return;
       setContextMenu(null);
       if (fromMenu) {
         restoreFocusToTable();
+      } else if (
+        document.activeElement instanceof Node &&
+        selectedBarRef.current?.contains(document.activeElement)
+      ) {
+        hadBarFocusBeforeSignalRef.current = true;
       }
       setPendingSignal({ targetId: target.id, action });
       setActionNotice(null);
@@ -742,7 +766,10 @@ function ProcessesPanelView({
           }
           if (selectedTarget && !(event.target instanceof HTMLInputElement)) {
             event.preventDefault();
-            clearSelection();
+            const barHadFocus = Boolean(
+              event.target instanceof Node && selectedBarRef.current?.contains(event.target),
+            );
+            clearSelection(barHadFocus);
           }
         }
       }}
@@ -763,12 +790,16 @@ function ProcessesPanelView({
 
       {selectedTarget && selection.status !== 'none' && (
         <section
+          ref={selectedBarRef}
           className="processes-selected-bar"
           aria-label="Selected process"
           data-exited={selection.status === 'exited' || undefined}
           data-stale={stale || undefined}
         >
-          <p className="processes-selected-summary" role="status">
+          <p
+            className="processes-selected-summary"
+            role={selection.status === 'exited' ? 'status' : undefined}
+          >
             {selection.status === 'exited' ? (
               <>
                 <span className="processes-selected-badge">Exited</span>{' '}
@@ -842,9 +873,10 @@ function ProcessesPanelView({
               </button>
             )}
             <button
+              ref={selection.status === 'exited' ? dismissButtonRef : undefined}
               type="button"
               className="button secondary-button process-bar-button"
-              onClick={() => clearSelection()}
+              onClick={() => clearSelection(true)}
             >
               {selection.status === 'exited' ? 'Dismiss' : 'Clear'}
             </button>

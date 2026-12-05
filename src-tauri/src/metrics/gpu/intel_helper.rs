@@ -119,13 +119,15 @@ impl State {
     }
 
     pub(super) async fn stop(&mut self) {
-        if let Some(session) = &mut self.session {
+        if let Some(mut session) = self.session.take() {
             session.interrupted = true;
             drop(session.child.stdin.take());
             drop(session.child.stdout.take());
             let _ = session.child.start_kill();
-            if matches!(timeout(STOP_TIMEOUT, session.child.wait()).await, Ok(Ok(_))) {
-                self.session = None;
+            if !matches!(timeout(STOP_TIMEOUT, session.child.wait()).await, Ok(Ok(_))) {
+                tauri::async_runtime::spawn(async move {
+                    let _ = session.child.wait().await;
+                });
             }
         }
     }

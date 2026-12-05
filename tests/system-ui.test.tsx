@@ -3000,3 +3000,116 @@ test('executeProcessSignal handles outcomes, error normalization, and conditiona
   });
   expect(refreshCount).toBe(3);
 });
+
+test('continuous mode resets demand.armed and retries when selectProcesses or selectGpu fails', async () => {
+  const time = timer();
+  const client = new QueryClient();
+  const procAttempts: boolean[] = [];
+  const gpuAttempts: boolean[] = [];
+  let failProc = true;
+  let failGpu = true;
+
+  const monitor = new SystemMonitor(
+    client,
+    async () => {
+      throw new Error('Continuous mode should read from the native buffer.');
+    },
+    time,
+    {
+      configure: async () => {},
+      read: async () => [
+        {
+          sequence: 1,
+          snapshot: makeSnap(new Date(time.now()).toISOString(), cpu, memory),
+        },
+      ],
+      selectProcesses: async (selected) => {
+        procAttempts.push(selected);
+        if (selected && failProc) {
+          throw {
+            code: 'TIMEOUT',
+            message: 'Process demand update timed out.',
+            retryable: true,
+          };
+        }
+      },
+      selectGpu: async (selected) => {
+        gpuAttempts.push(selected);
+        if (selected && failGpu) {
+          throw {
+            code: 'UNAVAILABLE',
+            message: 'GPU monitor unavailable.',
+            retryable: true,
+          };
+        }
+      },
+    },
+  );
+  const data = () => client.getQueryData<MonitorData>(systemMonitorKey)!;
+
+  monitor.setPreferences('continuous', 1_000);
+  monitor.setAttention('focused');
+  monitor.setProcessesSelected(true);
+  monitor.setGpuSelected(true);
+  for (let tick = 0; tick < 6; tick++) await Promise.resolve();
+
+  expect(procAttempts).toEqual([true]);
+  expect(gpuAttempts).toEqual([true]);
+  expect(data().processes.failure).toBe('Process demand update timed out.');
+  expect(data().gpu.failure).toBe('GPU monitor unavailable.');
+
+  // Because demand.armed was reset on failure, toggling attention or retrying re-invokes select*(true).
+  failProc = false;
+  failGpu = false;
+  monitor.setAttention('hidden');
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(procAttempts).toEqual([true]);
+  expect(gpuAttempts).toEqual([true]);
+
+  monitor.setAttention('focused');
+  for (let tick = 0; tick < 6; tick++) await Promise.resolve();
+  expect(procAttempts).toEqual([true, true]);
+  expect(gpuAttempts).toEqual([true, true]);
+  expect(data().processes.failure).toBeNull();
+  expect(data().gpu.failure).toBeNull();
+
+  monitor.setProcessesSelected(false);
+  monitor.setGpuSelected(false);
+  monitor.setAttention('hidden');
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  client.clear();
+});
+
+test('Selected process summary uses role="status" only on exit and barShift flips near-bottom context menu', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const t1 = '2026-04-16T08:00:02.000Z';
+  const worker = makeProcess(712, 'bg-worker', { id: '712:100', cpuPercent: 1.5, memoryBytes: 12 * 1024 ** 2 });
+  const sibling = makeProcess(713, 'idle-sibling', { id: '713:100', cpuPercent: 0.0, memoryBytes: 8 * 1024 ** 2 });
+  const activeState = recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [worker, sibling]));
+  const exitedState = recordProcesses(activeState, makeProcessSnapshot(t1, [sibling]));
+  const target = { id: worker.id, pid: worker.pid, name: worker.name };
+
+  const activeMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: activeState }}
+      initialSelection={target}
+    />,
+  );
+  const activeSummary = activeMarkup.match(/<p[^>]*class="processes-selected-summary"[^>]*>/)?.[0] ?? '';
+  expect(activeSummary).toContain('class="processes-selected-summary"');
+  expect(activeSummary).not.toContain('role="status"');
+
+  const exitedMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t1), processes: exitedState }}
+      initialSelection={target}
+    />,
+  );
+  const exitedSummary = exitedMarkup.match(/<p[^>]*class="processes-selected-summary"[^>]*>/)?.[0] ?? '';
+  expect(exitedSummary).toContain('role="status"');
+
+  // Near the bottom of a 500px panel, adding the 42px selected-bar shift pushes clientY into upward bucket yBucket === 9.
+  const panelRect = { left: 0, top: 0, width: 800, height: 500 };
+  expect(computeContextMenuBuckets(240, 420, panelRect)).toEqual({ xBucket: 2, yBucket: 8 });
+  expect(computeContextMenuBuckets(240, 420 + 42, panelRect)).toEqual({ xBucket: 2, yBucket: 9 });
+});
