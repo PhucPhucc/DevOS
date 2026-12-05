@@ -2702,6 +2702,27 @@ impl ServiceSupervisor {
         }
     }
 
+    pub async fn find_owned_process(&self, pid: u32, starttime: u64) -> Option<(String, String)> {
+        let locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
+            let runs = self.inner.runs.lock().await;
+            runs.values()
+                .map(|entry| Arc::clone(&entry.record))
+                .collect()
+        };
+        for lock in locks {
+            let record = lock.lock().await;
+            if !record.state.is_active() {
+                continue;
+            }
+            let is_leader =
+                record.leader_pid == Some(pid) && record.leader_starttime == Some(starttime);
+            if is_leader || record.observed_group_pids.contains(&(pid, starttime)) {
+                return Some((record.service_name.clone(), record.project_name.clone()));
+            }
+        }
+        None
+    }
+
     async fn has_active_run_for_service(&self, service_id: &str) -> bool {
         let locks: Vec<Arc<AsyncMutex<RunRecord>>> = {
             let runs = self.inner.runs.lock().await;
@@ -3321,5 +3342,105 @@ fn acquire_profile_lock(app_data_dir: &Path) -> LockOutcome {
         Ok(()) => LockOutcome::Acquired(fd),
         Err(Errno::WOULDBLOCK) => LockOutcome::HeldByOther,
         Err(_) => LockOutcome::Failed,
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use std::{ffi::OsString, os::unix::fs::PermissionsExt};
+
+    use super::*;
+    use crate::repositories::{
+        services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+        settings::SettingsRepository,
+    };
+    use tauri::async_runtime::block_on;
+    use tempfile::tempdir;
+
+    #[test]
+    fn find_owned_process_matches_leader_and_observed_group_pids_only_while_active() {
+        block_on(async {
+            let tmp = tempdir().unwrap();
+            let app_data = tmp.path().join("app-data");
+            let project_dir = tmp.path().join("demo-proj");
+            std::fs::create_dir(&project_dir).unwrap();
+            let svc_bin = tmp.path().join("svc-exec");
+            std::fs::write(&svc_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&svc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let repo = SettingsRepository::open(&app_data).await.unwrap();
+            let (_, project) = repo.projects().register(project_dir).await.unwrap();
+            let project_id: Uuid =
+                serde_json::from_value(serde_json::to_value(project).unwrap()["id"].clone())
+                    .unwrap();
+            let exec_env = ExecutionEnv {
+                path_os: Some(OsString::from("/usr/bin:/bin")),
+                vars: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+            };
+            let ServiceMutationResult::Saved { definition, .. } = repo
+                .services()
+                .create_with_env_and_approval(
+                    ServiceDefinitionInput {
+                        project_id,
+                        name: "Web".into(),
+                        executable: svc_bin.to_str().unwrap().to_owned(),
+                        args: vec![],
+                        relative_cwd: String::new(),
+                        health_url: None,
+                        manifest_source: None,
+                        manifest_script_name: None,
+                        converted_from_script: None,
+                    },
+                    exec_env,
+                    async |_| Ok(true),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected Saved service definition");
+            };
+            let service_id = Uuid::parse_str(&definition.id).unwrap();
+
+            let sup = ServiceSupervisor::open_for_test(
+                &app_data,
+                repo.pool().clone(),
+                DEFAULT_STOP_GRACE_TIMEOUT,
+                Probe::Linux,
+            )
+            .await;
+
+            let dto = sup.insert_starting_run_for_test(service_id).await;
+            {
+                let runs = sup.inner.runs.lock().await;
+                let entry = runs.get(&dto.run_id).unwrap();
+                let mut record = entry.record.lock().await;
+                record.service_name = "Web".into();
+                record.project_name = "Demo".into();
+                record.leader_pid = Some(4200);
+                record.leader_starttime = Some(1001);
+                insert_observed_group_pid(&mut record.observed_group_pids, (4201, 1002));
+            }
+
+            assert_eq!(
+                sup.find_owned_process(4200, 1001).await,
+                Some(("Web".into(), "Demo".into()))
+            );
+            assert_eq!(
+                sup.find_owned_process(4201, 1002).await,
+                Some(("Web".into(), "Demo".into()))
+            );
+            // Mismatched starttime must not match recycled PIDs.
+            assert_eq!(sup.find_owned_process(4200, 9999).await, None);
+            assert_eq!(sup.find_owned_process(4299, 1001).await, None);
+
+            // Terminal run state no longer claims process ownership.
+            {
+                let runs = sup.inner.runs.lock().await;
+                let entry = runs.get(&dto.run_id).unwrap();
+                entry.record.lock().await.state = ServiceRunState::Exited;
+            }
+            assert_eq!(sup.find_owned_process(4200, 1001).await, None);
+            assert_eq!(sup.find_owned_process(4201, 1002).await, None);
+        });
     }
 }

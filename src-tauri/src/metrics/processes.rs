@@ -27,19 +27,19 @@ use super::{
 
 const MAX_PROC_DIR_ENTRIES: usize = 16_384;
 pub(super) const MAX_PROCESSES: usize = 4_096;
-const STAT_FILE_LIMIT: usize = 4_096;
-const COMM_BYTES: usize = 64;
+pub(super) const STAT_FILE_LIMIT: usize = 4_096;
+pub(super) const COMM_BYTES: usize = 64;
 const BUDGET_CHECK_STRIDE: usize = 64;
 pub(super) const PROCESS_SCAN_TIMEOUT: Duration = Duration::from_millis(250);
 
-const PROC_DIR_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const PROC_DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
-const PIN_PID_DIR_FLAGS: OFlags = OFlags::PATH
+pub(super) const PIN_PID_DIR_FLAGS: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
-const STAT_FILE_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const STAT_FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
 
@@ -93,9 +93,9 @@ impl ProcessesSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct ProcessKey {
-    pub(super) pid: u32,
-    pub(super) start_time_ticks: u64,
+pub(crate) struct ProcessKey {
+    pub(crate) pid: u32,
+    pub(crate) start_time_ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -369,7 +369,26 @@ pub(super) fn scan_proc_root(
     })
 }
 
-fn read_bounded(stat_fd: &rustix::fd::OwnedFd, buf: &mut [u8]) -> Result<Option<usize>, IssueCode> {
+pub(super) struct ParsedProcStat<'a> {
+    pub(super) raw_comm: &'a [u8],
+    pub(super) sanitized_name: String,
+    pub(super) state: char,
+    pub(super) ppid: u32,
+    pub(super) utime: u64,
+    pub(super) stime: u64,
+    pub(super) start_time_ticks: u64,
+    pub(super) vsize: u64,
+    pub(super) rss_pages: u64,
+}
+
+pub(super) fn is_kernel_thread(pid: u32, ppid: u32, vsize: u64) -> bool {
+    (pid == 2 || ppid == 2) && vsize == 0
+}
+
+pub(super) fn read_bounded(
+    stat_fd: &rustix::fd::OwnedFd,
+    buf: &mut [u8],
+) -> Result<Option<usize>, IssueCode> {
     let mut total = 0;
     while total < buf.len() {
         match fd_read(stat_fd, &mut buf[total..]) {
@@ -384,11 +403,10 @@ fn read_bounded(stat_fd: &rustix::fd::OwnedFd, buf: &mut [u8]) -> Result<Option<
     Ok(Some(total))
 }
 
-fn parse_proc_stat_sample(
+pub(super) fn parse_proc_stat(
     expected_pid: u32,
     bytes: &[u8],
-    page_size: u64,
-) -> Result<Option<RawProcessSample>, IssueCode> {
+) -> Result<ParsedProcStat<'_>, IssueCode> {
     let lparen = bytes
         .iter()
         .position(|&b| b == b'(')
@@ -405,17 +423,18 @@ fn parse_proc_stat_sample(
     if raw_comm.is_empty() || raw_comm.len() > COMM_BYTES {
         return Err(IssueCode::MalformedData);
     }
-    let name = sanitize_label(&String::from_utf8_lossy(raw_comm));
-    if name.is_empty() {
+    let sanitized_name = sanitize_label(&String::from_utf8_lossy(raw_comm));
+    if sanitized_name.is_empty() {
         return Err(IssueCode::MalformedData);
     }
 
     let after = std::str::from_utf8(&bytes[rparen + 2..]).map_err(|_| IssueCode::MalformedData)?;
     let mut fields = after.split_ascii_whitespace();
-    let state = fields.next().ok_or(IssueCode::MalformedData)?;
-    if state.len() != 1 || !state.as_bytes()[0].is_ascii_graphic() {
+    let state_token = fields.next().ok_or(IssueCode::MalformedData)?;
+    if state_token.len() != 1 || !state_token.as_bytes()[0].is_ascii_graphic() {
         return Err(IssueCode::MalformedData);
     }
+    let state = state_token.as_bytes()[0] as char;
     let ppid = parse_u32_pid(fields.next())?;
     for _ in 0..9 {
         fields.next().ok_or(IssueCode::MalformedData)?;
@@ -429,13 +448,37 @@ fn parse_proc_stat_sample(
     let vsize = parse_u64(fields.next())?;
     let rss_pages = parse_u64(fields.next())?;
 
+    Ok(ParsedProcStat {
+        raw_comm,
+        sanitized_name,
+        state,
+        ppid,
+        utime,
+        stime,
+        start_time_ticks,
+        vsize,
+        rss_pages,
+    })
+}
+
+fn parse_proc_stat_sample(
+    expected_pid: u32,
+    bytes: &[u8],
+    page_size: u64,
+) -> Result<Option<RawProcessSample>, IssueCode> {
+    let stat = parse_proc_stat(expected_pid, bytes)?;
+
     // Exclude Linux kernel threads so 0-byte kernel workers do not clutter the list.
-    if (expected_pid == 2 || ppid == 2) && vsize == 0 {
+    if is_kernel_thread(expected_pid, stat.ppid, stat.vsize) {
         return Ok(None);
     }
 
-    let cpu_ticks = utime.checked_add(stime).ok_or(IssueCode::MalformedData)?;
-    let memory_bytes = rss_pages
+    let cpu_ticks = stat
+        .utime
+        .checked_add(stat.stime)
+        .ok_or(IssueCode::MalformedData)?;
+    let memory_bytes = stat
+        .rss_pages
         .checked_mul(page_size)
         .filter(|&bytes| bytes <= MAX_SAFE_INTEGER)
         .ok_or(IssueCode::MalformedData)?;
@@ -443,15 +486,15 @@ fn parse_proc_stat_sample(
     Ok(Some(RawProcessSample {
         key: ProcessKey {
             pid: expected_pid,
-            start_time_ticks,
+            start_time_ticks: stat.start_time_ticks,
         },
-        name,
+        name: stat.sanitized_name,
         cpu_ticks,
         memory_bytes,
     }))
 }
 
-fn parse_canonical_pid(bytes: &[u8]) -> Option<u32> {
+pub(super) fn parse_canonical_pid(bytes: &[u8]) -> Option<u32> {
     let (&first, rest) = bytes.split_first()?;
     if !matches!(first, b'1'..=b'9') || !rest.iter().all(u8::is_ascii_digit) {
         return None;
@@ -468,7 +511,7 @@ fn parse_u32_pid(raw: Option<&str>) -> Result<u32, IssueCode> {
         .ok_or(IssueCode::MalformedData)
 }
 
-fn format_pid_cstr(pid: u32, buf: &mut [u8; 16]) -> &CStr {
+pub(super) fn format_pid_cstr(pid: u32, buf: &mut [u8; 16]) -> &CStr {
     let mut tmp = [0u8; 12];
     let mut n = pid;
     let mut idx = tmp.len();

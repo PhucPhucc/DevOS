@@ -1,7 +1,10 @@
 use devos::{
     commands,
-    repositories::settings::{SettingsError, SettingsRepository},
-    services::ServiceSupervisor,
+    repositories::{
+        services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+        settings::{SettingsError, SettingsRepository},
+    },
+    services::{ServiceRunState, ServiceSupervisor},
     webview,
 };
 use serde_json::{Value, json};
@@ -265,6 +268,10 @@ fn scoped_manifest_blocks_other_webviews_and_remote_origins() {
         ("set_system_monitoring", json!({"gpuSelected": true})),
         ("set_system_monitoring", json!({"processesSelected": true})),
         ("read_system_monitor", json!({"refresh": false})),
+        (
+            "signal_system_process",
+            json!({"processId": "2:1", "action": "terminate"}),
+        ),
         ("list_listeners", json!({})),
         ("get_listener_counts", json!({})),
         ("get_listener_processes", json!({})),
@@ -789,6 +796,274 @@ fn process_monitoring_ipc_enforces_strict_schema_and_continuous_deselection() {
         .unwrap(),
         Value::Null
     );
+}
+
+fn read_proc_starttime(pid: u32) -> u64 {
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+    let rparen = raw.windows(2).rposition(|w| w == b") ").unwrap();
+    let after = std::str::from_utf8(&raw[rparen + 2..]).unwrap();
+    after
+        .split_ascii_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+}
+
+fn read_proc_state_and_starttime(pid: u32) -> Option<(String, u64)> {
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.windows(2).rposition(|w| w == b") ")?;
+    let after = std::str::from_utf8(&raw[rparen + 2..]).ok()?;
+    let mut fields = after.split_ascii_whitespace();
+    let state = fields.next()?.to_owned();
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
+#[test]
+fn signal_system_process_ipc_validates_payloads_guards_and_owned_services() {
+    use std::{
+        ffi::OsString,
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let app_data = temporary.path().join("app-data");
+    let project_dir = temporary.path().join("SignalGuardProj");
+    std::fs::create_dir(&project_dir).unwrap();
+    let svc_bin = temporary.path().join("guard-worker.sh");
+    std::fs::write(
+        &svc_bin,
+        "#!/bin/sh\nprintf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&svc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let (_, project) = block_on(repository.projects().register(project_dir)).unwrap();
+    let project_id: uuid::Uuid =
+        serde_json::from_value(serde_json::to_value(project).unwrap()["id"].clone()).unwrap();
+
+    let exec_env = ExecutionEnv {
+        path_os: Some(OsString::from("/usr/bin:/bin")),
+        vars: vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), OsString::from("/tmp")),
+        ],
+    };
+    let pid_marker = temporary.path().join("leader-pid.txt");
+    let ServiceMutationResult::Saved { definition, .. } =
+        block_on(repository.services().create_with_env_and_approval(
+            ServiceDefinitionInput {
+                project_id,
+                name: "GuardWorker".into(),
+                executable: svc_bin.to_str().unwrap().to_owned(),
+                args: vec![pid_marker.to_str().unwrap().to_owned()],
+                relative_cwd: String::new(),
+                health_url: None,
+                manifest_source: None,
+                manifest_script_name: None,
+                converted_from_script: None,
+            },
+            exec_env.clone(),
+            async |_| Ok(true),
+        ))
+        .unwrap()
+    else {
+        panic!("expected Saved service definition");
+    };
+    let service_id = uuid::Uuid::parse_str(&definition.id).unwrap();
+
+    let supervisor = block_on(ServiceSupervisor::open_with_shim_executable(
+        &app_data,
+        repository.pool().clone(),
+        std::path::PathBuf::from(env!("CARGO_BIN_EXE_devos")),
+    ));
+    assert!(supervisor.is_available());
+    let run = block_on(supervisor.start_service_with_env(service_id, exec_env)).unwrap();
+    assert_eq!(run.state, ServiceRunState::Running);
+    let run_id = run.run_id.clone();
+    let run_uuid = uuid::Uuid::parse_str(&run_id).unwrap();
+
+    let marker_deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_marker.exists() {
+        assert!(
+            Instant::now() < marker_deadline,
+            "service leader never wrote PID marker"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let leader_pid = std::fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let leader_starttime = read_proc_starttime(leader_pid);
+
+    assert!(app.manage(supervisor));
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+    let main = app.get_webview_window("main").unwrap();
+
+    // 1. Malformed or extra-field payloads are rejected with INVALID_INPUT.
+    for body in [
+        json!({}),
+        json!({"processId": "2:1"}),
+        json!({"action": "terminate"}),
+        json!({"processId": "2:1", "action": "stop"}),
+        json!({"processId": "2:1", "action": "terminate", "extra": true}),
+        json!({"processId": "02:1", "action": "terminate"}),
+        json!({"processId": "2:01", "action": "terminate"}),
+        json!({"processId": "2:0", "action": "terminate"}),
+        json!({"processId": "1:0", "action": "terminate"}),
+        json!({"processId": "not-a-pid", "action": "terminate"}),
+        json!(null),
+        json!([]),
+    ] {
+        assert_eq!(
+            invoke(&main, "signal_system_process", APP_ORIGIN, body.clone()).unwrap_err()["code"],
+            "INVALID_INPUT",
+            "expected INVALID_INPUT for {body}"
+        );
+    }
+
+    // 2. PID 1 and current process (self) are rejected with PERMISSION_DENIED.
+    let self_pid = std::process::id();
+    let self_starttime = read_proc_starttime(self_pid);
+    for id in ["1:1".to_owned(), format!("{self_pid}:{self_starttime}")] {
+        for action in ["terminate", "kill"] {
+            assert_eq!(
+                invoke(
+                    &main,
+                    "signal_system_process",
+                    APP_ORIGIN,
+                    json!({"processId": id, "action": action}),
+                )
+                .unwrap_err()["code"],
+                "PERMISSION_DENIED"
+            );
+        }
+    }
+
+    // 3. Exited process and mismatched starttime report alreadyExited without opening GTK dialogs.
+    let mut exited = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 0")
+        .spawn()
+        .unwrap();
+    let exited_pid = exited.id();
+    let _ = exited.wait().unwrap();
+    assert_eq!(
+        invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({"processId": format!("{exited_pid}:1"), "action": "terminate"}),
+        )
+        .unwrap(),
+        json!({"outcome": "alreadyExited"})
+    );
+
+    let mut shell = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"sleep 30 & child=$!; printf "%s\n" "$child"; wait "$child""#)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(shell.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let live_pid = line.trim().parse::<u32>().unwrap();
+    let live_starttime = read_proc_starttime(live_pid);
+    assert_eq!(
+        invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({
+                "processId": format!("{live_pid}:{}", live_starttime + 1),
+                "action": "kill"
+            }),
+        )
+        .unwrap(),
+        json!({"outcome": "alreadyExited"})
+    );
+    devos::services::pidfd::PidFd::open(live_pid)
+        .unwrap()
+        .send_signal(libc::SIGKILL)
+        .unwrap();
+    let _ = shell.kill();
+    let _ = shell.wait();
+
+    // 4. Active ServiceSupervisor run returns SERVICE_RUNNING naming service & project and stays alive.
+    for action in ["terminate", "kill"] {
+        let err = invoke(
+            &main,
+            "signal_system_process",
+            APP_ORIGIN,
+            json!({
+                "processId": format!("{leader_pid}:{leader_starttime}"),
+                "action": action
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["code"], "SERVICE_RUNNING");
+        let message = err["message"].as_str().unwrap();
+        assert!(
+            message.contains("GuardWorker"),
+            "missing service name: {message}"
+        );
+        assert!(
+            message.contains("SignalGuardProj"),
+            "missing project name: {message}"
+        );
+    }
+
+    let (proc_state, proc_starttime) = read_proc_state_and_starttime(leader_pid)
+        .expect("owned service leader should remain alive");
+    assert_eq!(proc_starttime, leader_starttime);
+    assert!(!matches!(proc_state.as_str(), "Z" | "X"));
+
+    let runs_after = invoke(&main, "list_service_runs", APP_ORIGIN, json!({})).unwrap();
+    let active_run = runs_after["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["runId"] == run_id)
+        .expect("owned service run should remain listed");
+    assert_eq!(active_run["state"], "running");
+
+    // Cleanly stop the service run before finishing and wait for terminal state.
+    let _ = invoke(
+        &main,
+        "stop_service",
+        APP_ORIGIN,
+        json!({"runId": run_uuid}),
+    )
+    .unwrap();
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let runs = invoke(&main, "list_service_runs", APP_ORIGIN, json!({})).unwrap();
+        let still_active = runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["runId"] == run_id)
+            .is_some_and(|entry| {
+                matches!(
+                    entry["state"].as_str(),
+                    Some("starting" | "running" | "stopping")
+                )
+            });
+        if !still_active || Instant::now() >= stop_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

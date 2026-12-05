@@ -8,6 +8,7 @@ Tauri capability files must be reviewed per window; expose only necessary core/p
 | Start owned service (Phase 3) | Explicitly approved executable, shell-free arguments, and verified working directory |
 | Run automation (Phase 6) | Owning instance and native confirmation of the exact ordered targets. Owned-service starts reuse the reviewed approval and launch verification. Systemd actions remain User-scope and reject observed reloads. |
 | Stop owned service | Live run ID and verified ownership; confirmation when disruptive |
+| End or kill a same-UID process | Scoped `signal_system_process` command; same effective UID, `PidFd` + `(pid, starttime)` identity revalidation, self/subprocess/ancestor/session/compositor and Owned Service guards, and native GTK confirmation before single-process `SIGTERM`/`SIGKILL` |
 | Docker list | User-enabled integration, existing socket permissions |
 | Docker start/stop | Target-specific confirmation; no permission escalation |
 | Read OS and installed packages | Unprivileged local reads using fixed queries |

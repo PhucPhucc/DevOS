@@ -84,7 +84,13 @@ import {
   type Settings,
   type SettingsCapability,
 } from '../src/ipc/settings';
-import { getSystemSnapshot, setSystemProcessesSelection, type SystemSnapshot } from '../src/ipc/system';
+import {
+  getSystemSnapshot,
+  setSystemProcessesSelection,
+  signalSystemProcess,
+  type ProcessSignalResult,
+  type SystemSnapshot,
+} from '../src/ipc/system';
 import {
   getGitStatus,
   listEditorApps,
@@ -389,6 +395,95 @@ test('getSystemSnapshot preserves expanded Phase 3e host telemetry wire fields a
     else Reflect.deleteProperty(globalThis, 'window');
     if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
     else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('signalSystemProcess sends expected payloads, handles outcomes, and normalizes typed IPC errors', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const calls: { cmd: string; payload: unknown }[] = [];
+
+  try {
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      if (cmd !== 'signal_system_process') {
+        throw new Error(`Unexpected command: ${cmd}`);
+      }
+      const request = payload as { processId?: string; action?: string };
+      if (request.processId === '4200:1000' && request.action === 'terminate') {
+        return { outcome: 'sent' } satisfies ProcessSignalResult;
+      }
+      if (request.processId === '4200:1000' && request.action === 'kill') {
+        return { outcome: 'cancelled' } satisfies ProcessSignalResult;
+      }
+      if (request.processId === '4201:2000' && request.action === 'terminate') {
+        return { outcome: 'alreadyExited' } satisfies ProcessSignalResult;
+      }
+      throw new Error('Unexpected signalSystemProcess payload');
+    });
+
+    expect(await signalSystemProcess('4200:1000', 'terminate')).toEqual({ outcome: 'sent' });
+    expect(await signalSystemProcess('4200:1000', 'kill')).toEqual({ outcome: 'cancelled' });
+    expect(await signalSystemProcess('4201:2000', 'terminate')).toEqual({ outcome: 'alreadyExited' });
+    expect(calls).toEqual([
+      { cmd: 'signal_system_process', payload: { processId: '4200:1000', action: 'terminate' } },
+      { cmd: 'signal_system_process', payload: { processId: '4200:1000', action: 'kill' } },
+      { cmd: 'signal_system_process', payload: { processId: '4201:2000', action: 'terminate' } },
+    ]);
+
+    mockIPC((cmd, payload) => {
+      if (cmd !== 'signal_system_process') {
+        return Promise.reject('unexpected command');
+      }
+      const request = payload as { processId?: string; action?: string };
+      if (request.processId === '1:1') {
+        return Promise.reject({
+          code: 'PERMISSION_DENIED',
+          message: 'PID 1 (init/systemd) cannot be signaled.',
+          retryable: false,
+        });
+      }
+      if (request.processId === '4202:3000') {
+        return Promise.reject({
+          code: 'SERVICE_RUNNING',
+          message: 'Process belongs to owned service "api" in project "web". Stop it from Services.',
+          retryable: false,
+        });
+      }
+      if (request.processId === 'bad-id') {
+        return Promise.reject({
+          code: 'INVALID_INPUT',
+          message: 'Select a valid running process identity.',
+          retryable: false,
+        });
+      }
+      return Promise.reject('raw /proc/4200/stat error');
+    });
+
+    await expect(signalSystemProcess('1:1', 'terminate')).rejects.toEqual({
+      code: 'PERMISSION_DENIED',
+      message: 'PID 1 (init/systemd) cannot be signaled.',
+      retryable: false,
+    });
+    await expect(signalSystemProcess('4202:3000', 'kill')).rejects.toEqual({
+      code: 'SERVICE_RUNNING',
+      message: 'Process belongs to owned service "api" in project "web". Stop it from Services.',
+      retryable: false,
+    });
+    await expect(signalSystemProcess('bad-id', 'terminate')).rejects.toEqual({
+      code: 'INVALID_INPUT',
+      message: 'Select a valid running process identity.',
+      retryable: false,
+    });
+    await expect(signalSystemProcess('4203:4000', 'kill')).rejects.toEqual({
+      code: 'INTERNAL',
+      message: 'DevOS could not signal the selected process.',
+      retryable: false,
+    });
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });
 

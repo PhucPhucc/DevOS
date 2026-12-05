@@ -1,4 +1,5 @@
 mod gpu;
+mod process_signal;
 mod processes;
 mod procfs;
 pub(crate) mod session;
@@ -6,6 +7,11 @@ mod storage;
 mod sysfs;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use self::process_signal::{
+    PrepareOutcome, PreparedProcessSignal, ProcessSignalAction, ProcessSignalError,
+    ProcessSignalOutcome, ProcessSignalResult, parse_process_identity,
+};
 
 use std::{
     collections::BTreeMap,
@@ -20,7 +26,7 @@ use futures_lite::future::zip;
 use serde::Serialize;
 use tauri::async_runtime::{self, Mutex};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use self::{
     procfs::{CpuCounters, LoadAverageSample, MAX_SAFE_INTEGER, Procfs, ProcfsSample, SwapBytes},
@@ -209,6 +215,7 @@ pub(crate) struct Metrics {
     state: Arc<Mutex<SamplingState>>,
     storage_gate: Arc<Semaphore>,
     thermals_gate: Arc<Semaphore>,
+    process_action_gate: Arc<Semaphore>,
     gpu: Arc<gpu::GpuSampler>,
     processes: Arc<processes::ProcessSampler>,
     hidden: Arc<AtomicBool>,
@@ -222,6 +229,7 @@ impl Default for Metrics {
             state: Arc::new(Mutex::new(SamplingState::default())),
             storage_gate: Arc::new(Semaphore::new(1)),
             thermals_gate: Arc::new(Semaphore::new(1)),
+            process_action_gate: Arc::new(Semaphore::new(1)),
             gpu: Arc::new(gpu::GpuSampler::default()),
             processes: Arc::new(processes::ProcessSampler::default()),
             hidden: Arc::new(AtomicBool::new(false)),
@@ -281,6 +289,12 @@ impl Metrics {
 
     pub(crate) fn select_processes(&self, selected: bool) {
         self.processes.select(selected);
+    }
+
+    pub(crate) fn try_acquire_process_action(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.process_action_gate)
+            .try_acquire_owned()
+            .ok()
     }
 
     pub(crate) async fn snapshot(&self) -> Result<SystemSnapshot, SampleError> {

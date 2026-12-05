@@ -26,6 +26,7 @@ const MAX_STAT_BYTES: u64 = 4_096;
 const MAX_PROC_PIDS: usize = 65_536;
 pub const MAX_OBSERVED_GROUP_PIDS: usize = 4_096;
 
+#[derive(Debug)]
 pub struct PidFd(OwnedFd);
 
 impl PidFd {
@@ -77,16 +78,25 @@ impl PidFd {
         Ok(pfd.revents & libc::POLLIN != 0)
     }
 
+    pub fn send_signal(&self, signal: libc::c_int) -> io::Result<()> {
+        self.send_signal_with_flags(signal, 0 as libc::c_uint)
+    }
+
     pub fn send_signal_process_group(&self, signal: libc::c_int) -> io::Result<()> {
-        // SAFETY: `self.0` is an open pidfd and `PIDFD_SIGNAL_PROCESS_GROUP` targets the leader's
-        // pinned process group even if the leader itself has already exited and been reaped.
+        self.send_signal_with_flags(signal, PIDFD_SIGNAL_PROCESS_GROUP)
+    }
+
+    fn send_signal_with_flags(&self, signal: libc::c_int, flags: libc::c_uint) -> io::Result<()> {
+        // SAFETY: `self.0` is an open pidfd; `flags = 0` signals that single process,
+        // whereas `PIDFD_SIGNAL_PROCESS_GROUP` targets its pinned process group even if
+        // the leader itself has already exited and been reaped.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 self.0.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
-                PIDFD_SIGNAL_PROCESS_GROUP,
+                flags,
             )
         };
         if rc < 0 {

@@ -131,6 +131,14 @@ export type SystemProcess = {
   memoryBytes: number;
 };
 
+export type ProcessSignalAction = 'terminate' | 'kill';
+
+export type ProcessSignalOutcome = 'sent' | 'cancelled' | 'alreadyExited';
+
+export type ProcessSignalResult = {
+  outcome: ProcessSignalOutcome;
+};
+
 export type ProcessesSnapshot = {
   sampledAt: string;
   status: 'ready' | 'unavailable';
@@ -153,15 +161,31 @@ export type SystemSnapshot = {
   processes?: ProcessesSnapshot;
 };
 
+type SystemCommands = {
+  get_system_snapshot: { args: Record<string, never>; result: SystemSnapshot };
+  signal_system_process: {
+    args: { processId: string; action: ProcessSignalAction };
+    result: ProcessSignalResult;
+  };
+};
+
+async function invokeSystem<T extends keyof SystemCommands>(
+  command: T,
+  args: SystemCommands[T]['args'],
+  fallback: string,
+): Promise<SystemCommands[T]['result']> {
+  try {
+    return await invoke<SystemCommands[T]['result']>(command, args);
+  } catch (error) {
+    throw normalizeIpcError(error, fallback);
+  }
+}
+
 export async function getSystemSnapshot(): Promise<SystemSnapshot> {
   if (document.visibilityState !== 'visible') {
     throw { code: 'UNAVAILABLE', message: 'System monitoring paused.', retryable: true } satisfies IpcError;
   }
-  try {
-    return await invoke<SystemSnapshot>('get_system_snapshot', {});
-  } catch (error) {
-    throw normalizeIpcError(error, 'DevOS could not complete the system sample.');
-  }
+  return invokeSystem('get_system_snapshot', {}, 'DevOS could not complete the system sample.');
 }
 
 export type MonitorSample = { sequence: number; snapshot: SystemSnapshot | null };
@@ -183,4 +207,15 @@ export async function readSystemMonitor(refresh: boolean, afterSequence: number 
     throw { code: 'UNAVAILABLE', message: 'System monitoring display paused.', retryable: true } satisfies IpcError;
   }
   return invoke<MonitorSample[]>('read_system_monitor', { refresh, afterSequence });
+}
+
+export function signalSystemProcess(
+  processId: string,
+  action: ProcessSignalAction,
+): Promise<ProcessSignalResult> {
+  return invokeSystem(
+    'signal_system_process',
+    { processId, action },
+    'DevOS could not signal the selected process.',
+  );
 }

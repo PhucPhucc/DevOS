@@ -49,6 +49,7 @@ test('the selected capability grants only the declared commands to the main webv
     'allow-get-system-snapshot',
     'allow-set-system-monitoring',
     'allow-read-system-monitor',
+    'allow-signal-system-process',
     'allow-watch-window-visibility',
     'allow-list-listeners',
     'allow-get-listener-counts',

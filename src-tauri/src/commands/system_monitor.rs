@@ -1,17 +1,27 @@
 use std::{sync::Arc, time::Duration};
 
+use gtk::{ButtonsType, MessageDialog, MessageType, ResponseType, prelude::*};
 use serde::Deserialize;
-use tauri::{Manager, Runtime, Webview, ipc::Request};
+use tauri::{
+    Manager, Runtime, State, Webview,
+    async_runtime::{channel, spawn_blocking},
+    ipc::Request,
+};
 
 use crate::{
     metrics::{
-        Metrics,
+        Metrics, PrepareOutcome, PreparedProcessSignal, ProcessSignalAction, ProcessSignalError,
+        ProcessSignalOutcome, ProcessSignalResult, parse_process_identity,
         session::{MonitorSample, SystemMonitorSession},
     },
-    repositories::settings::MonitoringMode,
+    repositories::{services::validation::display_text, settings::MonitoringMode},
+    services::ServiceSupervisor,
 };
 
-use super::{ErrorCode, IpcError, operation_error, startup_error, storage_state, validate_request};
+use super::{
+    ErrorCode, IpcError, operation_error, startup_error, storage_state, validate_request,
+    workspace::ProjectDialogs,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +54,13 @@ enum MonitoringRequest {
 struct ReadRequest {
     refresh: bool,
     after_sequence: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SignalProcessRequest {
+    process_id: String,
+    action: ProcessSignalAction,
 }
 
 #[tauri::command]
@@ -128,6 +145,162 @@ pub(super) async fn read_system_monitor<R: Runtime>(
         .read(refresh, after_sequence)
         .await
         .ok_or_else(paused)
+}
+
+#[tauri::command]
+pub(super) async fn signal_system_process<R: Runtime>(
+    webview: Webview<R>,
+    request: Request<'_>,
+    dialogs: State<'_, ProjectDialogs>,
+) -> Result<ProcessSignalResult, IpcError> {
+    let input: SignalProcessRequest = validate_request(
+        &webview,
+        request,
+        "This window cannot control system processes.",
+        "The process signal request is invalid.",
+    )?;
+    if !matches!(webview.window().is_visible(), Ok(true)) {
+        return Err(signal_window_error());
+    }
+    let metrics = webview
+        .try_state::<Metrics>()
+        .ok_or_else(signal_window_error)?;
+    let _action = metrics
+        .try_acquire_process_action()
+        .ok_or_else(|| signal_error(ProcessSignalError::ActionInProgress))?;
+    let dialog = dialogs.try_lock_modal().map_err(|_| {
+        IpcError::new(
+            ErrorCode::Unavailable,
+            "Wait for the current dialog to finish.",
+            true,
+        )
+    })?;
+    let key = parse_process_identity(&input.process_id).map_err(signal_error)?;
+    let owned_service = match webview.try_state::<ServiceSupervisor>() {
+        Some(supervisor) => {
+            supervisor
+                .find_owned_process(key.pid, key.start_time_ticks)
+                .await
+        }
+        None => None,
+    };
+    let action = input.action;
+    let prepared =
+        spawn_blocking(move || PreparedProcessSignal::prepare(key, action, owned_service))
+            .await
+            .map_err(|_| {
+                signal_error(ProcessSignalError::ReadFailed(
+                    "DevOS could not inspect the target process.",
+                ))
+            })?
+            .map_err(signal_error)?;
+    let prepared = match prepared {
+        PrepareOutcome::AlreadyExited => {
+            return Ok(ProcessSignalResult {
+                outcome: ProcessSignalOutcome::AlreadyExited,
+            });
+        }
+        PrepareOutcome::Ready(prepared) => prepared,
+    };
+
+    let (title, primary, secondary, confirm_label, is_destructive) = prepared.confirmation();
+    let message_type = if is_destructive {
+        MessageType::Warning
+    } else {
+        MessageType::Question
+    };
+    let (sender, mut receiver) = channel(1);
+    let window = webview.window();
+    webview
+        .run_on_main_thread(move || {
+            let result = window
+                .gtk_window()
+                .map_err(|_| signal_window_error())
+                .map(|parent| {
+                    let dialog = MessageDialog::builder()
+                        .transient_for(&parent)
+                        .modal(true)
+                        .message_type(message_type)
+                        .buttons(ButtonsType::None)
+                        .use_markup(false)
+                        .title(title)
+                        .text(primary)
+                        .secondary_text(secondary)
+                        .build();
+                    dialog.set_secondary_use_markup(false);
+                    dialog.add_button("Cancel", ResponseType::Cancel);
+                    dialog.add_button(confirm_label, ResponseType::Accept);
+                    dialog.set_default_response(ResponseType::Cancel);
+                    let confirmed = dialog.run() == ResponseType::Accept;
+                    dialog.close();
+                    confirmed
+                });
+            let _ = sender.try_send(result);
+        })
+        .map_err(|_| signal_window_error())?;
+    let confirmed = receiver.recv().await.ok_or_else(signal_window_error)??;
+    drop(dialog);
+    if !confirmed {
+        return Ok(ProcessSignalResult {
+            outcome: ProcessSignalOutcome::Cancelled,
+        });
+    }
+
+    let outcome = spawn_blocking(move || prepared.execute())
+        .await
+        .map_err(|_| {
+            signal_error(ProcessSignalError::ReadFailed(
+                "DevOS could not complete the process action.",
+            ))
+        })?
+        .map_err(signal_error)?;
+    Ok(ProcessSignalResult { outcome })
+}
+
+fn signal_window_error() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "The native Linux window is unavailable.",
+        true,
+    )
+}
+
+fn signal_error(error: ProcessSignalError) -> IpcError {
+    match error {
+        ProcessSignalError::InvalidProcessId => IpcError::new(
+            ErrorCode::InvalidInput,
+            "Select a valid running process.",
+            false,
+        ),
+        ProcessSignalError::ForeignOwner => IpcError::new(
+            ErrorCode::PermissionDenied,
+            "Only processes owned by your user account can be signaled.",
+            false,
+        ),
+        ProcessSignalError::ProtectedProcess(reason) => {
+            IpcError::new(ErrorCode::PermissionDenied, reason, false)
+        }
+        ProcessSignalError::ManagedByServices {
+            service_name,
+            project_name,
+        } => IpcError::owned(
+            ErrorCode::ServiceRunning,
+            format!(
+                "Process belongs to managed service \"{}\" in project \"{}\". Stop it from Services instead.",
+                display_text(&service_name),
+                display_text(&project_name),
+            ),
+            false,
+        ),
+        ProcessSignalError::ActionInProgress => IpcError::new(
+            ErrorCode::Unavailable,
+            "A process action is already in progress.",
+            true,
+        ),
+        ProcessSignalError::ReadFailed(reason) => {
+            IpcError::new(ErrorCode::Unavailable, reason, false)
+        }
+    }
 }
 
 fn paused() -> IpcError {

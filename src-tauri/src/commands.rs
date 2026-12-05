@@ -196,6 +196,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             get_system_snapshot,
             system_monitor::set_system_monitoring,
             system_monitor::read_system_monitor,
+            system_monitor::signal_system_process,
             watch_window_visibility,
             listeners::list_listeners,
             listeners::get_listener_counts,

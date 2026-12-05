@@ -16,6 +16,7 @@ fn main() {
         "get_system_snapshot",
         "set_system_monitoring",
         "read_system_monitor",
+        "signal_system_process",
         "watch_window_visibility",
         "list_listeners",
         "get_listener_counts",
