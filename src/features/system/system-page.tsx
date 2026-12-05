@@ -192,7 +192,7 @@ export function SystemScreen({
             tabIndex={id === tab ? 0 : undefined} hidden={id !== tab}>
             {id === tab && (
               id === 'processes' ? (
-                <ProcessesPanel data={data} />
+                <ProcessesPanel data={data} onRefresh={refresh} />
               ) : (
                 <div className="system-panel-body">
                   {tab === 'overview' && (

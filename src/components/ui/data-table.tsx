@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode } from 'react';
+import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 
 export type DataColumn<Row> = {
   id: string;
@@ -26,12 +26,13 @@ export function navigateTableRows(event: KeyboardEvent<HTMLElement>) {
   next?.click();
 }
 
-export function DataTable<Row>({ label, columns, rows, getRowId, selection }: {
+export function DataTable<Row>({ label, columns, rows, getRowId, selection, onRowContextMenu }: {
   label: string;
   columns: readonly DataColumn<Row>[];
   rows: readonly Row[];
   getRowId: (row: Row) => string;
   selection?: { id: string; onSelect: (id: string) => void };
+  onRowContextMenu?: (row: Row, event: MouseEvent<HTMLTableRowElement>) => void;
 }) {
   const focusIndex = selection ? Math.max(0, rows.findIndex((row) => getRowId(row) === selection.id)) : -1;
 
@@ -48,7 +49,7 @@ export function DataTable<Row>({ label, columns, rows, getRowId, selection }: {
               if (window.getSelection()?.isCollapsed === false) return;
               event.currentTarget.querySelector<HTMLButtonElement>('[data-table-row-button]')?.focus();
               selection.onSelect(rowId);
-            })}>
+            })} onContextMenu={onRowContextMenu && ((event) => onRowContextMenu(row, event))}>
               {columns.map(({ id, render }, columnIndex) => (
                 <td key={id} data-column={id}>
                   {selection && columnIndex === 0 ? (

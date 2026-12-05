@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { DataTable } from '../src/components/ui/data-table';
 import { observeWindowAttention } from '../src/app/window-attention';
 import { resolveSubsystem } from '../src/features/system/system-display';
 import { GpuPanel, hasIntelSetupIssue } from '../src/features/system/system-gpu';
@@ -11,7 +12,9 @@ import { applySystemTabSelection, SystemScreen } from '../src/features/system/sy
 import { emptyProcesses, recordProcesses } from '../src/features/system/process-readings';
 import {
   areProcessesPanelPropsEqual,
+  computeContextMenuBuckets,
   defaultProcessSort,
+  executeProcessSignal,
   filterProcesses,
   nextProcessSort,
   PROCESS_PAGE_SIZE,
@@ -19,6 +22,8 @@ import {
   processesSampleIsStale,
   resolveProcessSelection,
   sortProcesses,
+  type ProcessActionNotice,
+  type ProcessContextMenuState,
 } from '../src/features/system/system-processes';
 import {
   emptyMonitor, SystemMonitor, systemMonitorKey, type MonitorData,
@@ -1675,9 +1680,13 @@ test('filterProcesses, nextProcessSort, sortProcesses, and table markup handle C
   expect(defaultMarkup.indexOf('rustc')).toBeLessThan(defaultMarkup.indexOf('Alpha'));
   expect(defaultMarkup.indexOf('idle-daemon')).toBeLessThan(defaultMarkup.indexOf('warmup-task'));
   expect(defaultMarkup.indexOf('warmup-task')).toBeLessThan(defaultMarkup.indexOf('restricted-task'));
-  // Processes tab must stay strictly read-only.
+  // Unselected ProcessesPanel keeps 0 inline action buttons and no context menu.
+  expect(defaultMarkup).not.toContain('End process');
+  expect(defaultMarkup).not.toContain('Force kill');
   expect(defaultMarkup).not.toContain('Kill');
   expect(defaultMarkup).not.toContain('Terminate');
+  expect(defaultMarkup).not.toContain('role="menu"');
+  expect(defaultMarkup).not.toContain('style=');
 
   const pidMarkup = renderToStaticMarkup(<ProcessesPanel data={data} initialSort={pidAsc} />);
   expect(pidMarkup).toContain('data-column="pid" aria-sort="ascending"');
@@ -2578,7 +2587,7 @@ test('ProcessesPanel renders truncated read caps, Process CPU counters reset, in
   expect(emptyReadyMarkup).toContain('No processes reported');
 });
 
-test('ProcessesPanel escapes HTML-looking and sanitized bidi names and keeps Selected process bars strictly read-only', () => {
+test('ProcessesPanel escapes HTML-looking and sanitized bidi names and gates Selected process actions by lifecycle state', () => {
   const t0 = '2026-04-16T08:00:00.000Z';
   const t1 = '2026-04-16T08:00:02.000Z';
   const htmlName = '<img src=x>';
@@ -2587,6 +2596,17 @@ test('ProcessesPanel escapes HTML-looking and sanitized bidi names and keeps Sel
   const htmlProc = makeProcess(801, htmlName, { id: '801:1000', cpuPercent: 6.4, memoryBytes: 12 * 1024 ** 2 });
   const bidiProc = makeProcess(802, bidiName, { id: '802:1000', cpuPercent: 3.2, memoryBytes: 8 * 1024 ** 2 });
   const initialState = recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [htmlProc, bidiProc]));
+
+  const unselectedMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: initialState }}
+    />,
+  );
+  const unselectedTable = unselectedMarkup.match(/<tbody>[\s\S]*?<\/tbody>/)?.[0] ?? '';
+  expect(unselectedTable).not.toContain('End process');
+  expect(unselectedTable).not.toContain('Force kill');
+  expect(unselectedMarkup).not.toContain('aria-label="Selected process"');
+  expect(unselectedMarkup).not.toContain('style=');
 
   const activeHtmlMarkup = renderToStaticMarkup(
     <ProcessesPanel
@@ -2599,6 +2619,7 @@ test('ProcessesPanel escapes HTML-looking and sanitized bidi names and keeps Sel
   expect(activeHtmlMarkup).toContain('&lt;img src=x&gt;');
   expect(activeHtmlMarkup).toContain('my ) \\u{202e}worker');
   expect(activeHtmlMarkup).not.toContain('\u202e');
+  expect(activeHtmlMarkup).not.toContain('style=');
 
   const activeBidiMarkup = renderToStaticMarkup(
     <ProcessesPanel
@@ -2610,7 +2631,7 @@ test('ProcessesPanel escapes HTML-looking and sanitized bidi names and keeps Sel
   expect(activeBar).toContain('<strong>my ) \\u{202e}worker</strong>');
   expect(activeBar).not.toContain('\u202e');
 
-  // Exited Selected process bar (both plain exit and PID reuse) safely escapes names and exposes zero kill/signal actions.
+  // Exited Selected process bar (both plain exit and PID reuse) safely escapes names and exposes only Dismiss.
   const plainExitedState = recordProcesses(initialState, makeProcessSnapshot(t1, [htmlProc]));
   const plainExitedMarkup = renderToStaticMarkup(
     <ProcessesPanel
@@ -2637,18 +2658,345 @@ test('ProcessesPanel escapes HTML-looking and sanitized bidi names and keeps Sel
   expect(exitedBar).not.toContain('<img');
   expect(exitedBar).not.toContain('\u202e');
 
-  const forbiddenActions = /\b(Kill|Terminate|Signal|Stop)\b/i;
   for (const bar of [
     activeHtmlMarkup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '',
     activeBar,
-    plainExitedBar,
-    exitedBar,
   ]) {
-    expect(bar).not.toMatch(forbiddenActions);
+    expect(bar).not.toContain('style=');
     const buttons = [...bar.matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map((match) => match[1]);
-    expect(buttons.length).toBeGreaterThan(0);
-    for (const label of buttons) {
-      expect(['Clear', 'Dismiss']).toContain(label);
+    expect(buttons).toEqual(['End process', 'Force kill', 'Clear']);
+    expect(bar).toContain('class="button secondary-button process-bar-button">End process</button>');
+    expect(bar).toContain('class="button secondary-button process-bar-button process-kill-button">Force kill</button>');
+  }
+
+  for (const bar of [plainExitedBar, exitedBar]) {
+    expect(bar).not.toContain('style=');
+    expect(bar).not.toContain('End process');
+    expect(bar).not.toContain('Force kill');
+    const buttons = [...bar.matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map((match) => match[1]);
+    expect(buttons).toEqual(['Dismiss']);
+  }
+});
+
+test('ProcessesPanel renders right-click context menu via CSS buckets without inline styles and dismisses on target exit', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const t1 = '2026-04-16T08:00:02.000Z';
+  const worker = makeProcess(512, 'dev-worker', { id: '512:900', cpuPercent: 12.5, memoryBytes: 40 * 1024 ** 2 });
+  const sibling = makeProcess(513, 'idle-sibling', { id: '513:900', cpuPercent: 0.0, memoryBytes: 8 * 1024 ** 2 });
+  const activeState = recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [worker, sibling]));
+  const exitedState = recordProcesses(activeState, makeProcessSnapshot(t1, [sibling]));
+  const target = { id: worker.id, pid: worker.pid, name: worker.name };
+
+  expect(computeContextMenuBuckets(0, 0, { left: 0, top: 0, width: 800, height: 500 })).toEqual({
+    xBucket: 0,
+    yBucket: 0,
+  });
+  expect(computeContextMenuBuckets(799, 499, { left: 0, top: 0, width: 800, height: 500 })).toEqual({
+    xBucket: 7,
+    yBucket: 9,
+  });
+  expect(computeContextMenuBuckets(-50, 999, { left: 100, top: 50, width: 400, height: 300 })).toEqual({
+    xBucket: 0,
+    yBucket: 9,
+  });
+  expect(computeContextMenuBuckets(999, -20, { left: 100, top: 50, width: 400, height: 300 })).toEqual({
+    xBucket: 7,
+    yBucket: 0,
+  });
+  expect(computeContextMenuBuckets(100, 100, null)).toEqual({ xBucket: 0, yBucket: 0 });
+  expect(computeContextMenuBuckets(100, 100, { left: 0, top: 0, width: 0, height: 0 })).toEqual({
+    xBucket: 0,
+    yBucket: 0,
+  });
+
+  const menuState: ProcessContextMenuState = { target, xBucket: 7, yBucket: 9 };
+  const menuMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: activeState }}
+      initialContextMenu={menuState}
+    />,
+  );
+  expect(menuMarkup).not.toContain('style=');
+  expect(menuMarkup).toContain('class="process-context-menu"');
+  expect(menuMarkup).toContain('role="menu"');
+  expect(menuMarkup).toContain('aria-label="Actions for dev-worker (PID 512)"');
+  expect(menuMarkup).toContain('data-x="7"');
+  expect(menuMarkup).toContain('data-y="9"');
+  expect(menuMarkup.indexOf('role="menu"')).toBeGreaterThan(menuMarkup.indexOf('</table>'));
+  expect(menuMarkup).toContain('class="process-context-header"');
+  expect(menuMarkup).toContain('PID 512');
+  expect(menuMarkup).toContain('role="menuitem" class="process-context-item">End process</button>');
+  expect(menuMarkup).toContain('role="menuitem" class="process-context-item" data-tone="danger">Force kill</button>');
+  expect(menuMarkup).toContain('role="menuitem" class="process-context-item">Clear</button>');
+
+  // Target exit suppresses the context menu and renders the Exited bar with Dismiss only.
+  const exitedMenuMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t1), processes: exitedState }}
+      initialSelection={target}
+      initialContextMenu={menuState}
+    />,
+  );
+  expect(exitedMenuMarkup).not.toContain('role="menu"');
+  expect(exitedMenuMarkup).toContain('data-exited="true"');
+  expect(exitedMenuMarkup).toContain('>Dismiss</button>');
+  expect(exitedMenuMarkup).not.toContain('End process');
+  expect(exitedMenuMarkup).not.toContain('Force kill');
+
+  // DataTable keeps 100% static markup compatibility with and without onRowContextMenu, and invokes row handler.
+  const demoRow = { id: '1', name: 'one' };
+  const plainTable = renderToStaticMarkup(
+    <DataTable
+      label="Demo"
+      columns={[{ id: 'name', label: 'Name', render: (row: { id: string; name: string }) => row.name }]}
+      rows={[demoRow]}
+      getRowId={(row) => row.id}
+    />,
+  );
+  const contextCalls: Array<{ row: typeof demoRow; event: unknown }> = [];
+  const contextHandler = (row: typeof demoRow, event: unknown) => {
+    contextCalls.push({ row, event });
+  };
+  const contextTable = renderToStaticMarkup(
+    <DataTable
+      label="Demo"
+      columns={[{ id: 'name', label: 'Name', render: (row: { id: string; name: string }) => row.name }]}
+      rows={[demoRow]}
+      getRowId={(row) => row.id}
+      onRowContextMenu={contextHandler}
+    />,
+  );
+  expect(contextTable).toBe(plainTable);
+  const tableEl = DataTable({
+    label: 'Demo',
+    columns: [{ id: 'name', label: 'Name', render: (row: { id: string; name: string }) => row.name }],
+    rows: [demoRow],
+    getRowId: (row) => row.id,
+    onRowContextMenu: contextHandler,
+  });
+  const tbodyEl = (tableEl.props as { children: [unknown, { props: { children: Array<{ props: { onContextMenu?: (event: unknown) => void } }> } }] }).children[1];
+  const fakeEvent = { type: 'contextmenu' };
+  tbodyEl.props.children[0]?.props.onContextMenu?.(fakeEvent);
+  expect(contextCalls).toEqual([{ row: demoRow, event: fakeEvent }]);
+});
+
+test('app.css defines all process context menu data-x and data-y placement rules', async () => {
+  const css = await Bun.file(new URL('../src/styles/app.css', import.meta.url)).text();
+  expect(css).toContain('.processes-panel {\n  position: relative;');
+  expect(css).toContain('.process-kill-button:not(:disabled):hover');
+  expect(css).toContain('.processes-action-feedback[data-tone=\'warning\']');
+  expect(css).toContain('.processes-action-feedback[data-tone=\'danger\']');
+  for (let x = 0; x <= 7; x += 1) {
+    expect(css).toContain(`.process-context-menu[data-x='${x}']`);
+  }
+  for (let y = 0; y <= 9; y += 1) {
+    expect(css).toContain(`.process-context-menu[data-y='${y}']`);
+  }
+});
+
+test('ProcessesPanel renders actionNotice feedback across active and exited states and respects target scoping', () => {
+  const t0 = '2026-04-16T08:00:00.000Z';
+  const t1 = '2026-04-16T08:00:02.000Z';
+  const worker = makeProcess(610, 'api-worker', { id: '610:1200', cpuPercent: 4.1, memoryBytes: 20 * 1024 ** 2 });
+  const sibling = makeProcess(611, 'other-worker', { id: '611:1200', cpuPercent: 0.4, memoryBytes: 6 * 1024 ** 2 });
+  const activeState = recordProcesses(emptyProcesses, makeProcessSnapshot(t0, [worker, sibling]));
+  const exitedState = recordProcesses(activeState, makeProcessSnapshot(t1, [sibling]));
+  const target = { id: worker.id, pid: worker.pid, name: worker.name };
+
+  const notices: Array<{ label: string; notice: ProcessActionNotice; role: 'status' | 'alert'; exited?: boolean }> = [
+    {
+      label: 'sent',
+      notice: { targetId: target.id, tone: 'neutral', message: 'Sent SIGTERM to api-worker (PID 610).' },
+      role: 'status',
+      exited: true,
+    },
+    {
+      label: 'alreadyExited',
+      notice: { targetId: target.id, tone: 'warning', message: 'api-worker (PID 610) had already exited.' },
+      role: 'status',
+      exited: true,
+    },
+    {
+      label: 'cancelled',
+      notice: { targetId: target.id, tone: 'neutral', message: 'Process action cancelled.' },
+      role: 'status',
+    },
+    {
+      label: 'danger',
+      notice: {
+        targetId: target.id,
+        tone: 'danger',
+        message: 'Process belongs to managed service "api" in project "web". Stop it from Services instead.',
+      },
+      role: 'alert',
+    },
+    {
+      label: 'warning',
+      notice: { targetId: target.id, tone: 'warning', message: 'api-worker (PID 610) had already exited.' },
+      role: 'status',
+    },
+  ];
+
+  for (const item of notices) {
+    const markup = renderToStaticMarkup(
+      <ProcessesPanel
+        data={{
+          ...emptyMonitor,
+          active: true,
+          now: Date.parse(item.exited ? t1 : t0),
+          processes: item.exited ? exitedState : activeState,
+        }}
+        initialSelection={target}
+        initialActionNotice={item.notice}
+      />,
+    );
+    const bar = markup.match(/<section class="processes-selected-bar"[\s\S]*?<\/section>/)?.[0] ?? '';
+    expect(bar).not.toContain('style=');
+    expect(bar).toContain(
+      `role="${item.role}" class="processes-action-feedback selectable" data-tone="${item.notice.tone}"`,
+    );
+    expect(bar).toContain(item.notice.message.replaceAll('"', '&quot;'));
+    if (item.exited) {
+      expect(bar).toContain('data-exited="true"');
+      expect(bar).toContain('>Dismiss</button>');
+      expect(bar).not.toContain('End process');
     }
   }
+
+  // Action notice for a different target ID never leaks into the selected bar.
+  const otherMarkup = renderToStaticMarkup(
+    <ProcessesPanel
+      data={{ ...emptyMonitor, active: true, now: Date.parse(t0), processes: activeState }}
+      initialSelection={{ id: sibling.id, pid: sibling.pid, name: sibling.name }}
+      initialActionNotice={notices[0]!.notice}
+    />,
+  );
+  expect(otherMarkup).not.toContain('processes-action-feedback');
+  expect(otherMarkup).not.toContain('Sent SIGTERM');
+
+  // Memo comparator wakes on S5.2 optional props changes.
+  const baseData: MonitorData = { ...emptyMonitor, active: true, now: Date.parse(t0), processes: activeState };
+  const refresh = async () => {};
+  expect(areProcessesPanelPropsEqual({ data: baseData, onRefresh: refresh }, { data: baseData, onRefresh: refresh })).toBe(true);
+  expect(areProcessesPanelPropsEqual({ data: baseData, onRefresh: refresh }, { data: baseData, onRefresh: async () => {} })).toBe(false);
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: baseData, initialContextMenu: null },
+      { data: baseData, initialContextMenu: { target, xBucket: 1, yBucket: 1 } },
+    ),
+  ).toBe(false);
+  expect(
+    areProcessesPanelPropsEqual(
+      { data: baseData, initialActionNotice: null },
+      { data: baseData, initialActionNotice: notices[0]!.notice },
+    ),
+  ).toBe(false);
+});
+
+test('executeProcessSignal handles outcomes, error normalization, and conditional onRefresh triggers', async () => {
+  const target = { id: '4200:1000', pid: 4200, name: 'worker' };
+
+  let refreshCount = 0;
+  const onRefresh = async () => {
+    refreshCount += 1;
+  };
+
+  const sentTerm = await executeProcessSignal(target, 'terminate', {
+    signalFn: async (processId, action) => {
+      expect(processId).toBe('4200:1000');
+      expect(action).toBe('terminate');
+      return { outcome: 'sent' };
+    },
+    onRefresh,
+  });
+  expect(sentTerm).toEqual({
+    targetId: '4200:1000',
+    tone: 'neutral',
+    message: 'Sent SIGTERM to worker (PID 4200).',
+  });
+  expect(refreshCount).toBe(1);
+
+  const sentKill = await executeProcessSignal(target, 'kill', {
+    signalFn: async (processId, action) => {
+      expect(processId).toBe('4200:1000');
+      expect(action).toBe('kill');
+      return { outcome: 'sent' };
+    },
+    onRefresh,
+  });
+  expect(sentKill).toEqual({
+    targetId: '4200:1000',
+    tone: 'neutral',
+    message: 'Sent SIGKILL to worker (PID 4200).',
+  });
+  expect(refreshCount).toBe(2);
+
+  const exited = await executeProcessSignal(target, 'terminate', {
+    signalFn: async () => ({ outcome: 'alreadyExited' }),
+    onRefresh,
+  });
+  expect(exited).toEqual({
+    targetId: '4200:1000',
+    tone: 'warning',
+    message: 'worker (PID 4200) had already exited.',
+  });
+  expect(refreshCount).toBe(3);
+
+  const cancelled = await executeProcessSignal(target, 'kill', {
+    signalFn: async () => ({ outcome: 'cancelled' }),
+    onRefresh,
+  });
+  expect(cancelled).toEqual({
+    targetId: '4200:1000',
+    tone: 'neutral',
+    message: 'Process action cancelled.',
+  });
+  expect(refreshCount).toBe(3);
+
+  const permissionDenied = await executeProcessSignal(target, 'terminate', {
+    signalFn: async () => {
+      throw {
+        code: 'PERMISSION_DENIED',
+        message: 'Only processes owned by your user account can be signaled.',
+        retryable: false,
+      };
+    },
+    onRefresh,
+  });
+  expect(permissionDenied).toEqual({
+    targetId: '4200:1000',
+    tone: 'danger',
+    message: 'Only processes owned by your user account can be signaled.',
+  });
+  expect(refreshCount).toBe(3);
+
+  const serviceRunning = await executeProcessSignal(target, 'kill', {
+    signalFn: async () => {
+      throw {
+        code: 'SERVICE_RUNNING',
+        message: 'Process belongs to managed service "api" in project "web". Stop it from Services instead.',
+        retryable: false,
+      };
+    },
+    onRefresh,
+  });
+  expect(serviceRunning).toEqual({
+    targetId: '4200:1000',
+    tone: 'danger',
+    message: 'Process belongs to managed service "api" in project "web". Stop it from Services instead.',
+  });
+  expect(refreshCount).toBe(3);
+
+  const fallbackError = await executeProcessSignal(target, 'terminate', {
+    signalFn: async () => {
+      throw new Error('raw transport failure');
+    },
+    onRefresh,
+  });
+  expect(fallbackError).toEqual({
+    targetId: '4200:1000',
+    tone: 'danger',
+    message: 'DevOS could not signal the selected process.',
+  });
+  expect(refreshCount).toBe(3);
 });

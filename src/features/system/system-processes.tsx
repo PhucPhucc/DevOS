@@ -1,10 +1,28 @@
 import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react';
-import { memo, useMemo, useState } from 'react';
-import { DataTable, navigateTableRows, type DataColumn } from '../../components/ui/data-table';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import {
+  DataTable,
+  navigateTableRows,
+  visibleTableRowButtons,
+  type DataColumn,
+} from '../../components/ui/data-table';
 import { EmptyState } from '../../components/ui/empty-state';
 import { FilterBar } from '../../components/ui/filter-bar';
 import { StatusIndicator } from '../../components/ui/status-indicator';
-import type { SystemProcess } from '../../ipc/system';
+import { normalizeIpcError } from '../../ipc/settings';
+import {
+  signalSystemProcess,
+  type ProcessSignalAction,
+  type SystemProcess,
+} from '../../ipc/system';
 import { formatBytes, formatSubsystemIssue, STALE_AFTER_MS } from './system-display';
 import type { MonitorData } from './system-monitor';
 
@@ -30,6 +48,79 @@ export type SelectedProcessTarget = {
   pid: number;
   name: string;
 };
+
+export type ProcessActionNotice = {
+  targetId: string;
+  tone: 'neutral' | 'warning' | 'danger';
+  message: string;
+};
+
+export type ProcessContextMenuState = {
+  target: SelectedProcessTarget;
+  xBucket: number;
+  yBucket: number;
+};
+
+export function computeContextMenuBuckets(
+  clientX: number,
+  clientY: number,
+  rect?: { left: number; top: number; width: number; height: number } | null,
+): { xBucket: number; yBucket: number } {
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
+    return { xBucket: 0, yBucket: 0 };
+  }
+  const rawX = Math.floor(((clientX - rect.left) / rect.width) * 8);
+  const rawY = Math.floor(((clientY - rect.top) / rect.height) * 10);
+  return {
+    xBucket: Math.min(7, Math.max(0, Number.isFinite(rawX) ? rawX : 0)),
+    yBucket: Math.min(9, Math.max(0, Number.isFinite(rawY) ? rawY : 0)),
+  };
+}
+
+export async function executeProcessSignal(
+  target: { id: string; pid: number; name: string },
+  action: ProcessSignalAction,
+  options?: {
+    signalFn?: typeof signalSystemProcess;
+    onRefresh?: () => Promise<void>;
+  },
+): Promise<ProcessActionNotice> {
+  const signalFn = options?.signalFn ?? signalSystemProcess;
+  try {
+    const result = await signalFn(target.id, action);
+    if (result.outcome === 'sent') {
+      void Promise.resolve(options?.onRefresh?.()).catch(() => {});
+      return {
+        targetId: target.id,
+        tone: 'neutral',
+        message:
+          action === 'kill'
+            ? `Sent SIGKILL to ${target.name} (PID ${target.pid}).`
+            : `Sent SIGTERM to ${target.name} (PID ${target.pid}).`,
+      };
+    }
+    if (result.outcome === 'alreadyExited') {
+      void Promise.resolve(options?.onRefresh?.()).catch(() => {});
+      return {
+        targetId: target.id,
+        tone: 'warning',
+        message: `${target.name} (PID ${target.pid}) had already exited.`,
+      };
+    }
+    return {
+      targetId: target.id,
+      tone: 'neutral',
+      message: 'Process action cancelled.',
+    };
+  } catch (err) {
+    const normalized = normalizeIpcError(err, 'DevOS could not signal the selected process.');
+    return {
+      targetId: target.id,
+      tone: 'danger',
+      message: normalized.message,
+    };
+  }
+}
 
 export type ResolvedProcessSelection =
   | {
@@ -312,10 +403,13 @@ function resolveProcessBanner(data: MonitorData): {
 
 export type ProcessesPanelProps = {
   data: MonitorData;
+  onRefresh?: () => Promise<void>;
   initialQuery?: string;
   initialSort?: ProcessSort;
   initialPage?: number;
   initialSelection?: SelectedProcessTarget | null;
+  initialContextMenu?: ProcessContextMenuState | null;
+  initialActionNotice?: ProcessActionNotice | null;
 };
 
 export function areProcessesPanelPropsEqual(
@@ -327,10 +421,13 @@ export function areProcessesPanelPropsEqual(
     prev.data.failure === next.data.failure &&
     prev.data.processes === next.data.processes &&
     processesSampleIsStale(prev.data) === processesSampleIsStale(next.data) &&
+    prev.onRefresh === next.onRefresh &&
     prev.initialQuery === next.initialQuery &&
     prev.initialSort === next.initialSort &&
     prev.initialPage === next.initialPage &&
-    prev.initialSelection === next.initialSelection
+    prev.initialSelection === next.initialSelection &&
+    prev.initialContextMenu === next.initialContextMenu &&
+    prev.initialActionNotice === next.initialActionNotice
   );
 }
 
@@ -346,15 +443,39 @@ const columnDefinitions: readonly {
 
 function ProcessesPanelView({
   data,
+  onRefresh,
   initialQuery = '',
   initialSort = defaultProcessSort,
   initialPage = 0,
   initialSelection = null,
+  initialContextMenu = null,
+  initialActionNotice = null,
 }: ProcessesPanelProps) {
   const [query, setQuery] = useState(initialQuery);
   const [sort, setSort] = useState<ProcessSort>(initialSort);
   const [page, setPage] = useState(initialPage);
-  const [selectedTarget, setSelectedTarget] = useState<SelectedProcessTarget | null>(initialSelection);
+  const [selectedTarget, setSelectedTarget] = useState<SelectedProcessTarget | null>(
+    initialSelection ?? initialContextMenu?.target ?? null,
+  );
+  const [contextMenu, setContextMenu] = useState<ProcessContextMenuState | null>(initialContextMenu);
+  const [actionNotice, setActionNotice] = useState<ProcessActionNotice | null>(initialActionNotice);
+  const [pendingSignal, setPendingSignal] = useState<{
+    targetId: string;
+    action: ProcessSignalAction;
+  } | null>(null);
+
+  const panelRef = useRef<HTMLDivElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const shouldFocusMenuRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const verified = data.processes.verified;
   const allProcesses = useMemo(() => verified?.processes ?? [], [verified]);
@@ -388,6 +509,52 @@ function ProcessesPanelView({
     [selectedTarget, allProcesses, verified, sortedProcesses, safePage],
   );
 
+  const visibleContextMenu =
+    contextMenu && selection.status === 'active' && selection.process.id === contextMenu.target.id
+      ? contextMenu
+      : null;
+
+  const restoreFocusToTable = useCallback(() => {
+    const selectedButton = resultsRef.current?.querySelector<HTMLButtonElement>(
+      'tr[data-selected="true"] [data-table-row-button]',
+    );
+    (selectedButton ?? resultsRef.current)?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (contextMenu && !visibleContextMenu) {
+      setContextMenu(null);
+    }
+  }, [contextMenu, visibleContextMenu]);
+
+  useEffect(() => {
+    if (visibleContextMenu && shouldFocusMenuRef.current) {
+      shouldFocusMenuRef.current = false;
+      const menu = menuRef.current;
+      const firstItem =
+        menu?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ??
+        menu?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+      firstItem?.focus();
+    }
+  }, [visibleContextMenu]);
+
+  useEffect(() => {
+    if (!visibleContextMenu) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      setContextMenu(null);
+    };
+    const handleWindowBlur = () => {
+      setContextMenu(null);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [visibleContextMenu]);
+
   const { stale, badgeLabel, badgeTone, statusMessage, sampledAt } = resolveProcessBanner(data);
   const hasFilter = query.trim().length > 0;
 
@@ -408,6 +575,7 @@ function ProcessesPanelView({
               onClick={() => {
                 setSort((current) => nextProcessSort(current, id));
                 setPage(0);
+                setContextMenu(null);
               }}
             >
               <span>{label}</span>
@@ -457,23 +625,125 @@ function ProcessesPanelView({
     [sort],
   );
 
+  const selectTarget = useCallback((target: SelectedProcessTarget) => {
+    setSelectedTarget(target);
+    setActionNotice((current) => (current?.targetId === target.id ? current : null));
+  }, []);
+
+  const clearSelection = useCallback(
+    (restoreFocus = false) => {
+      setSelectedTarget(null);
+      setActionNotice(null);
+      setContextMenu(null);
+      if (restoreFocus) {
+        restoreFocusToTable();
+      }
+    },
+    [restoreFocusToTable],
+  );
+
+  const openContextMenuForRow = useCallback(
+    (row: SystemProcess, clientX: number, clientY: number) => {
+      const target = { id: row.id, pid: row.pid, name: row.name };
+      const { xBucket, yBucket } = computeContextMenuBuckets(
+        clientX,
+        clientY,
+        panelRef.current?.getBoundingClientRect(),
+      );
+      selectTarget(target);
+      shouldFocusMenuRef.current = true;
+      setContextMenu({ target, xBucket, yBucket });
+    },
+    [selectTarget],
+  );
+
   const handleSelectRow = (rowId: string) => {
     const match = allProcesses.find((process) => process.id === rowId);
     if (!match) return;
-    setSelectedTarget({ id: match.id, pid: match.pid, name: match.name });
+    setContextMenu(null);
+    selectTarget({ id: match.id, pid: match.pid, name: match.name });
   };
+
+  const handleSignalTarget = useCallback(
+    async (target: SelectedProcessTarget, action: ProcessSignalAction, fromMenu = false) => {
+      if (pendingSignal !== null) return;
+      setContextMenu(null);
+      if (fromMenu) {
+        restoreFocusToTable();
+      }
+      setPendingSignal({ targetId: target.id, action });
+      setActionNotice(null);
+      const notice = await executeProcessSignal(target, action, { onRefresh });
+      if (!mountedRef.current) return;
+      setActionNotice(notice);
+      setPendingSignal(null);
+    },
+    [pendingSignal, onRefresh, restoreFocusToTable],
+  );
+
+  const handleMenuKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setContextMenu(null);
+        restoreFocusToTable();
+        return;
+      }
+      const items = [
+        ...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+      ];
+      if (items.length === 0) return;
+      const currentIndex =
+        event.target instanceof HTMLButtonElement ? items.indexOf(event.target) : -1;
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        const next = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+        items[next]?.focus();
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        const next = currentIndex < 0 ? items.length - 1 : (currentIndex - 1 + items.length) % items.length;
+        items[next]?.focus();
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        items[0]?.focus();
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        items[items.length - 1]?.focus();
+      }
+    },
+    [restoreFocusToTable],
+  );
+
   const jumpPage =
     selection.status === 'active' && selection.targetPage !== null && selection.targetPage !== safePage
       ? selection.targetPage
       : null;
+  const visibleNotice =
+    selectedTarget && actionNotice && actionNotice.targetId === selectedTarget.id
+      ? actionNotice
+      : null;
 
   return (
     <div
+      ref={panelRef}
       className="processes-panel"
+      onContextMenu={(event) => {
+        if (event.target instanceof Element && event.target.closest('input, textarea, .selectable')) return;
+        event.preventDefault();
+      }}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && selectedTarget && !(event.target instanceof HTMLInputElement)) {
-          event.preventDefault();
-          setSelectedTarget(null);
+        if (event.key === 'Escape') {
+          if (visibleContextMenu) {
+            event.preventDefault();
+            setContextMenu(null);
+            restoreFocusToTable();
+            return;
+          }
+          if (selectedTarget && !(event.target instanceof HTMLInputElement)) {
+            event.preventDefault();
+            clearSelection();
+          }
         }
       }}
     >
@@ -485,6 +755,7 @@ function ProcessesPanelView({
           onValueChange: (next) => {
             setQuery(next);
             setPage(0);
+            setContextMenu(null);
           },
         }}
         trailing={<StatusIndicator tone={badgeTone} label={badgeLabel} />}
@@ -534,11 +805,38 @@ function ProcessesPanelView({
             )}
           </p>
           <div className="processes-selected-actions">
+            {selection.status === 'active' && (
+              <>
+                <button
+                  type="button"
+                  className="button secondary-button process-bar-button"
+                  disabled={pendingSignal !== null}
+                  onClick={() => void handleSignalTarget(selectedTarget, 'terminate')}
+                >
+                  {pendingSignal?.targetId === selectedTarget.id && pendingSignal.action === 'terminate'
+                    ? 'Ending…'
+                    : 'End process'}
+                </button>
+                <button
+                  type="button"
+                  className="button secondary-button process-bar-button process-kill-button"
+                  disabled={pendingSignal !== null}
+                  onClick={() => void handleSignalTarget(selectedTarget, 'kill')}
+                >
+                  {pendingSignal?.targetId === selectedTarget.id && pendingSignal.action === 'kill'
+                    ? 'Killing…'
+                    : 'Force kill'}
+                </button>
+              </>
+            )}
             {jumpPage !== null && (
               <button
                 type="button"
                 className="button secondary-button process-bar-button"
-                onClick={() => setPage(jumpPage)}
+                onClick={() => {
+                  setPage(jumpPage);
+                  setContextMenu(null);
+                }}
               >
                 Show page {jumpPage + 1}
               </button>
@@ -546,11 +844,20 @@ function ProcessesPanelView({
             <button
               type="button"
               className="button secondary-button process-bar-button"
-              onClick={() => setSelectedTarget(null)}
+              onClick={() => clearSelection()}
             >
               {selection.status === 'exited' ? 'Dismiss' : 'Clear'}
             </button>
           </div>
+          {visibleNotice && (
+            <p
+              role={visibleNotice.tone === 'danger' ? 'alert' : 'status'}
+              className="processes-action-feedback selectable"
+              data-tone={visibleNotice.tone}
+            >
+              {visibleNotice.message}
+            </p>
+          )}
         </section>
       )}
 
@@ -579,7 +886,10 @@ function ProcessesPanelView({
               type="button"
               className="button secondary-button process-bar-button"
               disabled={safePage === 0}
-              onClick={() => setPage(safePage - 1)}
+              onClick={() => {
+                setPage(safePage - 1);
+                setContextMenu(null);
+              }}
             >
               Previous
             </button>
@@ -590,7 +900,10 @@ function ProcessesPanelView({
               type="button"
               className="button secondary-button process-bar-button"
               disabled={safePage + 1 >= pageCount}
-              onClick={() => setPage(safePage + 1)}
+              onClick={() => {
+                setPage(safePage + 1);
+                setContextMenu(null);
+              }}
             >
               Next
             </button>
@@ -598,7 +911,38 @@ function ProcessesPanelView({
         )}
       </div>
 
-      <div className="processes-results" onKeyDown={navigateTableRows}>
+      <div
+        ref={resultsRef}
+        tabIndex={-1}
+        className="processes-results"
+        onScroll={() => {
+          if (contextMenu) setContextMenu(null);
+        }}
+        onKeyDown={(event) => {
+          if (
+            (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) &&
+            !event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            event.target instanceof HTMLButtonElement &&
+            event.target.hasAttribute('data-table-row-button')
+          ) {
+            const rowButtons = visibleTableRowButtons(event.currentTarget);
+            const rowIndex = rowButtons.indexOf(event.target);
+            const row = rowIndex >= 0 ? pageRows[rowIndex] : undefined;
+            if (row) {
+              event.preventDefault();
+              event.stopPropagation();
+              const rowRect = (event.target.closest('tr') ?? event.target).getBoundingClientRect();
+              const anchorX = rowRect.left + Math.min(rowRect.width * 0.25, 120);
+              const anchorY = rowRect.top + rowRect.height / 2;
+              openContextMenuForRow(row, anchorX, anchorY);
+            }
+            return;
+          }
+          navigateTableRows(event);
+        }}
+      >
         {!verified ? (
           !data.active ? (
             <EmptyState title="Process monitoring paused" detail={statusMessage ?? undefined} />
@@ -621,6 +965,7 @@ function ProcessesPanelView({
                 onClick={() => {
                   setQuery('');
                   setPage(0);
+                  setContextMenu(null);
                 }}
               >
                 Clear search
@@ -637,9 +982,76 @@ function ProcessesPanelView({
               id: selection.tableSelectedId,
               onSelect: handleSelectRow,
             }}
+            onRowContextMenu={(row, event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openContextMenuForRow(row, event.clientX, event.clientY);
+            }}
           />
         )}
       </div>
+
+      {visibleContextMenu && (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label={`Actions for ${visibleContextMenu.target.name} (PID ${visibleContextMenu.target.pid})`}
+          className="process-context-menu"
+          data-x={visibleContextMenu.xBucket}
+          data-y={visibleContextMenu.yBucket}
+          onBlur={(event) => {
+            if (
+              event.relatedTarget instanceof Node &&
+              event.currentTarget.contains(event.relatedTarget)
+            ) {
+              return;
+            }
+            if (event.relatedTarget) {
+              setContextMenu(null);
+            }
+          }}
+          onKeyDown={handleMenuKeyDown}
+        >
+          <div className="process-context-header">
+            <span className="process-context-title" title={visibleContextMenu.target.name}>
+              {visibleContextMenu.target.name}
+            </span>
+            <span className="processes-mono muted tabular">PID {visibleContextMenu.target.pid}</span>
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            className="process-context-item"
+            disabled={pendingSignal !== null}
+            onClick={() => void handleSignalTarget(visibleContextMenu.target, 'terminate', true)}
+          >
+            {pendingSignal?.targetId === visibleContextMenu.target.id &&
+            pendingSignal.action === 'terminate'
+              ? 'Ending…'
+              : 'End process'}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="process-context-item"
+            data-tone="danger"
+            disabled={pendingSignal !== null}
+            onClick={() => void handleSignalTarget(visibleContextMenu.target, 'kill', true)}
+          >
+            {pendingSignal?.targetId === visibleContextMenu.target.id && pendingSignal.action === 'kill'
+              ? 'Killing…'
+              : 'Force kill'}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="process-context-item"
+            onClick={() => clearSelection(true)}
+          >
+            Clear
+          </button>
+        </div>
+      )}
     </div>
   );
 }
