@@ -1,6 +1,7 @@
 # Changelog
 ## Unreleased
 ### Changed
+- Enforce `LF` text line endings via `.gitattributes` for cross-platform SQLx migration checksum and script parity ahead of Windows checkouts, ignore local `.agents/` and `skills-lock.json` skill files in `.gitignore`, and sync `ServiceSupervisor` profile-lock drop wording in [Process management](PROCESS_MANAGEMENT.md).
 - Redesign the five System tabs with a persistent tab strip, compact Overview charts and traffic history, and aligned GPU readings with per-engine utilization bars. [System Monitor](modules/04-system.md#ux)
 
 ### Fixed

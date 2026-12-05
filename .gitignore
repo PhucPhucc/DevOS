@@ -1,7 +1,9 @@
 /node_modules/
 /dist/
 /graphify-out/
+/.agents/
 /.codex/
+/skills-lock.json
 /DevOS/
 /DevOS.zip
 /src-tauri/target/
