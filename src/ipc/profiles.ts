@@ -28,6 +28,7 @@ export type ProfileRun = ProfileRunSummary & {
 };
 export type ProfileList = {
   profiles: ProfileSummary[]; latestRun: ProfileRunSummary | null; ownedServices: OwnedChoice[];
+  userUnitsSupported?: boolean;
 };
 export type ProfilePreviewStep = {
   id: string; position: number; target: string; executable: string | null;

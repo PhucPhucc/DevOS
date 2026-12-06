@@ -224,7 +224,6 @@ pub enum SupervisorError {
     ServiceRunning,
     #[error("service process failed to spawn")]
     SpawnFailed,
-    #[cfg_attr(windows, allow(dead_code))]
     #[error("the service launch could not be verified")]
     AutomationUnconfirmed(String),
     #[error("service launch preflight timed out")]
@@ -688,7 +687,6 @@ impl ServiceSupervisor {
         self.start_with_review(service_id, exec_env, None).await
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) async fn review_automation_start(
         &self,
         service_id: Uuid,
@@ -707,7 +705,6 @@ impl ServiceSupervisor {
         Ok(review)
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) async fn start_automation_service(
         &self,
         service_id: Uuid,
@@ -955,7 +952,11 @@ impl ServiceSupervisor {
                 let _ = self.stop_service(run_uuid).await;
             }
             if !db_running_ok {
-                return Err(SupervisorError::SpawnFailed);
+                return if expected.is_some() {
+                    Err(SupervisorError::AutomationUnconfirmed(run_id))
+                } else {
+                    Err(SupervisorError::SpawnFailed)
+                };
             }
         }
 

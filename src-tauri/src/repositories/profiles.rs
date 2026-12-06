@@ -1,5 +1,3 @@
-#![cfg_attr(windows, allow(dead_code))]
-
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -179,7 +177,7 @@ async fn read_in(conn: &mut SqliteConnection, id: &str) -> Result<Profile, RepoE
     Ok(Profile { summary, steps })
 }
 
-fn validate(name: &str, actions: &[Action]) -> Result<(), RepoError> {
+pub(crate) fn validate(name: &str, actions: &[Action]) -> Result<(), RepoError> {
     if name.is_empty()
         || name.len() > 120
         || name != name.trim()

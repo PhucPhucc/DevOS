@@ -281,3 +281,193 @@ test('ProfilesScreen renders Retry preview and keeps Delete enabled on preview e
   expect(client.getQueryData(profileRunKey('missing'))).toBeUndefined();
   client.clear();
 });
+
+test('Windows mode (userUnitsSupported: false) hides systemd actions, guards portable steps without calling listUnits, and adjusts preview and run copy', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+  const { clearMocks, mockIPC } = await import('@tauri-apps/api/mocks');
+  const invoked: string[] = [];
+
+  try {
+    mockIPC((cmd) => {
+      invoked.push(cmd);
+      throw new Error(`Unexpected IPC invocation: ${cmd}`);
+    });
+
+    // 1. New / owned-service step shows only Start DevOS service in Action <select>.
+    const ownedProfile: Profile = {
+      id: 'p-win',
+      name: 'Windows Dev',
+      revision: 1,
+      stepCount: 1,
+      createdAt: '',
+      updatedAt: '',
+      steps: [{ id: 's1', position: 0, action: { kind: 'startOwnedService', serviceId: 'svc-1' } }],
+    };
+    const ownedEditorHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ProfileEditor
+          profile={ownedProfile}
+          owned={[{ id: 'svc-1', label: 'API — C:\\projects\\api' }]}
+          access
+          pending={false}
+          userUnitsSupported={false}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    expect(ownedEditorHtml).toContain('<option value="startOwnedService" selected="">Start DevOS service</option>');
+    expect(ownedEditorHtml).not.toContain('Start systemd User service');
+    expect(ownedEditorHtml).not.toContain('Stop systemd User service');
+    expect(ownedEditorHtml).not.toContain('Restart systemd User service');
+    expect(ownedEditorHtml).not.toContain('role="alert"');
+    expect(ownedEditorHtml).not.toContain('type="submit" disabled=""');
+
+    // 2. Portable profile with a Linux user-unit step renders the step + role="alert", disables Save, and never calls listUnits('user').
+    const portableProfile: Profile = {
+      id: 'p-portable',
+      name: 'Portable Linux',
+      revision: 2,
+      stepCount: 1,
+      createdAt: '',
+      updatedAt: '',
+      steps: [{ id: 's-unit', position: 0, action: { kind: 'startUserUnit', unitName: 'demo.service' } }],
+    };
+    const portableEditorHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ProfileEditor
+          profile={portableProfile}
+          owned={[{ id: 'svc-1', label: 'API — C:\\projects\\api' }]}
+          access
+          pending={false}
+          userUnitsSupported={false}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    expect(portableEditorHtml).toContain('<option value="startOwnedService">Start DevOS service</option>');
+    expect(portableEditorHtml).toContain('<option value="startUserUnit" selected="">Start systemd User service</option>');
+    expect(portableEditorHtml).toContain('value="demo.service"');
+    expect(portableEditorHtml).toContain('role="alert"');
+    expect(portableEditorHtml).toContain('systemd user service steps are only available on Linux.');
+    expect(portableEditorHtml).toContain('type="submit" disabled=""');
+    expect(invoked).toEqual([]);
+
+    // 3. StepPreview distinguishes blocked Linux user-unit step from blocked Owned Service step when userUnitsSupported === false.
+    const mixedPreview: ProfilePreview = {
+      profile: {
+        ...portableProfile,
+        stepCount: 2,
+        steps: [
+          { id: 's-unit', position: 0, action: { kind: 'startUserUnit', unitName: 'demo.service' } },
+          { id: 's-owned', position: 1, action: { kind: 'startOwnedService', serviceId: 'svc-1' } },
+        ],
+      },
+      sampledAt: '2026-12-06T12:00:00Z',
+      previewToken: null,
+      steps: [
+        {
+          id: 's-unit',
+          position: 0,
+          target: 'demo.service',
+          executable: null,
+          cwd: null,
+          argumentCount: null,
+          state: 'blocked',
+          code: 'UNAVAILABLE',
+        },
+        {
+          id: 's-owned',
+          position: 1,
+          target: 'svc-1',
+          executable: null,
+          cwd: null,
+          argumentCount: null,
+          state: 'blocked',
+          code: 'UNAVAILABLE',
+        },
+      ],
+    };
+    const previewHtml = renderToStaticMarkup(
+      <StepPreview
+        preview={mixedPreview}
+        owned={[{ id: 'svc-1', label: 'API — C:\\projects\\api' }]}
+        stale={false}
+        userUnitsSupported={false}
+      />,
+    );
+    expect(previewHtml).toContain('systemd user services are only available on Linux.');
+    expect(previewHtml).toContain('The target is missing, busy, or ineligible for this action.');
+
+    // 4. RunDetails omits "or Linux" on Windows when failed/unconfirmed/cancelled.
+    const winRun: ProfileRun = {
+      runId: 'r-win',
+      profileId: 'p-win',
+      state: 'cancelled',
+      profileName: 'Windows Dev',
+      revision: 1,
+      startedAt: '2026-12-06T12:00:00Z',
+      endedAt: '2026-12-06T12:00:02Z',
+      cancelRequestedAt: '2026-12-06T12:00:01Z',
+      steps: [
+        {
+          id: 's1',
+          position: 0,
+          action: { kind: 'startOwnedService', serviceId: 'svc-1' },
+          target: 'API — C:\\projects\\api',
+          state: 'succeeded',
+          startedAt: '2026-12-06T12:00:00Z',
+          endedAt: '2026-12-06T12:00:01Z',
+          reason: null,
+          serviceRunId: 'run-123',
+          queued: null,
+        },
+      ],
+    };
+    const runHtml = renderToStaticMarkup(<RunDetails run={winRun} stale={false} userUnitsSupported={false} />);
+    expect(runHtml).toContain('Earlier changes may still be in effect. Check Services for current state.');
+    expect(runHtml).not.toContain('Check Services or Linux');
+
+    // 5. ProfilesScreen propagates cached userUnitsSupported: false to StepPreview, ProfileEditor, and RunDetails.
+    const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false } } });
+    client.setQueryData<ProfileList>(profileListKey, {
+      profiles: [portableProfile],
+      ownedServices: [{ id: 'svc-1', label: 'API — C:\\projects\\api' }],
+      latestRun: { runId: winRun.runId, profileId: winRun.profileId, state: winRun.state },
+      userUnitsSupported: false,
+    });
+    client.setQueryData<ProfilePreview>(profilePreviewKey(portableProfile.id), mixedPreview);
+    client.setQueryData<ProfileRun>(profileRunKey(winRun.runId), winRun);
+
+    const screenPreviewHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ProfilesScreen attention="focused" initialPanel={{ kind: 'profile', id: portableProfile.id }} />
+      </QueryClientProvider>,
+    );
+    expect(screenPreviewHtml).toContain('systemd user services are only available on Linux.');
+
+    const screenEditHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ProfilesScreen attention="focused" initialPanel={{ kind: 'edit', profile: portableProfile }} />
+      </QueryClientProvider>,
+    );
+    expect(screenEditHtml).toContain('systemd user service steps are only available on Linux.');
+    expect(screenEditHtml).toContain('type="submit" disabled=""');
+
+    const screenRunHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ProfilesScreen attention="focused" initialPanel={{ kind: 'run' }} />
+      </QueryClientProvider>,
+    );
+    expect(screenRunHtml).toContain('Earlier changes may still be in effect. Check Services for current state.');
+    expect(screenRunHtml).not.toContain('Check Services or Linux');
+    expect(invoked).toEqual([]);
+    client.clear();
+  } finally {
+    clearMocks();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});

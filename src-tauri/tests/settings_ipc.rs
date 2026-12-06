@@ -1,13 +1,13 @@
+#[cfg(windows)]
+use devos::repositories::services::{ServiceUpdateInput, validation::ManifestSource};
 use devos::{
     commands,
-    repositories::settings::{SettingsError, SettingsRepository},
-    services::ServiceSupervisor,
+    repositories::{
+        services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+        settings::{SettingsError, SettingsRepository},
+    },
+    services::{ServiceRunState, ServiceSupervisor},
     webview,
-};
-#[cfg(target_os = "linux")]
-use devos::{
-    repositories::services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
-    services::ServiceRunState,
 };
 use serde_json::{Value, json};
 use tauri::{
@@ -2171,104 +2171,59 @@ fn profile_ipc_rejects_nested_shell_and_extra_fields_and_checks_ownership() {
     assert!(app.manage(Ok::<_, SettingsError>(repository)));
     assert!(app.manage(supervisor));
 
-    #[cfg(target_os = "linux")]
-    {
-        let saved = invoke(
+    let saved = invoke(
+        &main,
+        "create_profile",
+        APP_ORIGIN,
+        json!({"name":"Fixture","steps":[]}),
+    )
+    .unwrap();
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["steps"], json!([]));
+    let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(list["profiles"][0]["id"], saved["id"]);
+    assert!(list["latestRun"].is_null());
+    assert_eq!(list["userUnitsSupported"], cfg!(target_os = "linux"));
+    let preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": saved["id"]}),
+    )
+    .unwrap();
+    assert!(preview["previewToken"].is_null());
+    assert_eq!(
+        invoke(
             &main,
-            "create_profile",
+            "run_profile",
             APP_ORIGIN,
-            json!({"name":"Fixture","steps":[]}),
+            json!({
+                "profileId": saved["id"], "expectedRevision": 1, "previewToken":"b".repeat(64)
+            })
         )
-        .unwrap();
-        assert_eq!(saved["revision"], 1);
-        assert_eq!(saved["steps"], json!([]));
-        let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
-        assert_eq!(list["profiles"][0]["id"], saved["id"]);
-        assert!(list["latestRun"].is_null());
-        let preview = invoke(
+        .unwrap_err()["code"],
+        "PROFILE_NOT_RUNNABLE"
+    );
+    assert_eq!(
+        invoke(&main, "get_profile_run", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+        "PROFILE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+        "PROFILE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
             &main,
-            "preview_profile",
+            "update_profile",
             APP_ORIGIN,
-            json!({"profileId": saved["id"]}),
+            json!({
+                "profileId": saved["id"], "expectedRevision": 2, "name":"Stale", "steps":[]
+            })
         )
-        .unwrap();
-        assert!(preview["previewToken"].is_null());
-        assert_eq!(
-            invoke(
-                &main,
-                "run_profile",
-                APP_ORIGIN,
-                json!({
-                    "profileId": saved["id"], "expectedRevision": 1, "previewToken":"b".repeat(64)
-                })
-            )
-            .unwrap_err()["code"],
-            "PROFILE_NOT_RUNNABLE"
-        );
-        assert_eq!(
-            invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
-            "PROFILE_RUN_NOT_FOUND"
-        );
-        assert_eq!(
-            invoke(
-                &main,
-                "update_profile",
-                APP_ORIGIN,
-                json!({
-                    "profileId": saved["id"], "expectedRevision": 2, "name":"Stale", "steps":[]
-                })
-            )
-            .unwrap_err()["code"],
-            "PROFILE_CHANGED"
-        );
-    }
-
-    #[cfg(windows)]
-    {
-        let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
-        assert_eq!(list["profiles"], json!([]));
-        assert!(list["latestRun"].is_null());
-        assert_eq!(
-            invoke(
-                &main,
-                "create_profile",
-                APP_ORIGIN,
-                json!({"name":"Fixture","steps":[]}),
-            )
-            .unwrap_err()["code"],
-            "UNAVAILABLE"
-        );
-        assert_eq!(
-            invoke(
-                &main,
-                "preview_profile",
-                APP_ORIGIN,
-                json!({"profileId": id})
-            )
-            .unwrap_err()["code"],
-            "UNAVAILABLE"
-        );
-        assert_eq!(
-            invoke(
-                &main,
-                "run_profile",
-                APP_ORIGIN,
-                json!({
-                    "profileId": id, "expectedRevision": 1, "previewToken": "b".repeat(64)
-                })
-            )
-            .unwrap_err()["code"],
-            "UNAVAILABLE"
-        );
-        assert_eq!(
-            invoke(&main, "get_profile_run", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
-            "PROFILE_RUN_NOT_FOUND"
-        );
-        assert_eq!(
-            invoke(&main, "cancel_profile", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
-            "UNAVAILABLE"
-        );
-    }
+        .unwrap_err()["code"],
+        "PROFILE_CHANGED"
+    );
 }
 
 #[cfg(windows)]
@@ -2863,4 +2818,579 @@ fn windows_live_listeners_observe_local_tcp_and_udp_binds_with_owner_scope_and_p
     }
 
     drop((tcp, udp));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_profiles_ipc_lifecycle_preview_tokens_reference_guards_and_fail_closed() {
+    use std::{
+        fs,
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    let temporary = tempfile::tempdir().unwrap();
+    let app = app(&temporary);
+    let app_data = temporary.path().join("app-data");
+    let project_dir = temporary.path().join("project");
+    let bin_dir = temporary.path().join("bin");
+    fs::create_dir(&project_dir).unwrap();
+    fs::create_dir(&bin_dir).unwrap();
+
+    // Compile a minimal shell-free `.exe` helper that stays alive while its stop-file exists.
+    let src = bin_dir.join("wait_marker.rs");
+    let exe = bin_dir.join("wait_marker.exe");
+    fs::write(
+        &src,
+        r#"
+use std::{env, path::Path, thread, time::{Duration, Instant}};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let Some(stop_file) = args.get(1) else { return; };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Path::new(stop_file).exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let compiled = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("compile minimal Windows profile IPC helper");
+    assert!(
+        compiled.status.success(),
+        "rustc failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&compiled.stdout),
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let stop_file = temporary.path().join("keep-alive.flag");
+    fs::write(&stop_file, "run").unwrap();
+
+    let repository = block_on(SettingsRepository::open(&app_data)).unwrap();
+    let pool = repository.pool().clone();
+    let (_, project) = block_on(repository.projects().register(project_dir.clone())).unwrap();
+    let project_id: uuid::Uuid =
+        serde_json::from_value(serde_json::to_value(&project).unwrap()["id"].clone()).unwrap();
+    let exec_env = block_on(ExecutionEnv::from_process_async()).unwrap();
+
+    let ServiceMutationResult::Saved { definition, .. } =
+        block_on(repository.services().create_with_env_and_approval(
+            ServiceDefinitionInput {
+                project_id,
+                name: "API".into(),
+                executable: exe.to_str().unwrap().to_owned(),
+                args: vec![stop_file.to_str().unwrap().to_owned(), "--mode=dev".into()],
+                relative_cwd: String::new(),
+                health_url: None,
+                manifest_source: None,
+                manifest_script_name: None,
+                converted_from_script: None,
+            },
+            exec_env.clone(),
+            async |_| Ok(true),
+        ))
+        .unwrap()
+    else {
+        panic!("expected saved Owned Service");
+    };
+    let service_id = uuid::Uuid::parse_str(&definition.id).unwrap();
+
+    let supervisor = block_on(ServiceSupervisor::open(&app_data, pool.clone()));
+    assert!(app.manage(supervisor.clone()));
+    assert!(app.manage(Ok::<_, SettingsError>(repository)));
+
+    let main = app.get_webview_window("main").unwrap();
+    main.show().unwrap();
+
+    // 1. list_profiles exposes userUnitsSupported == false and the Owned Service choice.
+    let list = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(list["userUnitsSupported"], false);
+    let owned_choices = list["ownedServices"].as_array().unwrap();
+    assert_eq!(owned_choices.len(), 1);
+    assert_eq!(owned_choices[0]["id"], service_id.to_string());
+    assert!(
+        owned_choices[0]["label"]
+            .as_str()
+            .unwrap()
+            .starts_with("API — ")
+    );
+
+    // 2. create_profile with StartOwnedService -> preview_profile returns ready + 64-hex token.
+    let created = invoke(
+        &main,
+        "create_profile",
+        APP_ORIGIN,
+        json!({
+            "name": "Dev Stack",
+            "steps": [{"kind": "startOwnedService", "serviceId": service_id}]
+        }),
+    )
+    .unwrap();
+    let profile_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["revision"], 1);
+
+    let ready_preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": profile_id}),
+    )
+    .unwrap();
+    let token_1 = ready_preview["previewToken"]
+        .as_str()
+        .expect("ready previewToken")
+        .to_owned();
+    assert_eq!(token_1.len(), 64);
+    assert!(
+        token_1
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(ready_preview["steps"][0]["state"], "ready");
+    assert!(ready_preview["steps"][0]["executable"].as_str().is_some());
+    assert!(ready_preview["steps"][0]["cwd"].as_str().is_some());
+    assert_eq!(ready_preview["steps"][0]["argumentCount"], 2);
+
+    // 3. Running Owned Service blocks preview with SERVICE_ALREADY_RUNNING and makes previewToken null.
+    let started = invoke(
+        &main,
+        "start_service",
+        APP_ORIGIN,
+        json!({"serviceId": service_id}),
+    )
+    .unwrap();
+    let started_run_id = started["runId"].as_str().unwrap().to_owned();
+    let blocked_running = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": profile_id}),
+    )
+    .unwrap();
+    assert!(blocked_running["previewToken"].is_null());
+    assert_eq!(blocked_running["steps"][0]["state"], "blocked");
+    assert_eq!(
+        blocked_running["steps"][0]["code"],
+        "SERVICE_ALREADY_RUNNING"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "run_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": profile_id,
+                "expectedRevision": 1,
+                "previewToken": token_1
+            })
+        )
+        .unwrap_err()["code"],
+        "PROFILE_NOT_RUNNABLE"
+    );
+
+    // Let helper exit cleanly and wait for Job Object IOCP to finalize the run.
+    fs::remove_file(&stop_file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let runs = block_on(supervisor.list_runs()).unwrap();
+        if let Some(run) = runs.runs.iter().find(|r| r.run_id == started_run_id)
+            && matches!(
+                run.state,
+                ServiceRunState::Exited | ServiceRunState::Failed | ServiceRunState::Unknown
+            )
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "service run did not settle");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 4. Updating & re-approving the service mints a different previewToken -> stale token returns PROFILE_CHANGED.
+    let storage_state = app.state::<Result<SettingsRepository, SettingsError>>();
+    let repo_ref = storage_state.inner().as_ref().unwrap();
+    let ServiceMutationResult::Saved { .. } =
+        block_on(repo_ref.services().update_with_env_and_approval(
+            ServiceUpdateInput {
+                service_id,
+                name: "API".into(),
+                executable: exe.to_str().unwrap().to_owned(),
+                args: vec![stop_file.to_str().unwrap().to_owned(), "--mode=prod".into()],
+                relative_cwd: String::new(),
+                health_url: None,
+                manifest_source: None,
+                manifest_script_name: None,
+            },
+            exec_env,
+            async |_| Ok(true),
+        ))
+        .unwrap()
+    else {
+        panic!("expected updated Owned Service");
+    };
+    let updated_preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": profile_id}),
+    )
+    .unwrap();
+    let token_2 = updated_preview["previewToken"]
+        .as_str()
+        .expect("fresh previewToken after service update")
+        .to_owned();
+    assert_ne!(token_1, token_2);
+    assert_eq!(
+        invoke(
+            &main,
+            "run_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": profile_id,
+                "expectedRevision": 1,
+                "previewToken": token_1
+            })
+        )
+        .unwrap_err()["code"],
+        "PROFILE_CHANGED"
+    );
+
+    // Moving the executable makes preview block with EXECUTABLE_NOT_FOUND & previewToken null.
+    let exe_moved = bin_dir.join("wait_marker_moved.exe");
+    fs::rename(&exe, &exe_moved).unwrap();
+    let missing_bin_preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": profile_id}),
+    )
+    .unwrap();
+    assert!(missing_bin_preview["previewToken"].is_null());
+    assert_eq!(missing_bin_preview["steps"][0]["state"], "blocked");
+    assert_eq!(
+        missing_bin_preview["steps"][0]["code"],
+        "EXECUTABLE_NOT_FOUND"
+    );
+    fs::rename(&exe_moved, &exe).unwrap();
+
+    // Modifying a tracked package.json script without re-approval blocks preview with SERVICE_NOT_APPROVED & previewToken null.
+    let pkg_json = project_dir.join("package.json");
+    fs::write(&pkg_json, r#"{"name":"demo","scripts":{"dev":"echo v1"}}"#).unwrap();
+    let script_exec_env = block_on(ExecutionEnv::from_process_async()).unwrap();
+    let ServiceMutationResult::Saved {
+        definition: script_def,
+        ..
+    } = block_on(repo_ref.services().create_with_env_and_approval(
+        ServiceDefinitionInput {
+            project_id,
+            name: "Web Script".into(),
+            executable: "bun".into(),
+            args: vec!["run".into(), "dev".into()],
+            relative_cwd: String::new(),
+            health_url: None,
+            manifest_source: Some(ManifestSource::PackageJson),
+            manifest_script_name: Some("dev".into()),
+            converted_from_script: None,
+        },
+        script_exec_env,
+        async |_| Ok(true),
+    ))
+    .unwrap()
+    else {
+        panic!("expected saved tracked package.json service");
+    };
+    let script_service_id = uuid::Uuid::parse_str(&script_def.id).unwrap();
+    let script_profile = invoke(
+        &main,
+        "create_profile",
+        APP_ORIGIN,
+        json!({
+            "name": "Tracked Script",
+            "steps": [{"kind": "startOwnedService", "serviceId": script_service_id}]
+        }),
+    )
+    .unwrap();
+    let script_profile_id = script_profile["id"].as_str().unwrap().to_owned();
+    let script_ready = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": script_profile_id}),
+    )
+    .unwrap();
+    assert_eq!(script_ready["steps"][0]["state"], "ready");
+    assert!(script_ready["previewToken"].as_str().is_some());
+
+    fs::write(&pkg_json, r#"{"name":"demo","scripts":{"dev":"echo v2"}}"#).unwrap();
+    let script_drifted = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": script_profile_id}),
+    )
+    .unwrap();
+    assert!(script_drifted["previewToken"].is_null());
+    assert_eq!(script_drifted["steps"][0]["state"], "blocked");
+    assert_eq!(script_drifted["steps"][0]["code"], "SERVICE_NOT_APPROVED");
+    invoke(
+        &main,
+        "update_profile",
+        APP_ORIGIN,
+        json!({
+            "profileId": script_profile_id,
+            "expectedRevision": 1,
+            "name": "Tracked Script",
+            "steps": []
+        }),
+    )
+    .unwrap();
+    block_on(repo_ref.services().delete(script_service_id)).unwrap();
+    block_on(async {
+        sqlx::query("DELETE FROM profiles WHERE id = ?")
+            .bind(&script_profile_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+
+    // 5. Fail-closed on MockRuntime window (HWND(isize::MIN)) for run_profile & delete_profile.
+    let fresh_preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": profile_id}),
+    )
+    .unwrap();
+    let token_3 = fresh_preview["previewToken"].as_str().unwrap().to_owned();
+    assert_eq!(
+        invoke(
+            &main,
+            "run_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": profile_id,
+                "expectedRevision": 1,
+                "previewToken": token_3
+            })
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "delete_profile",
+            APP_ORIGIN,
+            json!({"profileId": profile_id, "expectedRevision": 1})
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    // Neither failed confirmation left the profile deleted or stuck in confirming/busy state.
+    let list_after_fail_closed = invoke(&main, "list_profiles", APP_ORIGIN, json!({})).unwrap();
+    assert_eq!(
+        list_after_fail_closed["profiles"].as_array().unwrap().len(),
+        1
+    );
+    assert!(list_after_fail_closed["latestRun"].is_null());
+
+    // 6. Reference protection: PROFILE_TARGET_IN_USE blocks delete_service_definition and remove_project.
+    assert_eq!(
+        invoke(
+            &main,
+            "delete_service_definition",
+            APP_ORIGIN,
+            json!({"serviceId": service_id})
+        )
+        .unwrap_err()["code"],
+        "PROFILE_TARGET_IN_USE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "remove_project",
+            APP_ORIGIN,
+            json!({"projectId": project_id})
+        )
+        .unwrap_err()["code"],
+        "PROFILE_TARGET_IN_USE"
+    );
+
+    // 7. systemd --user handling on Windows: invalid syntax -> INVALID_INPUT; valid syntax -> UNAVAILABLE.
+    for bad_steps in [
+        json!([{"kind": "startUserUnit", "unitName": "not-a-service"}]),
+        json!([{"kind": "stopUserUnit", "unitName": "demo@.service"}]),
+        json!([
+            {"kind": "startUserUnit", "unitName": "demo.service"},
+            {"kind": "restartUserUnit", "unitName": "demo.service"}
+        ]),
+    ] {
+        assert_eq!(
+            invoke(
+                &main,
+                "create_profile",
+                APP_ORIGIN,
+                json!({"name": "Bad Unit", "steps": bad_steps})
+            )
+            .unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+        assert_eq!(
+            invoke(
+                &main,
+                "update_profile",
+                APP_ORIGIN,
+                json!({
+                    "profileId": profile_id,
+                    "expectedRevision": 1,
+                    "name": "Dev Stack",
+                    "steps": bad_steps
+                })
+            )
+            .unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
+
+    for kind in ["startUserUnit", "stopUserUnit", "restartUserUnit"] {
+        let create_err = invoke(
+            &main,
+            "create_profile",
+            APP_ORIGIN,
+            json!({"name": "Linux Unit", "steps": [{"kind": kind, "unitName": "demo.service"}]}),
+        )
+        .unwrap_err();
+        assert_eq!(create_err["code"], "UNAVAILABLE");
+        assert_eq!(
+            create_err["message"],
+            "systemd user service steps are only available on Linux."
+        );
+        assert_eq!(create_err["retryable"], false);
+
+        let update_err = invoke(
+            &main,
+            "update_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": profile_id,
+                "expectedRevision": 1,
+                "name": "Dev Stack",
+                "steps": [{"kind": kind, "unitName": "demo.service"}]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(update_err["code"], "UNAVAILABLE");
+        assert_eq!(
+            update_err["message"],
+            "systemd user service steps are only available on Linux."
+        );
+        assert_eq!(update_err["retryable"], false);
+    }
+
+    // Portable SQLite DB with legacy Linux startUserUnit row reads and previews safely as Blocked: UNAVAILABLE.
+    let portable_id = uuid::Uuid::new_v4().to_string();
+    let portable_step_id = uuid::Uuid::new_v4().to_string();
+    block_on(async {
+        sqlx::query(
+            "INSERT INTO profiles (id, name, revision, created_at, updated_at)
+             VALUES (?, 'Portable Linux', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+        )
+        .bind(&portable_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO profile_steps (id, profile_id, position, action_kind, service_id, unit_name)
+             VALUES (?, ?, 0, 'startUserUnit', NULL, 'demo.service')",
+        )
+        .bind(&portable_step_id)
+        .bind(&portable_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    let portable_preview = invoke(
+        &main,
+        "preview_profile",
+        APP_ORIGIN,
+        json!({"profileId": portable_id}),
+    )
+    .unwrap();
+    assert!(portable_preview["previewToken"].is_null());
+    assert_eq!(portable_preview["steps"][0]["target"], "demo.service");
+    assert_eq!(portable_preview["steps"][0]["state"], "blocked");
+    assert_eq!(portable_preview["steps"][0]["code"], "UNAVAILABLE");
+    assert_eq!(
+        invoke(
+            &main,
+            "run_profile",
+            APP_ORIGIN,
+            json!({
+                "profileId": portable_id,
+                "expectedRevision": 1,
+                "previewToken": "a".repeat(64)
+            })
+        )
+        .unwrap_err()["code"],
+        "PROFILE_NOT_RUNNABLE"
+    );
+    // User can migrate the portable profile on Windows by removing/replacing the Linux step.
+    let migrated = invoke(
+        &main,
+        "update_profile",
+        APP_ORIGIN,
+        json!({
+            "profileId": portable_id,
+            "expectedRevision": 1,
+            "name": "Portable Linux",
+            "steps": []
+        }),
+    )
+    .unwrap();
+    assert_eq!(migrated["revision"], 2);
+    assert_eq!(migrated["steps"], json!([]));
+
+    // 8. Removing the Owned Service reference from the profile lifts PROFILE_TARGET_IN_USE.
+    let cleared = invoke(
+        &main,
+        "update_profile",
+        APP_ORIGIN,
+        json!({
+            "profileId": profile_id,
+            "expectedRevision": 1,
+            "name": "Dev Stack",
+            "steps": []
+        }),
+    )
+    .unwrap();
+    assert_eq!(cleared["revision"], 2);
+    // Advances past ensure_target_unused and hits MockRuntime native dialog fail-closed (UNAVAILABLE, not PROFILE_TARGET_IN_USE).
+    assert_eq!(
+        invoke(
+            &main,
+            "delete_service_definition",
+            APP_ORIGIN,
+            json!({"serviceId": service_id})
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "remove_project",
+            APP_ORIGIN,
+            json!({"projectId": project_id})
+        )
+        .unwrap_err()["code"],
+        "UNAVAILABLE"
+    );
+    // Underlying SQLite delete now succeeds with foreign-key RESTRICT satisfied.
+    block_on(repo_ref.services().delete(service_id)).unwrap();
+    block_on(repo_ref.projects().remove(project_id)).unwrap();
 }

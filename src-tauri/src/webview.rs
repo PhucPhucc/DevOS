@@ -16,11 +16,12 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
 };
 
+#[cfg(target_os = "linux")]
+use crate::linux::dotfiles::DotfileWriteGate;
 #[cfg(windows)]
 use crate::linux::niri_visibility::NiriVisibility;
-#[cfg(target_os = "linux")]
-use crate::{commands::ProfileRunner, linux::dotfiles::DotfileWriteGate};
 use crate::{
+    commands::ProfileRunner,
     listeners::Listeners,
     metrics::{Metrics, session::SystemMonitorSession},
     services::ServiceSupervisor,
@@ -375,88 +376,45 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
             let allow_close = Arc::clone(&allow_close);
             let closing_prompt_open = Arc::clone(&closing_prompt_open);
             #[cfg(target_os = "linux")]
-            {
-                let dotfile_writes = app_handle
-                    .try_state::<Arc<DotfileWriteGate>>()
-                    .map(|state| state.inner().clone());
-                let profiles = app_handle
-                    .try_state::<Arc<ProfileRunner>>()
-                    .map(|state| state.inner().clone());
-                async_runtime::spawn(async move {
-                    if let Some(profiles) = &profiles
-                        && let Some(run_id) = profiles.pause_for_close()
-                    {
-                        if !profile_close_dialog(&window_for_prompt, false).await {
-                            profiles.reopen();
-                            closing_prompt_open.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        profiles.cancel_for_close(run_id);
-                        if tokio::time::timeout(Duration::from_secs(15), profiles.wait_idle())
-                            .await
-                            .is_err()
-                        {
-                            profile_close_dialog(&window_for_prompt, true).await;
-                            profiles.reopen();
-                            closing_prompt_open.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                    }
-                    let win_close = window_for_prompt.clone();
-                    let win_prompt = window_for_prompt.clone();
-                    let win_stop_err = window_for_prompt.clone();
-                    let win_leave_err = window_for_prompt.clone();
-                    run_close_request_flow(
-                        &supervisor,
-                        &allow_close,
-                        &closing_prompt_open,
-                        modal_guard,
-                        dotfile_writes.as_deref(),
-                        move || win_close.close().is_ok(),
-                        async move |active_count| {
-                            prompt_close_with_running_services(&win_prompt, active_count).await
-                        },
-                        async move || {
-                            show_stop_all_failed_dialog(&win_stop_err).await;
-                        },
-                        async move |detail| {
-                            show_leave_running_failed_dialog(&win_leave_err, &detail).await;
-                        },
-                    )
-                    .await;
-                    if !allow_close.load(Ordering::SeqCst)
-                        && let Some(profiles) = profiles
-                    {
-                        profiles.reopen();
-                    }
-                });
-            }
-            #[cfg(windows)]
-            {
-                async_runtime::spawn(async move {
-                    let win_close = window_for_prompt.clone();
-                    let win_prompt = window_for_prompt.clone();
-                    let win_stop_err = window_for_prompt.clone();
-                    let win_leave_err = window_for_prompt.clone();
-                    run_close_request_flow(
-                        &supervisor,
-                        &allow_close,
-                        &closing_prompt_open,
-                        modal_guard,
-                        move || win_close.close().is_ok(),
-                        async move |active_count| {
-                            prompt_close_with_running_services(&win_prompt, active_count).await
-                        },
-                        async move || {
-                            show_stop_all_failed_dialog(&win_stop_err).await;
-                        },
-                        async move |detail| {
-                            show_leave_running_failed_dialog(&win_leave_err, &detail).await;
-                        },
-                    )
-                    .await;
-                });
-            }
+            let dotfile_writes = app_handle
+                .try_state::<Arc<DotfileWriteGate>>()
+                .map(|state| state.inner().clone());
+            let profiles = app_handle
+                .try_state::<Arc<ProfileRunner>>()
+                .map(|state| state.inner().clone());
+            async_runtime::spawn(async move {
+                let win_profile_prompt = window_for_prompt.clone();
+                let win_profile_stalled = window_for_prompt.clone();
+                let win_close = window_for_prompt.clone();
+                let win_prompt = window_for_prompt.clone();
+                let win_stop_err = window_for_prompt.clone();
+                let win_leave_err = window_for_prompt.clone();
+                run_window_close_flow(
+                    profiles.as_deref(),
+                    Duration::from_secs(15),
+                    &supervisor,
+                    &allow_close,
+                    &closing_prompt_open,
+                    modal_guard,
+                    #[cfg(target_os = "linux")]
+                    dotfile_writes.as_deref(),
+                    async move || profile_close_dialog(&win_profile_prompt, false).await,
+                    async move || {
+                        profile_close_dialog(&win_profile_stalled, true).await;
+                    },
+                    move || win_close.close().is_ok(),
+                    async move |active_count| {
+                        prompt_close_with_running_services(&win_prompt, active_count).await
+                    },
+                    async move || {
+                        show_stop_all_failed_dialog(&win_stop_err).await;
+                    },
+                    async move |detail| {
+                        show_leave_running_failed_dialog(&win_leave_err, &detail).await;
+                    },
+                )
+                .await;
+            });
         }
         _ => {}
     });
@@ -482,6 +440,61 @@ enum ShutdownChoice {
     StopAndQuit,
     LeaveRunningAndQuit,
     Cancel,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_window_close_flow(
+    profiles: Option<&ProfileRunner>,
+    profile_settle_timeout: Duration,
+    supervisor: &ServiceSupervisor,
+    allow_close: &AtomicBool,
+    closing_prompt_open: &AtomicBool,
+    modal_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    #[cfg(target_os = "linux")] dotfile_writes: Option<&DotfileWriteGate>,
+    prompt_profile_close: impl AsyncFnOnce() -> bool,
+    on_profile_stalled: impl AsyncFnOnce(),
+    close_window: impl FnOnce() -> bool,
+    prompt_choice: impl AsyncFnOnce(usize) -> ShutdownChoice,
+    on_stop_failed: impl AsyncFnOnce(),
+    on_leave_failed: impl AsyncFnOnce(String),
+) {
+    if let Some(profiles) = profiles
+        && let Some(run_id) = profiles.pause_for_close()
+    {
+        if !prompt_profile_close().await {
+            profiles.reopen();
+            closing_prompt_open.store(false, Ordering::SeqCst);
+            return;
+        }
+        profiles.cancel_for_close(run_id);
+        if tokio::time::timeout(profile_settle_timeout, profiles.wait_idle())
+            .await
+            .is_err()
+        {
+            on_profile_stalled().await;
+            profiles.reopen();
+            closing_prompt_open.store(false, Ordering::SeqCst);
+            return;
+        }
+    }
+    run_close_request_flow(
+        supervisor,
+        allow_close,
+        closing_prompt_open,
+        modal_guard,
+        #[cfg(target_os = "linux")]
+        dotfile_writes,
+        close_window,
+        prompt_choice,
+        on_stop_failed,
+        on_leave_failed,
+    )
+    .await;
+    if !allow_close.load(Ordering::SeqCst)
+        && let Some(profiles) = profiles
+    {
+        profiles.reopen();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -575,6 +588,36 @@ async fn profile_close_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>, stal
         dialog.close();
         let _ = sender.try_send(accepted);
     }).is_err() { return false; }
+    receiver.recv().await.unwrap_or(false)
+}
+
+#[cfg(windows)]
+async fn profile_close_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>, stalled: bool) -> bool {
+    let (sender, mut receiver) = async_runtime::channel(1);
+    let win = window.clone();
+    if window
+        .run_on_main_thread(move || {
+            let Some(owner) = real_hwnd(&win.as_ref().window()) else {
+                let _ = sender.try_send(false);
+                return;
+            };
+            let accepted = if stalled {
+                let _ = crate::windows_dialogs::show_warning_alert(
+                    owner,
+                    "Profile still settling",
+                    "The current profile step is still settling.",
+                    "DevOS will stay open. Remaining steps are cancelled. Try closing again after the current step has settled.",
+                );
+                false
+            } else {
+                crate::windows_dialogs::prompt_close_running_profile(owner).unwrap_or(false)
+            };
+            let _ = sender.try_send(accepted);
+        })
+        .is_err()
+    {
+        return false;
+    }
     receiver.recv().await.unwrap_or(false)
 }
 
@@ -1813,6 +1856,363 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_close_flow_coordinates_resume_cancel_and_owned_services_gate() {
+        use std::{ffi::OsString, fs, sync::atomic::AtomicUsize, time::Instant};
+        use tempfile::tempdir;
+        use tokio::sync::{Notify, oneshot};
+        use uuid::Uuid;
+
+        use crate::{
+            repositories::{
+                profiles::{Action, Id, save as save_profile},
+                services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+                settings::SettingsRepository,
+            },
+            services::tests_windows::compiled_test_helper_exe,
+        };
+
+        async_runtime::block_on(async {
+            let helper = compiled_test_helper_exe();
+            let helper_dir = helper.parent().unwrap().as_os_str().to_owned();
+            let mut vars = vec![(OsString::from("PATH"), helper_dir.clone())];
+            if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
+                vars.push((OsString::from("SYSTEMROOT"), sysroot));
+            }
+            let exec_env = ExecutionEnv {
+                path_os: Some(helper_dir),
+                vars,
+            };
+
+            let fixture = tempdir().unwrap();
+            let app_data = fixture.path().join("app-data");
+            let project_dir = fixture.path().join("proj");
+            fs::create_dir(&project_dir).unwrap();
+
+            let store = SettingsRepository::open(&app_data).await.unwrap();
+            let (_, proj) = store.projects().register(project_dir).await.unwrap();
+            let project_id: Uuid =
+                serde_json::from_value(serde_json::to_value(proj).unwrap()["id"].clone()).unwrap();
+
+            let ready1 = fixture.path().join("close-step1.txt");
+            let ready2 = fixture.path().join("close-step2.txt");
+            let mut svc_ids = Vec::new();
+            for (name, marker) in [("Close One", &ready1), ("Close Two", &ready2)] {
+                let ServiceMutationResult::Saved { definition, .. } = store
+                    .services()
+                    .create_with_env_and_approval(
+                        ServiceDefinitionInput {
+                            project_id,
+                            name: name.into(),
+                            executable: helper.to_str().unwrap().to_owned(),
+                            args: vec![
+                                "graceful-ctrl-c".into(),
+                                marker.to_str().unwrap().to_owned(),
+                            ],
+                            relative_cwd: String::new(),
+                            health_url: None,
+                            manifest_source: None,
+                            manifest_script_name: None,
+                            converted_from_script: None,
+                        },
+                        exec_env.clone(),
+                        async |_| Ok(true),
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected saved service definition");
+                };
+                svc_ids.push(Uuid::parse_str(&definition.id).unwrap());
+            }
+
+            let profile = save_profile(
+                store.pool(),
+                None,
+                "Close Gate".into(),
+                vec![
+                    Action::StartOwnedService {
+                        service_id: Id(svc_ids[0]),
+                    },
+                    Action::StartOwnedService {
+                        service_id: Id(svc_ids[1]),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+            let supervisor = ServiceSupervisor::open_for_test(
+                &app_data,
+                store.pool().clone(),
+                Duration::from_millis(500),
+                helper.to_path_buf(),
+            )
+            .await;
+
+            // Branch A: Keep app open -> pauses pending step 2 during prompt, reopens and runs step 2.
+            let dialogs = ProjectDialogs::default();
+            let allow_close = AtomicBool::new(false);
+            let closing_prompt_open = AtomicBool::new(false);
+            let runner = Arc::new(ProfileRunner::new());
+            let run_a = runner.begin_test_run(
+                profile.clone(),
+                vec!["Close One".into(), "Close Two".into()],
+            );
+            let (step1_started_tx, step1_started_rx) = oneshot::channel::<()>();
+            let step1_started_tx = Arc::new(tokio::sync::Mutex::new(Some(step1_started_tx)));
+            let step1_release = Arc::new(Notify::new());
+            let step1_release_bg = Arc::clone(&step1_release);
+            let runner_bg = Arc::clone(&runner);
+            let sup_bg = supervisor.clone();
+            let env_bg = exec_env.clone();
+            let svc_ids_a = svc_ids.clone();
+            let drive_a = tokio::spawn(async move {
+                runner_bg
+                    .drive_test(
+                        run_a,
+                        vec![(0usize, svc_ids_a[0]), (1usize, svc_ids_a[1])],
+                        |(idx, id)| {
+                            let sup = sup_bg.clone();
+                            let env = env_bg.clone();
+                            let started = Arc::clone(&step1_started_tx);
+                            let release = Arc::clone(&step1_release_bg);
+                            async move {
+                                let started_run =
+                                    sup.start_service_with_env(id, env).await.unwrap();
+                                if idx == 0 {
+                                    if let Some(tx) = started.lock().await.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    release.notified().await;
+                                }
+                                Some(started_run.run_id)
+                            }
+                        },
+                    )
+                    .await;
+            });
+            step1_started_rx.await.unwrap();
+
+            let CloseGate::RunFlow(modal_guard) =
+                acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+            else {
+                panic!("expected RunFlow");
+            };
+            let modal_held = AtomicBool::new(false);
+            run_window_close_flow(
+                Some(&runner),
+                Duration::from_secs(5),
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                modal_guard,
+                async || {
+                    modal_held.store(dialogs.try_lock_modal().is_err(), Ordering::SeqCst);
+                    step1_release.notify_one();
+                    // Give step 1 time to settle while step 2 remains parked on `closing = true`.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let mid = runner.snapshot_json(run_a).unwrap();
+                    assert_eq!(mid["steps"][0]["state"], "succeeded");
+                    assert_eq!(mid["steps"][1]["state"], "pending");
+                    false // Keep app open
+                },
+                async || panic!("Keep app open must not trigger stalled alert"),
+                || panic!("Keep app open must not close window"),
+                async |_| panic!("Keep app open must not enter services close prompt"),
+                async || panic!("unexpected stop failed"),
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+
+            assert!(modal_held.load(Ordering::SeqCst));
+            assert!(!allow_close.load(Ordering::SeqCst));
+            assert!(!closing_prompt_open.load(Ordering::SeqCst));
+            assert!(dialogs.try_lock_modal().is_ok());
+
+            drive_a.await.unwrap();
+            runner.wait_idle().await;
+            let snap_a = runner.snapshot_json(run_a).unwrap();
+            assert_eq!(snap_a["state"], "succeeded");
+            assert_eq!(snap_a["steps"][0]["state"], "succeeded");
+            assert_eq!(snap_a["steps"][1]["state"], "succeeded");
+            for marker in [&ready1, &ready2] {
+                let wait = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() && Instant::now() < wait {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                assert!(marker.exists());
+            }
+            assert!(supervisor.stop_all_on_shutdown().await);
+            supervisor.reopen_start_admission();
+            let _ = fs::remove_file(&ready1);
+            let _ = fs::remove_file(&ready2);
+
+            // Branch B: Cancel profile and continue quitting -> skips step 2 and transitions into Owned Services close gate.
+            let run_b = runner.begin_test_run(
+                profile.clone(),
+                vec!["Close One".into(), "Close Two".into()],
+            );
+            let (b_started_tx, b_started_rx) = oneshot::channel::<()>();
+            let b_started_tx = Arc::new(tokio::sync::Mutex::new(Some(b_started_tx)));
+            let b_release = Arc::new(Notify::new());
+            let b_release_bg = Arc::clone(&b_release);
+            let runner_bg = Arc::clone(&runner);
+            let sup_bg = supervisor.clone();
+            let env_bg = exec_env.clone();
+            let drive_b = tokio::spawn(async move {
+                runner_bg
+                    .drive_test(
+                        run_b,
+                        vec![(0usize, svc_ids[0]), (1usize, svc_ids[1])],
+                        |(idx, id)| {
+                            let sup = sup_bg.clone();
+                            let env = env_bg.clone();
+                            let started = Arc::clone(&b_started_tx);
+                            let release = Arc::clone(&b_release_bg);
+                            async move {
+                                assert_eq!(
+                                    idx, 0,
+                                    "step 2 must never execute when cancelled for close"
+                                );
+                                let started_run =
+                                    sup.start_service_with_env(id, env).await.unwrap();
+                                if let Some(tx) = started.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                release.notified().await;
+                                Some(started_run.run_id)
+                            }
+                        },
+                    )
+                    .await;
+            });
+            b_started_rx.await.unwrap();
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !ready1.exists() && Instant::now() < wait {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(ready1.exists());
+
+            let CloseGate::RunFlow(modal_guard) =
+                acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+            else {
+                panic!("expected RunFlow");
+            };
+            let closed_calls = AtomicUsize::new(0);
+            let service_prompt_count = AtomicUsize::new(0);
+            run_window_close_flow(
+                Some(&runner),
+                Duration::from_secs(5),
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                modal_guard,
+                async || {
+                    b_release.notify_one();
+                    true // Cancel profile and continue quitting
+                },
+                async || panic!("step 1 should settle within 5s"),
+                || {
+                    closed_calls.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                async |active_count| {
+                    service_prompt_count.store(active_count, Ordering::SeqCst);
+                    ShutdownChoice::StopAndQuit
+                },
+                async || panic!("Close One service should stop cleanly"),
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+
+            drive_b.await.unwrap();
+            let snap_b = runner.snapshot_json(run_b).unwrap();
+            assert_eq!(snap_b["state"], "cancelled");
+            assert_eq!(snap_b["steps"][0]["state"], "succeeded");
+            assert_eq!(snap_b["steps"][1]["state"], "skipped");
+            assert!(
+                !ready2.exists(),
+                "step 2 must not spawn after cancel for close"
+            );
+            assert_eq!(service_prompt_count.load(Ordering::SeqCst), 1);
+            assert_eq!(closed_calls.load(Ordering::SeqCst), 1);
+            assert!(allow_close.load(Ordering::SeqCst));
+            assert_eq!(supervisor.active_run_count(), 0);
+
+            // Branch C: Stalled step times out -> shows stalled warning, reopens runner, keeps app open.
+            allow_close.store(false, Ordering::SeqCst);
+            closing_prompt_open.store(false, Ordering::SeqCst);
+            supervisor.reopen_start_admission();
+            runner.reopen();
+
+            let run_c =
+                runner.begin_test_run(profile, vec!["Close One".into(), "Close Two".into()]);
+            let (c_started_tx, c_started_rx) = oneshot::channel::<()>();
+            let c_started_tx = Arc::new(tokio::sync::Mutex::new(Some(c_started_tx)));
+            let c_release = Arc::new(Notify::new());
+            let c_release_bg = Arc::clone(&c_release);
+            let runner_bg = Arc::clone(&runner);
+            let drive_c = tokio::spawn(async move {
+                runner_bg
+                    .drive_test(run_c, vec![0usize, 1usize], |idx| {
+                        let started = Arc::clone(&c_started_tx);
+                        let release = Arc::clone(&c_release_bg);
+                        async move {
+                            if idx == 0 {
+                                if let Some(tx) = started.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                release.notified().await;
+                            }
+                            None
+                        }
+                    })
+                    .await;
+            });
+            c_started_rx.await.unwrap();
+
+            let CloseGate::RunFlow(modal_guard) =
+                acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+            else {
+                panic!("expected RunFlow");
+            };
+            let stalled_calls = AtomicUsize::new(0);
+            let stalled_modal_held = AtomicBool::new(false);
+            run_window_close_flow(
+                Some(&runner),
+                Duration::from_millis(80),
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                modal_guard,
+                async || true,
+                async || {
+                    stalled_modal_held.store(dialogs.try_lock_modal().is_err(), Ordering::SeqCst);
+                    stalled_calls.fetch_add(1, Ordering::SeqCst);
+                },
+                || panic!("stalled profile must keep window open"),
+                async |_| panic!("stalled profile must not enter services close prompt"),
+                async || panic!("unexpected stop failed"),
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+
+            assert_eq!(stalled_calls.load(Ordering::SeqCst), 1);
+            assert!(stalled_modal_held.load(Ordering::SeqCst));
+            assert!(!allow_close.load(Ordering::SeqCst));
+            assert!(!closing_prompt_open.load(Ordering::SeqCst));
+            assert!(dialogs.try_lock_modal().is_ok());
+
+            c_release.notify_one();
+            drive_c.await.unwrap();
+            runner.wait_idle().await;
+            let snap_c = runner.snapshot_json(run_c).unwrap();
+            assert_eq!(snap_c["state"], "cancelled");
         });
     }
 }

@@ -36,7 +36,6 @@ const SQLITE_READONLY: u32 = 8;
 const SQLITE_AUTH: u32 = 23;
 const SQLITE_PRIMARY_CODE_MASK: u32 = 0xff;
 
-#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum ErrorCode {

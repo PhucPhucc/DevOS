@@ -60,8 +60,8 @@ function reasonText(reason: string) {
   return reasonLabels[reason] ?? 'DevOS could not complete the step.';
 }
 
-export function StepPreview({ preview, owned, stale }: {
-  preview: ProfilePreview; owned: ProfileList['ownedServices']; stale: boolean;
+export function StepPreview({ preview, owned, stale, userUnitsSupported = true }: {
+  preview: ProfilePreview; owned: ProfileList['ownedServices']; stale: boolean; userUnitsSupported?: boolean;
 }) {
   return <>
     <p className="profile-meta tabular">
@@ -74,20 +74,27 @@ export function StepPreview({ preview, owned, stale }: {
         const { action } = preview.profile.steps[index];
         const target = entry.state === 'blocked' && 'serviceId' in action
           ? owned.find((item) => item.id === action.serviceId)?.label ?? entry.target : entry.target;
+        const statusText = entry.state === 'ready'
+          ? 'Ready'
+          : !userUnitsSupported && 'unitName' in action && entry.code === 'UNAVAILABLE'
+            ? 'systemd user services are only available on Linux.'
+            : reasonText(entry.code);
         return <li key={entry.id}>
           <strong>{actionLabels[action.kind]}</strong>
           <div className="selectable">{target}</div>
           {entry.executable && <p className="profile-meta selectable">Executable {entry.executable}</p>}
           {entry.cwd && <p className="profile-meta selectable">Working directory {entry.cwd}</p>}
           {entry.argumentCount !== null && <p className="profile-meta tabular">{entry.argumentCount} approved arguments</p>}
-          <p>{entry.state === 'ready' ? 'Ready' : reasonText(entry.code)}</p>
+          <p>{statusText}</p>
         </li>;
       })}
     </ol>
   </>;
 }
 
-export function RunDetails({ run, stale }: { run: ProfileRun; stale: boolean }) {
+export function RunDetails({ run, stale, userUnitsSupported = true }: {
+  run: ProfileRun; stale: boolean; userUnitsSupported?: boolean;
+}) {
   return <>
     <h2>{run.profileName}</h2>
     <p role="status">{labels[run.state]}{stale && ' · Last known status'}</p>
@@ -109,8 +116,13 @@ export function RunDetails({ run, stale }: { run: ProfileRun; stale: boolean }) 
         {step.serviceRunId && <p className="profile-meta selectable">Service run {step.serviceRunId}</p>}
       </li>)}
     </ol>
-    {(run.state === 'failed' || run.state === 'unconfirmed' || run.state === 'cancelled') &&
-      <p>Earlier changes may still be in effect. Check Services or Linux for current state.</p>}
+    {(run.state === 'failed' || run.state === 'unconfirmed' || run.state === 'cancelled') && (
+      <p>
+        {userUnitsSupported
+          ? 'Earlier changes may still be in effect. Check Services or Linux for current state.'
+          : 'Earlier changes may still be in effect. Check Services for current state.'}
+      </p>
+    )}
   </>;
 }
 
@@ -342,6 +354,7 @@ export function ProfilesScreen({ attention, initialPanel = null }: {
   const deleteBlockedByRevision = revisionMismatch && !preview.error;
   const matchingRun = running && observed?.profileId === profileId;
   const owned = profiles.data?.ownedServices ?? [];
+  const userUnitsSupported = profiles.data?.userUnitsSupported ?? true;
   const rows = profiles.data?.profiles.filter(({ name }) => name.toLowerCase().includes(filter.toLowerCase())) ?? [];
 
   function resetMessages() {
@@ -387,7 +400,7 @@ export function ProfilesScreen({ attention, initialPanel = null }: {
         {(panel.kind === 'create' || panel.kind === 'edit') && <ProfileEditor
           key={panel.kind === 'edit' ? panel.profile.id : 'new'}
           profile={panel.kind === 'edit' ? panel.profile : null} owned={owned} access={visible}
-          pending={save.isPending} onCancel={closePanel}
+          pending={save.isPending} userUnitsSupported={userUnitsSupported} onCancel={closePanel}
           onSave={(edit) => save.mutate({ edit, existing: panel.kind === 'edit' ? panel.profile : undefined })} />}
         {panel.kind === 'profile' && <>
           <h2>{selected?.name ?? preview.data?.profile.name ?? 'Profile'}</h2>
@@ -401,7 +414,7 @@ export function ProfilesScreen({ attention, initialPanel = null }: {
               </button>
             </ErrorState>
           )}
-          {preview.data && <StepPreview preview={preview.data} owned={owned} stale={!!stale} />}
+          {preview.data && <StepPreview preview={preview.data} owned={owned} stale={!!stale} userUnitsSupported={userUnitsSupported} />}
           <div className="profile-actions">
             <button className="button primary-button" type="button"
               disabled={!visible || pending || running || !!stale || preview.isFetching || !preview.data?.previewToken}
@@ -416,7 +429,7 @@ export function ProfilesScreen({ attention, initialPanel = null }: {
         </>}
         {panel.kind === 'run' && <>
           {run.error && <ErrorState message={run.error.message} />}
-          {run.data ? <RunDetails run={run.data} stale={!!run.error} /> :
+          {run.data ? <RunDetails run={run.data} stale={!!run.error} userUnitsSupported={userUnitsSupported} /> :
             <p role="status">{runId ? 'Reading profile run…' : 'No run in this session.'}</p>}
           {running && runId && <button type="button" className="button secondary-button"
             disabled={!visible || cancel.isPending || observed?.state === 'cancelling'}

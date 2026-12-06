@@ -1465,6 +1465,27 @@ test('profiles IPC wrappers cover all 8 commands, enforce visibility gate, and n
     expect(await getProfileRun('r1')).toEqual(runResult);
     expect(await cancelProfile('r1')).toEqual(runResult);
 
+    const windowsListResult: ProfileList = {
+      profiles: [],
+      ownedServices: [{ id: 'svc1', label: 'API — C:\\projects\\api' }],
+      latestRun: null,
+      userUnitsSupported: false,
+    };
+    const linuxListResult: ProfileList = {
+      ...listResult,
+      userUnitsSupported: true,
+    };
+    mockIPC((cmd) => {
+      if (cmd === 'list_profiles') return windowsListResult;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    expect(await listProfiles()).toEqual(windowsListResult);
+    mockIPC((cmd) => {
+      if (cmd === 'list_profiles') return linuxListResult;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    expect(await listProfiles()).toEqual(linuxListResult);
+
     expect(calls).toEqual([
       { cmd: 'list_profiles', payload: {} },
       { cmd: 'create_profile', payload: { name: 'Morning', steps: [profile.steps[0].action] } },

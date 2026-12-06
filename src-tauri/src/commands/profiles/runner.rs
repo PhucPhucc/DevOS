@@ -1,5 +1,3 @@
-#![cfg_attr(windows, allow(dead_code))]
-
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -40,7 +38,9 @@ pub(super) enum Reason {
     PriorStepFailed,
     PriorStepUnconfirmed,
     LaunchUnconfirmed,
+    #[cfg(any(target_os = "linux", test))]
     JobUnconfirmed,
+    #[cfg(target_os = "linux")]
     JobFailed,
     #[serde(untagged)]
     Error(ErrorCode),
@@ -90,7 +90,9 @@ struct StepResult {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Queued {
+    #[cfg(any(target_os = "linux", test))]
     Yes,
+    #[cfg(target_os = "linux")]
     Unknown,
 }
 
@@ -381,6 +383,35 @@ pub(super) fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("UTC timestamp")
+}
+
+#[cfg(test)]
+impl ProfileRunner {
+    pub(crate) fn begin_test_run(self: &Arc<Self>, profile: Profile, targets: Vec<String>) -> Id {
+        let profile_id = Id(Uuid::parse_str(&profile.summary.id).expect("uuid"));
+        self.reserve(profile_id)
+            .expect("reserve profile run")
+            .accept(profile, targets)
+            .expect("accept profile run")
+    }
+
+    pub(crate) async fn drive_test<T, Fut: Future<Output = Option<String>>>(
+        &self,
+        id: Id,
+        steps: Vec<T>,
+        mut execute: impl FnMut(T) -> Fut,
+    ) {
+        self.drive(id, steps, |step| {
+            let fut = execute(step);
+            async move { Outcome::Success(fut.await) }
+        })
+        .await;
+    }
+
+    pub(crate) fn snapshot_json(&self, id: Id) -> Option<serde_json::Value> {
+        self.snapshot(id)
+            .map(|run| serde_json::to_value(run).expect("serialize run"))
+    }
 }
 
 #[cfg(test)]

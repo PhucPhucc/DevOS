@@ -358,6 +358,49 @@ pub(crate) fn prompt_close_running_services(
     }
 }
 
+pub(crate) fn prompt_close_running_profile(owner: HWND) -> Result<bool, DialogError> {
+    if !is_valid_owner_hwnd(owner) {
+        return Err(DialogError::Unavailable);
+    }
+    let title_wide = wide_null("Profile running")?;
+    let instruction_wide = wide_null("Cancel this profile before quitting?")?;
+    let content_wide = wide_null(
+        "The current step may finish and earlier changes will stay applied. DevOS will skip remaining steps.",
+    )?;
+    let keep_open_wide = wide_null("Keep app open")?;
+    let cancel_quit_wide = wide_null("Cancel profile and continue quitting")?;
+
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL.0,
+            pszButtonText: PCWSTR(keep_open_wide.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDYES.0,
+            pszButtonText: PCWSTR(cancel_quit_wide.as_ptr()),
+        },
+    ];
+
+    // Plain-text only: `TDF_ENABLE_HYPERLINKS` is NEVER enabled; default button is `Keep app open` (`IDCANCEL`).
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title_wide.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: PCWSTR(instruction_wide.as_ptr()),
+        pszContent: PCWSTR(content_wide.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+
+    Ok(run_task_dialog(&config)? == IDYES.0)
+}
+
 pub(crate) fn show_warning_alert(
     owner: HWND,
     title: &str,
@@ -428,6 +471,8 @@ mod tests {
         );
         assert!(prompt_close_running_services(HWND::default(), "Active runs: 1").is_err());
         assert!(prompt_close_running_services(mock_sentinel, "Active runs: 1").is_err());
+        assert!(prompt_close_running_profile(HWND::default()).is_err());
+        assert!(prompt_close_running_profile(mock_sentinel).is_err());
         assert!(show_warning_alert(HWND::default(), "Title", "Instr", "Body").is_err());
         assert!(show_warning_alert(mock_sentinel, "Title", "Instr", "Body").is_err());
         assert!(wide_null("bad\0title").is_err());
