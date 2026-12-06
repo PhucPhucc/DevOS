@@ -216,8 +216,11 @@ export function matchesTrackedScriptCommand(
     return false;
   }
   const trimmedExec = executable.trim();
-  const slashIndex = trimmedExec.lastIndexOf('/');
-  const basename = slashIndex >= 0 ? trimmedExec.slice(slashIndex + 1) : trimmedExec;
+  const slashIndex = Math.max(trimmedExec.lastIndexOf('/'), trimmedExec.lastIndexOf('\\'));
+  const rawBasename = slashIndex >= 0 ? trimmedExec.slice(slashIndex + 1) : trimmedExec;
+  const basename = rawBasename.toLowerCase().endsWith('.exe')
+    ? rawBasename.slice(0, -4).toLowerCase()
+    : rawBasename;
   return packageRunners.has(basename) && args.length === 2 && args[0] === 'run' && args[1] === scriptName;
 }
 
@@ -301,8 +304,11 @@ export function formatRunStateBadge(run?: ServiceRun): {
 } {
   if (!run) return { label: 'Stopped', tone: 'neutral' };
   if (run.state === 'exited') {
-    if (run.outcomeReason === 'stopped' && run.signal === 'SIGTERM') {
-      return { label: 'Stopped (SIGTERM)', tone: 'neutral' };
+    if (
+      run.outcomeReason === 'stopped' &&
+      (run.signal === 'SIGTERM' || run.signal === 'CTRL_C')
+    ) {
+      return { label: `Stopped (${run.signal})`, tone: 'neutral' };
     }
     if (run.exitCode !== null) {
       return { label: `Exited (${run.exitCode})`, tone: 'neutral' };
@@ -490,6 +496,7 @@ const outcomeReasonText: Record<string, string> = {
   force_stopped: 'Force-stopped with SIGKILL.',
   forced_stop: 'Force-stopped with SIGKILL.',
   sigkill_sent_cleanup_pending: 'SIGKILL sent; waiting for process group cleanup.',
+  job_terminate_sent_cleanup_pending: 'Job termination sent; waiting for process group cleanup.',
   liveness_uncertain: 'Process group liveness could not be verified; retaining supervision.',
   post_exec_db_and_signal_failed:
     'Could not record run state or stop the process group after launch; retaining supervision.',
@@ -506,8 +513,17 @@ const outcomeReasonText: Record<string, string> = {
   spawn_failed: 'Failed to spawn process.',
 };
 
-export function formatOutcomeReason(reason: string | null): string | null {
+export function formatOutcomeReason(
+  reason: string | null,
+  signal?: string | null,
+): string | null {
   if (!reason) return null;
+  if ((reason === 'stopped' || reason === 'graceful_stop') && signal === 'CTRL_C') {
+    return 'Stopped gracefully after CTRL_C.';
+  }
+  if ((reason === 'force_stopped' || reason === 'forced_stop') && signal === 'JOB_TERMINATE') {
+    return 'Force-stopped via Job Object termination.';
+  }
   return outcomeReasonText[reason] ?? reason;
 }
 
@@ -606,8 +622,13 @@ export function formatForceStopFeedback(result: ForceStopResult): string {
         ? 'The process group had already exited before SIGKILL could be sent; finalizing exit status.'
         : 'The service had already exited before SIGKILL could be sent.';
     case 'signalSent':
-      return 'SIGKILL sent; waiting for process group cleanup.';
+      return result.run.outcomeReason === 'job_terminate_sent_cleanup_pending'
+        ? 'Job termination sent; waiting for process group cleanup.'
+        : 'SIGKILL sent; waiting for process group cleanup.';
     case 'forced':
+      if (result.run.outcomeReason === 'job_terminate_sent_cleanup_pending') {
+        return 'Job termination sent; waiting for process group cleanup.';
+      }
       if (
         isActiveRunState(result.run.state) ||
         result.run.outcomeReason === 'sigkill_sent_cleanup_pending'

@@ -2430,11 +2430,12 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
     .unwrap();
     assert_eq!(exited_res, json!({"outcome": "alreadyExited"}));
 
-    // Services read-only & supervisor unavailable on Windows preview
+    // Phase 12: Windows Owned Services supervisor & definition IPC are active.
     let defs = invoke(&main, "list_service_definitions", APP_ORIGIN, json!({})).unwrap();
     assert_eq!(defs["services"], json!([]));
     let runs = invoke(&main, "list_service_runs", APP_ORIGIN, json!({})).unwrap();
-    assert_eq!(runs["supervisorAvailable"], false);
+    assert_eq!(runs["supervisorAvailable"], true);
+    assert_eq!(runs["supervisorIssue"], json!(null));
     assert_eq!(runs["runs"], json!([]));
     let id = uuid::Uuid::new_v4();
     assert_eq!(
@@ -2455,7 +2456,7 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
             })
         )
         .unwrap_err()["code"],
-        "UNAVAILABLE"
+        "PROJECT_NOT_FOUND"
     );
     assert_eq!(
         invoke(
@@ -2478,8 +2479,42 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
         "INVALID_INPUT"
     );
     assert_eq!(
+        invoke(
+            &main,
+            "create_service_definition",
+            APP_ORIGIN,
+            json!({
+                "projectId": id,
+                "name": "BadShell",
+                "executable": "cmd.exe",
+                "args": ["/c", "echo hi"],
+                "relativeCwd": "",
+                "healthUrl": null,
+                "manifestSource": null,
+                "manifestScriptName": null,
+                "convertedFromScript": null
+            })
+        )
+        .unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
         invoke(&main, "start_service", APP_ORIGIN, json!({"serviceId": id})).unwrap_err()["code"],
-        "UNAVAILABLE"
+        "SERVICE_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(&main, "stop_service", APP_ORIGIN, json!({"runId": id})).unwrap_err()["code"],
+        "SERVICE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "force_stop_service",
+            APP_ORIGIN,
+            json!({"runId": id})
+        )
+        .unwrap_err()["code"],
+        "SERVICE_RUN_NOT_FOUND"
     );
     assert_eq!(
         invoke(
@@ -2490,6 +2525,16 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
         )
         .unwrap_err()["code"],
         "SERVICE_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        invoke(
+            &main,
+            "suggest_project_scripts",
+            APP_ORIGIN,
+            json!({"projectId": id})
+        )
+        .unwrap_err()["code"],
+        "PROJECT_NOT_FOUND"
     );
 }
 

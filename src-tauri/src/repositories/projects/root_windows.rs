@@ -12,18 +12,19 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
-            ERROR_SHARING_VIOLATION, HANDLE,
+            DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+            ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
-            GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-            GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING,
-            QueryDosDeviceW, VOLUME_NAME_DOS,
+            FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileIdInfo,
+            GETFINALPATHNAMEBYHANDLE_FLAGS, GetDriveTypeW, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
+            GetVolumeInformationByHandleW, OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_DOS,
         },
+        System::Threading::GetCurrentProcess,
     },
     core::PCWSTR,
 };
@@ -75,7 +76,7 @@ fn wide_null(value: &OsStr) -> Result<Vec<u16>, ProjectError> {
     Ok(wide)
 }
 
-fn is_reserved_dos_name(segment: &str) -> bool {
+pub(crate) fn is_reserved_dos_name(segment: &str) -> bool {
     let base = segment.split('.').next().unwrap_or(segment);
     RESERVED_DOS_NAMES
         .iter()
@@ -131,7 +132,7 @@ fn validate_windows_components(path: &Path) -> Result<(char, Vec<String>), Proje
     Ok((drive, segments))
 }
 
-fn verify_local_drive(drive: char) -> Result<(), ProjectError> {
+pub(crate) fn verify_local_drive(drive: char) -> Result<(), ProjectError> {
     let root_wide: Vec<u16> = format!("{drive}:\\\0").encode_utf16().collect();
     // SAFETY: `root_wide` is NUL-terminated UTF-16 drive root.
     let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_wide.as_ptr())) };
@@ -446,4 +447,309 @@ impl VerifiedRoot {
         }
         Some(found)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubdirOpenError {
+    Unavailable,
+    PermissionDenied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ManifestFileError {
+    Missing,
+    SymlinkRejected,
+    NotRegularFile,
+    PermissionDenied,
+    Unreadable,
+}
+
+fn duplicate_non_inheritable(handle: &OwnedHandle) -> Option<OwnedHandle> {
+    let mut dup = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `handle` is open.
+    unsafe {
+        let current = GetCurrentProcess();
+        DuplicateHandle(
+            current,
+            HANDLE(handle.as_raw_handle()),
+            current,
+            &mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+        if dup.is_invalid() {
+            return None;
+        }
+        Some(OwnedHandle::from_raw_handle(dup.0))
+    }
+}
+
+fn map_subdir_open_error(err: &windows::core::Error) -> SubdirOpenError {
+    let code = err.code().0 as u32 & 0xFFFF;
+    if code == ERROR_ACCESS_DENIED.0 || code == ERROR_SHARING_VIOLATION.0 {
+        SubdirOpenError::PermissionDenied
+    } else {
+        SubdirOpenError::Unavailable
+    }
+}
+
+fn map_manifest_open_error(err: &windows::core::Error) -> ManifestFileError {
+    let code = err.code().0 as u32 & 0xFFFF;
+    if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
+        ManifestFileError::Missing
+    } else if code == ERROR_ACCESS_DENIED.0 || code == ERROR_SHARING_VIOLATION.0 {
+        ManifestFileError::PermissionDenied
+    } else {
+        ManifestFileError::Unreadable
+    }
+}
+
+pub(crate) fn verify_and_open_subdir_beneath_root(
+    root_handle: &OwnedHandle,
+    project_canonical_path: &str,
+    relative_cwd: &str,
+) -> Result<(OwnedHandle, String), SubdirOpenError> {
+    let root_info = file_info(root_handle).map_err(|_| SubdirOpenError::Unavailable)?;
+    if (root_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        || (root_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return Err(SubdirOpenError::Unavailable);
+    }
+    let root_final = final_dos_path(root_handle).map_err(|_| SubdirOpenError::Unavailable)?;
+    if !root_final.eq_ignore_ascii_case(project_canonical_path) {
+        return Err(SubdirOpenError::Unavailable);
+    }
+    let (root_vol_serial, _) =
+        read_file_id_info(root_handle).map_err(|_| SubdirOpenError::Unavailable)?;
+    let (root_drive, root_segments) = validate_windows_components(Path::new(&root_final))
+        .map_err(|_| SubdirOpenError::Unavailable)?;
+    verify_local_drive(root_drive).map_err(|_| SubdirOpenError::Unavailable)?;
+
+    if relative_cwd.is_empty() {
+        let dup = duplicate_non_inheritable(root_handle).ok_or(SubdirOpenError::Unavailable)?;
+        return Ok((dup, project_canonical_path.to_owned()));
+    }
+
+    let mut rel_segments = Vec::new();
+    for segment in relative_cwd.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('\\')
+            || segment.contains(':')
+            || segment.contains('\0')
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
+            || is_reserved_dos_name(segment)
+        {
+            return Err(SubdirOpenError::Unavailable);
+        }
+        rel_segments.push(segment);
+    }
+    if rel_segments.is_empty() {
+        return Err(SubdirOpenError::Unavailable);
+    }
+
+    let mut current = PathBuf::from(&root_final);
+    let mut leaf_handle = None;
+    for (idx, segment) in rel_segments.iter().enumerate() {
+        current.push(segment);
+        let wide = wide_null(current.as_os_str()).map_err(|_| SubdirOpenError::Unavailable)?;
+        // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` blocks traversal
+        // across symlinks and NTFS junctions.
+        let raw = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|err| map_subdir_open_error(&err))?;
+        // SAFETY: `CreateFileW` returned a valid owned kernel handle.
+        let step_handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let info = file_info(&step_handle).map_err(|_| SubdirOpenError::Unavailable)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        {
+            return Err(SubdirOpenError::Unavailable);
+        }
+        let (step_vol_serial, _) =
+            read_file_id_info(&step_handle).map_err(|_| SubdirOpenError::Unavailable)?;
+        if step_vol_serial != root_vol_serial {
+            return Err(SubdirOpenError::Unavailable);
+        }
+        if idx + 1 == rel_segments.len() {
+            leaf_handle = Some(step_handle);
+        }
+    }
+
+    let leaf_handle = leaf_handle.ok_or(SubdirOpenError::Unavailable)?;
+    let leaf_final = final_dos_path(&leaf_handle).map_err(|_| SubdirOpenError::Unavailable)?;
+    let (leaf_drive, leaf_segments) = validate_windows_components(Path::new(&leaf_final))
+        .map_err(|_| SubdirOpenError::Unavailable)?;
+    if leaf_drive != root_drive || leaf_segments.len() != root_segments.len() + rel_segments.len() {
+        return Err(SubdirOpenError::Unavailable);
+    }
+
+    let joined_cwd = format!(
+        "{}\\{}",
+        project_canonical_path.trim_end_matches('\\'),
+        rel_segments.join("\\")
+    );
+    if !leaf_final.eq_ignore_ascii_case(&joined_cwd) {
+        return Err(SubdirOpenError::Unavailable);
+    }
+    Ok((leaf_handle, joined_cwd))
+}
+
+fn validate_single_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename != "."
+        && filename != ".."
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains(':')
+        && !filename.contains('\0')
+        && !filename.ends_with('.')
+        && !filename.ends_with(' ')
+        && !is_reserved_dos_name(filename)
+}
+
+pub(crate) fn probe_regular_file_beneath_root(
+    root_handle: &OwnedHandle,
+    filename: &str,
+) -> Result<OwnedHandle, ManifestFileError> {
+    if !validate_single_filename(filename) {
+        return Err(ManifestFileError::Unreadable);
+    }
+    let root_info = file_info(root_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    if (root_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        || (root_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    let root_final = final_dos_path(root_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    let (root_vol_serial, _) =
+        read_file_id_info(root_handle).map_err(|_| ManifestFileError::Unreadable)?;
+
+    let candidate = Path::new(&root_final).join(filename);
+    let wide = wide_null(candidate.as_os_str()).map_err(|_| ManifestFileError::Unreadable)?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
+    // opens files, directories, symlinks, and junctions without following reparse points so attributes
+    // can be classified accurately.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|err| map_manifest_open_error(&err))?;
+    // SAFETY: `CreateFileW` returned a valid owned kernel handle.
+    let probe_handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+
+    let info = file_info(&probe_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(ManifestFileError::NotRegularFile);
+    }
+    // SAFETY: `probe_handle` is open; `GetFileType` queries handle class without side effects.
+    if unsafe { GetFileType(HANDLE(probe_handle.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(ManifestFileError::NotRegularFile);
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    let (file_vol_serial, _) =
+        read_file_id_info(&probe_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    if file_vol_serial != root_vol_serial {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    let file_final = final_dos_path(&probe_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    let expected = format!("{}\\{}", root_final.trim_end_matches('\\'), filename);
+    if !file_final.eq_ignore_ascii_case(&expected) {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    Ok(probe_handle)
+}
+
+pub(crate) fn open_regular_file_for_read_beneath_root(
+    root_handle: &OwnedHandle,
+    filename: &str,
+) -> Result<(OwnedHandle, u64), ManifestFileError> {
+    let probe_handle = probe_regular_file_beneath_root(root_handle, filename)?;
+    let (probe_vol, probe_id) =
+        read_file_id_info(&probe_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    let root_final = final_dos_path(root_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    let candidate = Path::new(&root_final).join(filename);
+    let wide = wide_null(candidate.as_os_str()).map_err(|_| ManifestFileError::Unreadable)?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following
+    // reparse points on the read handle, and we re-verify `(VolumeSerialNumber, FileId)` below.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|err| map_manifest_open_error(&err))?;
+    // SAFETY: `CreateFileW` returned a valid owned kernel handle.
+    let read_handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+
+    let info = file_info(&read_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(ManifestFileError::NotRegularFile);
+    }
+    // SAFETY: `read_handle` is open.
+    if unsafe { GetFileType(HANDLE(read_handle.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(ManifestFileError::NotRegularFile);
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    let (read_vol, read_id) =
+        read_file_id_info(&read_handle).map_err(|_| ManifestFileError::Unreadable)?;
+    if read_vol != probe_vol || read_id != probe_id {
+        return Err(ManifestFileError::SymlinkRejected);
+    }
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok((read_handle, size))
+}
+
+pub(crate) fn read_handle_identity_fingerprint(
+    handle: &OwnedHandle,
+) -> Option<(u64, String, u64, u64, u64)> {
+    let info = file_info(handle).ok()?;
+    let (vol_serial, file_id_bytes) = read_file_id_info(handle).ok()?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    let creation_ticks = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    let last_write_ticks = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+        | u64::from(info.ftLastWriteTime.dwLowDateTime);
+    Some((
+        vol_serial,
+        format_hex_16(&file_id_bytes),
+        size,
+        creation_ticks,
+        last_write_ticks,
+    ))
 }

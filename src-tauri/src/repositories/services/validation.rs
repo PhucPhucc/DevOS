@@ -1,10 +1,13 @@
 use std::{
     ffi::OsStr,
-    fs,
-    os::fd::AsFd,
     path::{Component, Path, PathBuf},
 };
+#[cfg(target_os = "linux")]
+use std::{fs, os::fd::AsFd};
+#[cfg(windows)]
+use std::{os::windows::io::OwnedHandle, path::Prefix};
 
+#[cfg(target_os = "linux")]
 use rustix::{
     fs::{FileType, Mode, OFlags, ResolveFlags, openat2, stat},
     io::Errno,
@@ -15,6 +18,52 @@ use sha2::{Digest, Sha256};
 use tauri::Url;
 
 use super::{ServiceError, env::has_clean_path_bytes};
+#[cfg(windows)]
+use crate::repositories::projects::{SubdirOpenError, verify_and_open_subdir_beneath_root};
+
+#[cfg(windows)]
+pub(crate) const WINDOWS_DENIED_SHELL_STEMS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "msiexec",
+    "forfiles",
+    "pcalua",
+    "bash",
+    "sh",
+    "wsl",
+    "wslconfig",
+];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedExecutable {
+    pub program: String,
+    pub entrypoint_script: Option<String>,
+}
+
+impl ResolvedExecutable {
+    pub fn display_string(&self) -> String {
+        match &self.entrypoint_script {
+            Some(script) => format!("{} -> {}", self.program, script),
+            None => self.program.clone(),
+        }
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn launch_args(&self, user_args: &[String]) -> Vec<String> {
+        match &self.entrypoint_script {
+            Some(script) => std::iter::once(script.clone())
+                .chain(user_args.iter().cloned())
+                .collect(),
+            None => user_args.to_vec(),
+        }
+    }
+}
 
 pub const MAX_SERVICE_NAME_CHARS: usize = 80;
 pub const MAX_EXECUTABLE_BYTES: usize = 512;
@@ -113,6 +162,7 @@ pub fn validate_name(raw: &str) -> Result<String, ServiceError> {
     Ok(trimmed.to_owned())
 }
 
+#[cfg(target_os = "linux")]
 pub fn validate_executable_input(raw: &str) -> Result<String, ServiceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -160,6 +210,173 @@ pub fn validate_executable_input(raw: &str) -> Result<String, ServiceError> {
     }
 }
 
+#[cfg(windows)]
+fn is_reserved_dos_name(segment: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let base = segment.split('.').next().unwrap_or(segment);
+    RESERVED.iter().any(|r| base.eq_ignore_ascii_case(r))
+}
+
+#[cfg(windows)]
+pub(crate) fn is_denied_windows_shell_stem(stem: &str) -> bool {
+    WINDOWS_DENIED_SHELL_STEMS
+        .iter()
+        .any(|denied| stem.eq_ignore_ascii_case(denied))
+}
+
+#[cfg(windows)]
+fn validate_windows_executable_filename(
+    file_name: &str,
+    require_exe_ext: bool,
+) -> Result<(), ServiceError> {
+    if file_name.is_empty()
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.contains(':')
+        || is_reserved_dos_name(file_name)
+    {
+        return Err(ServiceError::InvalidInput(
+            "Executable must be a valid command name or absolute Windows .exe path.",
+        ));
+    }
+
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (file_name, None),
+    };
+    if stem.is_empty() {
+        return Err(ServiceError::InvalidInput(
+            "Executable must be a valid command name or absolute Windows .exe path.",
+        ));
+    }
+    if is_denied_windows_shell_stem(stem) {
+        return Err(ServiceError::InvalidInput(
+            "Shells and script hosts cannot be configured as a service executable.",
+        ));
+    }
+    match ext {
+        Some(ext) if ext.eq_ignore_ascii_case("exe") => Ok(()),
+        Some(_) => Err(ServiceError::InvalidInput(
+            "Batch scripts, PowerShell scripts, and non-.exe shims cannot be configured as a service executable.",
+        )),
+        None if require_exe_ext => Err(ServiceError::InvalidInput(
+            "Absolute executable paths on Windows must target a .exe binary.",
+        )),
+        None => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+pub fn validate_executable_input(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_EXECUTABLE_BYTES
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || has_forbidden_control_or_bidi(trimmed)
+    {
+        return Err(ServiceError::InvalidInput(
+            "Executable must be a valid command name or absolute Windows .exe path.",
+        ));
+    }
+    if trimmed.starts_with(r"\\") {
+        return Err(ServiceError::InvalidInput(
+            "UNC, device, and verbatim paths cannot be configured as a service executable.",
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        let mut components = path.components();
+        let drive = match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) => (letter as char).to_ascii_uppercase(),
+                _ => {
+                    return Err(ServiceError::InvalidInput(
+                        "Executable path must use a local drive letter.",
+                    ));
+                }
+            },
+            _ => {
+                return Err(ServiceError::InvalidInput(
+                    "Executable path must use a local drive letter.",
+                ));
+            }
+        };
+        if !matches!(components.next(), Some(Component::RootDir)) {
+            return Err(ServiceError::InvalidInput(
+                "Executable path must be an absolute local path.",
+            ));
+        }
+        let mut segments = Vec::new();
+        for component in components {
+            match component {
+                Component::Normal(seg) => {
+                    let text = seg.to_str().ok_or(ServiceError::InvalidInput(
+                        "Executable path must be valid UTF-8.",
+                    ))?;
+                    if text.is_empty()
+                        || text.ends_with('.')
+                        || text.ends_with(' ')
+                        || text.contains(':')
+                        || is_reserved_dos_name(text)
+                    {
+                        return Err(ServiceError::InvalidInput(
+                            "Executable path contains an invalid Windows path segment.",
+                        ));
+                    }
+                    segments.push(text.to_owned());
+                }
+                _ => {
+                    return Err(ServiceError::InvalidInput(
+                        "Absolute executable path cannot contain relative or parent segments.",
+                    ));
+                }
+            }
+        }
+        let Some(file_name) = segments.last() else {
+            return Err(ServiceError::InvalidInput(
+                "Executable path cannot be a drive root.",
+            ));
+        };
+        validate_windows_executable_filename(file_name, true)?;
+        return Ok(format!("{drive}:\\{}", segments.join("\\")));
+    }
+
+    if trimmed.contains('\\') || trimmed.contains(':') {
+        return Err(ServiceError::InvalidInput(
+            "Executable must be a single command name or an absolute Windows .exe path.",
+        ));
+    }
+
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {
+            validate_windows_executable_filename(trimmed, false)?;
+            Ok(trimmed.to_owned())
+        }
+        _ => Err(ServiceError::InvalidInput(
+            "Executable must be a single command name or an absolute Windows .exe path.",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn resolve_executable_spec(
+    executable: &str,
+    path_env: Option<&OsStr>,
+) -> Result<ResolvedExecutable, ServiceError> {
+    let program = resolve_executable(executable, path_env)?;
+    Ok(ResolvedExecutable {
+        program,
+        entrypoint_script: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
 pub fn resolve_executable(
     executable: &str,
     path_env: Option<&OsStr>,
@@ -174,6 +391,7 @@ pub fn resolve_executable(
     )
 }
 
+#[cfg(target_os = "linux")]
 pub fn resolve_executable_for_uid(
     executable: &str,
     path_env: Option<&OsStr>,
@@ -184,6 +402,7 @@ pub fn resolve_executable_for_uid(
     resolve_executable_for_ids(executable, path_env, expected_uid, effective_gid)
 }
 
+#[cfg(target_os = "linux")]
 pub fn resolve_executable_for_ids(
     executable: &str,
     path_env: Option<&OsStr>,
@@ -214,6 +433,7 @@ pub fn resolve_executable_for_ids(
     Err(ServiceError::ExecutableNotFound)
 }
 
+#[cfg(target_os = "linux")]
 fn check_executable_file(
     candidate: &Path,
     effective_uid: u32,
@@ -239,6 +459,175 @@ fn check_executable_file(
         return None;
     }
     canonical.into_os_string().into_string().ok()
+}
+
+#[cfg(windows)]
+pub fn resolve_executable(
+    executable: &str,
+    path_env: Option<&OsStr>,
+) -> Result<String, ServiceError> {
+    resolve_executable_spec(executable, path_env).map(|spec| spec.display_string())
+}
+
+#[cfg(windows)]
+pub fn resolve_executable_spec(
+    executable: &str,
+    path_env: Option<&OsStr>,
+) -> Result<ResolvedExecutable, ServiceError> {
+    let normalized = validate_executable_input(executable)?;
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        let program = check_windows_pe_binary(path).ok_or(ServiceError::ExecutableNotFound)?;
+        return Ok(ResolvedExecutable {
+            program,
+            entrypoint_script: None,
+        });
+    }
+
+    let Some(path_env) = path_env else {
+        return Err(ServiceError::ExecutableNotFound);
+    };
+    let clean_dirs: Vec<PathBuf> = std::env::split_paths(path_env)
+        .filter(|dir| !dir.as_os_str().is_empty() && has_clean_path_bytes(dir))
+        .collect();
+
+    let has_exe_ext =
+        normalized.len() > 4 && normalized[normalized.len() - 4..].eq_ignore_ascii_case(".exe");
+    let exe_name = if has_exe_ext {
+        normalized.clone()
+    } else {
+        format!("{normalized}.exe")
+    };
+
+    if let Some(program) = resolve_windows_exe_in_dirs(&exe_name, &clean_dirs) {
+        return Ok(ResolvedExecutable {
+            program,
+            entrypoint_script: None,
+        });
+    }
+
+    // Shell-free static runner fallback for npm/pnpm/yarn when only .cmd/.ps1 shims exist:
+    // resolve a verified `node.exe` and a verified canonical JS CLI entrypoint directly.
+    let runner_stem = if has_exe_ext {
+        &normalized[..normalized.len() - 4]
+    } else {
+        normalized.as_str()
+    };
+    let runner_kind = if runner_stem.eq_ignore_ascii_case("npm") {
+        Some("npm")
+    } else if runner_stem.eq_ignore_ascii_case("pnpm") {
+        Some("pnpm")
+    } else if runner_stem.eq_ignore_ascii_case("yarn") {
+        Some("yarn")
+    } else {
+        None
+    };
+
+    if let Some(runner) = runner_kind
+        && let Some(node_exe) = resolve_windows_exe_in_dirs("node.exe", &clean_dirs)
+        && let Some(entrypoint) =
+            resolve_windows_js_runner_entrypoint(runner, &node_exe, &clean_dirs)
+    {
+        return Ok(ResolvedExecutable {
+            program: node_exe,
+            entrypoint_script: Some(entrypoint),
+        });
+    }
+
+    Err(ServiceError::ExecutableNotFound)
+}
+
+#[cfg(windows)]
+fn resolve_windows_exe_in_dirs(exe_name: &str, dirs: &[PathBuf]) -> Option<String> {
+    for directory in dirs {
+        let candidate = directory.join(exe_name);
+        if let Some(resolved) = check_windows_pe_binary(&candidate) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn check_windows_pe_binary(candidate: &Path) -> Option<String> {
+    let ext = candidate.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let (_handle, canonical) =
+        super::win_trust::open_trusted_windows_regular_file(candidate, true)?;
+    let lower = canonical.to_ascii_lowercase();
+    if lower.contains(r"\microsoft\windowsapps\")
+        || lower.ends_with(r"\appinstallerpythonredirector.exe")
+    {
+        return None;
+    }
+    let canon_path = Path::new(&canonical);
+    let file_name = canon_path.file_name()?.to_str()?;
+    validate_windows_executable_filename(file_name, true).ok()?;
+    Some(canonical)
+}
+
+#[cfg(windows)]
+fn check_windows_js_entrypoint(candidate: &Path) -> Option<String> {
+    let ext = candidate.extension()?.to_str()?;
+    if !(ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("cjs")
+        || ext.eq_ignore_ascii_case("mjs"))
+    {
+        return None;
+    }
+    let parent = candidate.parent()?;
+    super::win_trust::validate_trusted_windows_dir(parent)?;
+    let (_handle, canonical) =
+        super::win_trust::open_trusted_windows_regular_file(candidate, true)?;
+    Some(canonical)
+}
+
+#[cfg(windows)]
+fn resolve_windows_js_runner_entrypoint(
+    runner: &str,
+    node_exe: &str,
+    dirs: &[PathBuf],
+) -> Option<String> {
+    let node_dir = Path::new(node_exe).parent().map(Path::to_path_buf);
+    let mut search_bases: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    if let Some(ref nd) = node_dir
+        && !search_bases.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&nd.to_string_lossy())
+        })
+    {
+        search_bases.push(nd.as_path());
+    }
+
+    let relative_candidates: &[&str] = match runner {
+        "npm" => &[
+            r"node_modules\npm\bin\npm-cli.js",
+            r"node_modules\corepack\dist\npm.js",
+        ],
+        "pnpm" => &[
+            r"node_modules\pnpm\bin\pnpm.cjs",
+            r".tools\pnpm\bin\pnpm.cjs",
+            r"node_modules\corepack\dist\pnpm.js",
+        ],
+        "yarn" => &[
+            r"node_modules\yarn\bin\yarn.js",
+            r"node_modules\corepack\dist\yarn.js",
+        ],
+        _ => return None,
+    };
+
+    for rel in relative_candidates {
+        for base in &search_bases {
+            let candidate = base.join(rel);
+            if let Some(canonical) = check_windows_js_entrypoint(&candidate) {
+                return Some(canonical);
+            }
+        }
+    }
+    None
 }
 
 pub fn validate_args(args: &[String]) -> Result<Vec<String>, ServiceError> {
@@ -281,10 +670,25 @@ pub fn validate_relative_cwd(raw: &str) -> Result<String, ServiceError> {
         ));
     }
 
-    let mut normalized = PathBuf::new();
+    let mut normalized = Vec::new();
     for component in path.components() {
         match component {
-            Component::Normal(segment) => normalized.push(segment),
+            Component::Normal(segment) => {
+                let text = segment.to_str().ok_or(ServiceError::InvalidInput(
+                    "Working folder must be valid UTF-8.",
+                ))?;
+                #[cfg(windows)]
+                if text.ends_with('.')
+                    || text.ends_with(' ')
+                    || text.contains(':')
+                    || is_reserved_dos_name(text)
+                {
+                    return Err(ServiceError::InvalidInput(
+                        "Working folder contains an invalid Windows folder name.",
+                    ));
+                }
+                normalized.push(text);
+            }
             _ => {
                 return Err(ServiceError::InvalidInput(
                     "Working folder cannot contain '.' or '..' segments.",
@@ -292,12 +696,10 @@ pub fn validate_relative_cwd(raw: &str) -> Result<String, ServiceError> {
             }
         }
     }
-    normalized
-        .into_os_string()
-        .into_string()
-        .map_err(|_| ServiceError::InvalidInput("Working folder must be valid UTF-8."))
+    Ok(normalized.join("/"))
 }
 
+#[cfg(target_os = "linux")]
 pub fn verify_cwd_beneath_root(
     root_fd: impl AsFd,
     project_canonical_path: &str,
@@ -321,6 +723,21 @@ pub fn verify_cwd_beneath_root(
         _ => ServiceError::CwdUnavailable,
     })?;
     Ok(format!("{project_canonical_path}/{relative_cwd}"))
+}
+
+#[cfg(windows)]
+pub fn verify_cwd_beneath_root(
+    root_handle: &OwnedHandle,
+    project_canonical_path: &str,
+    relative_cwd: &str,
+) -> Result<String, ServiceError> {
+    let (_handle, verified_cwd) =
+        verify_and_open_subdir_beneath_root(root_handle, project_canonical_path, relative_cwd)
+            .map_err(|error| match error {
+                SubdirOpenError::PermissionDenied => ServiceError::CwdPermissionDenied,
+                SubdirOpenError::Unavailable => ServiceError::CwdUnavailable,
+            })?;
+    Ok(verified_cwd)
 }
 
 pub fn validate_health_url(raw: Option<&str>) -> Result<Option<String>, ServiceError> {
@@ -381,7 +798,22 @@ pub fn validate_manifest_binding(
                 .ok_or(ServiceError::InvalidInput(
                     "Tracked package.json scripts must use bun, pnpm, yarn, or npm.",
                 ))?;
-            if !ALLOWED_PACKAGE_RUNNERS.contains(&runner) {
+            #[cfg(target_os = "linux")]
+            let runner_allowed = ALLOWED_PACKAGE_RUNNERS.contains(&runner);
+            #[cfg(windows)]
+            let runner_allowed = {
+                let stem = if runner.len() > 4
+                    && runner[runner.len() - 4..].eq_ignore_ascii_case(".exe")
+                {
+                    &runner[..runner.len() - 4]
+                } else {
+                    runner
+                };
+                ALLOWED_PACKAGE_RUNNERS
+                    .iter()
+                    .any(|allowed| stem.eq_ignore_ascii_case(allowed))
+            };
+            if !runner_allowed {
                 return Err(ServiceError::InvalidInput(
                     "Tracked package.json scripts must use bun, pnpm, yarn, or npm.",
                 ));
@@ -407,6 +839,7 @@ pub struct ApprovalDigestInput<'a> {
     pub project_root_identity: Option<&'a str>,
     pub executable: &'a str,
     pub resolved_executable: &'a str,
+    pub resolved_entrypoint: Option<&'a str>,
     pub args: &'a [String],
     pub relative_cwd: &'a str,
     pub verified_cwd: &'a str,
@@ -417,13 +850,15 @@ pub struct ApprovalDigestInput<'a> {
 }
 
 pub fn compute_approval_digest(input: &ApprovalDigestInput<'_>) -> String {
-    let payload = match input
-        .project_root_identity
-        .filter(|identity| identity.starts_with("btrfs:v1:"))
-    {
-        Some(btrfs_identity) => json!([
+    let stable_identity = input.project_root_identity.filter(|identity| {
+        identity.starts_with("btrfs:v1:")
+            || identity.starts_with("ntfs:v1:")
+            || identity.starts_with("refs:v1:")
+    });
+    let payload = match (stable_identity, input.resolved_entrypoint) {
+        (Some(root_identity), None) => json!([
             input.project_id,
-            btrfs_identity,
+            root_identity,
             input.executable,
             input.resolved_executable,
             input.args,
@@ -434,13 +869,43 @@ pub fn compute_approval_digest(input: &ApprovalDigestInput<'_>) -> String {
             input.manifest_script_name,
             input.script_sha256,
         ]),
-        None => json!([
+        (Some(root_identity), Some(entrypoint)) => json!([
+            input.project_id,
+            root_identity,
+            input.executable,
+            input.resolved_executable,
+            entrypoint,
+            input.args,
+            input.relative_cwd,
+            input.verified_cwd,
+            input.health_url,
+            input.manifest_source.map(ManifestSource::as_str),
+            input.manifest_script_name,
+            input.script_sha256,
+        ]),
+        (None, None) => json!([
             input.project_id,
             input.project_device,
             input.project_inode,
             input.project_birth_time,
             input.executable,
             input.resolved_executable,
+            input.args,
+            input.relative_cwd,
+            input.verified_cwd,
+            input.health_url,
+            input.manifest_source.map(ManifestSource::as_str),
+            input.manifest_script_name,
+            input.script_sha256,
+        ]),
+        (None, Some(entrypoint)) => json!([
+            input.project_id,
+            input.project_device,
+            input.project_inode,
+            input.project_birth_time,
+            input.executable,
+            input.resolved_executable,
+            entrypoint,
             input.args,
             input.relative_cwd,
             input.verified_cwd,

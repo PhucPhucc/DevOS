@@ -1,11 +1,10 @@
-use std::{
-    collections::HashMap,
-    ffi::OsStr,
-    fs::File,
-    io::Read,
-    os::fd::{AsFd, OwnedFd},
-};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
+use std::{collections::HashMap, ffi::OsStr, fs::File, io::Read};
 
+#[cfg(target_os = "linux")]
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, ResolveFlags},
     io::Errno,
@@ -17,6 +16,34 @@ use super::{
     env::ExecutionEnv,
     validation::{display_text, is_valid_manifest_script_name, resolve_executable},
 };
+#[cfg(windows)]
+use crate::repositories::projects::{
+    ManifestFileError, open_regular_file_for_read_beneath_root, probe_regular_file_beneath_root,
+};
+
+#[cfg(target_os = "linux")]
+pub trait VerifiedProjectDir: AsFd {}
+#[cfg(target_os = "linux")]
+impl<T: AsFd> VerifiedProjectDir for T {}
+
+#[cfg(windows)]
+pub trait VerifiedProjectDir {
+    fn as_verified_handle(&self) -> &OwnedHandle;
+}
+
+#[cfg(windows)]
+impl VerifiedProjectDir for OwnedHandle {
+    fn as_verified_handle(&self) -> &OwnedHandle {
+        self
+    }
+}
+
+#[cfg(windows)]
+impl VerifiedProjectDir for &OwnedHandle {
+    fn as_verified_handle(&self) -> &OwnedHandle {
+        self
+    }
+}
 
 pub const MAX_PACKAGE_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_SCRIPT_SUGGESTIONS: usize = 128;
@@ -80,7 +107,7 @@ pub enum PackageJsonRead {
     Failure(ManifestReadStatus),
 }
 
-pub fn infer_runner(root_fd: impl AsFd) -> (&'static str, RunnerSource) {
+pub fn infer_runner(root: impl VerifiedProjectDir) -> (&'static str, RunnerSource) {
     for (filename, runner) in [
         ("bun.lock", "bun"),
         ("bun.lockb", "bun"),
@@ -88,9 +115,12 @@ pub fn infer_runner(root_fd: impl AsFd) -> (&'static str, RunnerSource) {
         ("yarn.lock", "yarn"),
         ("package-lock.json", "npm"),
     ] {
-        if let Ok(stat) = fs::statat(&root_fd, filename, AtFlags::SYMLINK_NOFOLLOW)
-            && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-        {
+        #[cfg(target_os = "linux")]
+        let found = fs::statat(&root, filename, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile);
+        #[cfg(windows)]
+        let found = probe_regular_file_beneath_root(root.as_verified_handle(), filename).is_ok();
+        if found {
             return (runner, RunnerSource::Lockfile);
         }
     }
@@ -98,10 +128,10 @@ pub fn infer_runner(root_fd: impl AsFd) -> (&'static str, RunnerSource) {
 }
 
 pub fn infer_runner_with_env(
-    root_fd: impl AsFd,
+    root: impl VerifiedProjectDir,
     path_env: Option<&OsStr>,
 ) -> (&'static str, RunnerSource) {
-    let (runner, source) = infer_runner(root_fd);
+    let (runner, source) = infer_runner(root);
     if source == RunnerSource::Lockfile {
         return (runner, RunnerSource::Lockfile);
     }
@@ -113,51 +143,93 @@ pub fn infer_runner_with_env(
     ("bun", RunnerSource::Default)
 }
 
-pub fn read_package_json_scripts(root_fd: impl AsFd) -> PackageJsonRead {
-    let fd: OwnedFd = match fs::openat2(
-        root_fd,
-        "package.json",
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-        ResolveFlags::BENEATH
-            | ResolveFlags::NO_SYMLINKS
-            | ResolveFlags::NO_MAGICLINKS
-            | ResolveFlags::NO_XDEV,
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT | Errno::NOTDIR) => {
-            return PackageJsonRead::Failure(ManifestReadStatus::Missing);
-        }
-        Err(Errno::LOOP | Errno::XDEV) => {
-            return PackageJsonRead::Failure(ManifestReadStatus::SymlinkRejected);
-        }
-        Err(Errno::ACCESS | Errno::PERM) => {
-            return PackageJsonRead::Failure(ManifestReadStatus::PermissionDenied);
-        }
-        Err(Errno::NXIO) => {
+pub fn read_package_json_scripts(root: impl VerifiedProjectDir) -> PackageJsonRead {
+    #[cfg(target_os = "linux")]
+    let bytes = {
+        let fd: OwnedFd = match fs::openat2(
+            root,
+            "package.json",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH
+                | ResolveFlags::NO_SYMLINKS
+                | ResolveFlags::NO_MAGICLINKS
+                | ResolveFlags::NO_XDEV,
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::Missing);
+            }
+            Err(Errno::LOOP | Errno::XDEV) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::SymlinkRejected);
+            }
+            Err(Errno::ACCESS | Errno::PERM) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::PermissionDenied);
+            }
+            Err(Errno::NXIO) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::NotRegularFile);
+            }
+            Err(_) => return PackageJsonRead::Failure(ManifestReadStatus::Unreadable),
+        };
+
+        let Ok(stat) = fs::fstat(&fd) else {
+            return PackageJsonRead::Failure(ManifestReadStatus::Unreadable);
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return PackageJsonRead::Failure(ManifestReadStatus::NotRegularFile);
         }
-        Err(_) => return PackageJsonRead::Failure(ManifestReadStatus::Unreadable),
+        if stat.st_size < 0 || stat.st_size as usize > MAX_PACKAGE_JSON_BYTES {
+            return PackageJsonRead::Failure(ManifestReadStatus::TooLarge);
+        }
+
+        let mut bytes = Vec::with_capacity((stat.st_size as usize).min(MAX_PACKAGE_JSON_BYTES) + 1);
+        if File::from(fd)
+            .take((MAX_PACKAGE_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return PackageJsonRead::Failure(ManifestReadStatus::Unreadable);
+        }
+        bytes
     };
 
-    let Ok(stat) = fs::fstat(&fd) else {
-        return PackageJsonRead::Failure(ManifestReadStatus::Unreadable);
+    #[cfg(windows)]
+    let bytes = {
+        let (handle, size) = match open_regular_file_for_read_beneath_root(
+            root.as_verified_handle(),
+            "package.json",
+        ) {
+            Ok(opened) => opened,
+            Err(ManifestFileError::Missing) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::Missing);
+            }
+            Err(ManifestFileError::SymlinkRejected) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::SymlinkRejected);
+            }
+            Err(ManifestFileError::NotRegularFile) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::NotRegularFile);
+            }
+            Err(ManifestFileError::PermissionDenied) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::PermissionDenied);
+            }
+            Err(ManifestFileError::Unreadable) => {
+                return PackageJsonRead::Failure(ManifestReadStatus::Unreadable);
+            }
+        };
+        if size > MAX_PACKAGE_JSON_BYTES as u64 {
+            return PackageJsonRead::Failure(ManifestReadStatus::TooLarge);
+        }
+        let mut bytes = Vec::with_capacity((size as usize).min(MAX_PACKAGE_JSON_BYTES) + 1);
+        if File::from(handle)
+            .take((MAX_PACKAGE_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return PackageJsonRead::Failure(ManifestReadStatus::Unreadable);
+        }
+        bytes
     };
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return PackageJsonRead::Failure(ManifestReadStatus::NotRegularFile);
-    }
-    if stat.st_size < 0 || stat.st_size as usize > MAX_PACKAGE_JSON_BYTES {
-        return PackageJsonRead::Failure(ManifestReadStatus::TooLarge);
-    }
 
-    let mut bytes = Vec::with_capacity((stat.st_size as usize).min(MAX_PACKAGE_JSON_BYTES) + 1);
-    if File::from(fd)
-        .take((MAX_PACKAGE_JSON_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return PackageJsonRead::Failure(ManifestReadStatus::Unreadable);
-    }
     if bytes.len() > MAX_PACKAGE_JSON_BYTES {
         return PackageJsonRead::Failure(ManifestReadStatus::TooLarge);
     }
@@ -193,18 +265,25 @@ pub fn read_package_json_scripts(root_fd: impl AsFd) -> PackageJsonRead {
     PackageJsonRead::Ok(entries)
 }
 
-pub fn suggest_scripts(project_id: &str, root_fd: impl AsFd) -> ProjectScriptsDto {
+pub fn suggest_scripts(project_id: &str, root: impl VerifiedProjectDir) -> ProjectScriptsDto {
     let exec_env = ExecutionEnv::from_process();
-    suggest_scripts_with_env(project_id, root_fd, exec_env.path_os.as_deref())
+    suggest_scripts_with_env(project_id, root, exec_env.path_os.as_deref())
 }
 
 pub fn suggest_scripts_with_env(
     project_id: &str,
-    root_fd: impl AsFd,
+    root: impl VerifiedProjectDir,
     path_env: Option<&OsStr>,
 ) -> ProjectScriptsDto {
-    let (runner, runner_source) = infer_runner_with_env(&root_fd, path_env);
-    match read_package_json_scripts(&root_fd) {
+    #[cfg(target_os = "linux")]
+    let (runner, runner_source) = infer_runner_with_env(&root, path_env);
+    #[cfg(windows)]
+    let (runner, runner_source) = infer_runner_with_env(root.as_verified_handle(), path_env);
+    #[cfg(target_os = "linux")]
+    let read_result = read_package_json_scripts(&root);
+    #[cfg(windows)]
+    let read_result = read_package_json_scripts(root.as_verified_handle());
+    match read_result {
         PackageJsonRead::Failure(status) => ProjectScriptsDto {
             project_id: project_id.to_owned(),
             status,
@@ -256,13 +335,13 @@ pub fn suggest_scripts_with_env(
 }
 
 pub fn read_script_entry(
-    root_fd: impl AsFd,
+    root: impl VerifiedProjectDir,
     script_name: &str,
 ) -> Result<Option<ScriptEntry>, ManifestReadStatus> {
     if !is_valid_manifest_script_name(script_name) {
         return Ok(None);
     }
-    match read_package_json_scripts(root_fd) {
+    match read_package_json_scripts(root) {
         PackageJsonRead::Failure(status) => Err(status),
         PackageJsonRead::Ok(entries) => {
             let pre_key = format!("pre{script_name}");

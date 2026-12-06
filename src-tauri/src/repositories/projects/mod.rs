@@ -20,6 +20,12 @@ use root::parse_btrfs_v1;
 use root::parse_windows_fs_v1;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use root::{DirStat, FilesystemProbe, RootProbe, linux_stat_dir};
+#[cfg(windows)]
+pub(crate) use root::{
+    ManifestFileError, SubdirOpenError, open_regular_file_for_read_beneath_root,
+    probe_regular_file_beneath_root, read_handle_identity_fingerprint,
+    verify_and_open_subdir_beneath_root, verify_local_drive,
+};
 use root::{RootIdentity, VerifiedRoot, selected_path};
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -344,7 +350,6 @@ impl<'a> ProjectRepository<'a> {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn with_probe(pool: &'a SqlitePool, probe: Probe) -> Self {
         Self { pool, probe }
     }

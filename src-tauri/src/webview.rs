@@ -434,15 +434,27 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
             #[cfg(windows)]
             {
                 async_runtime::spawn(async move {
-                    let _modal_guard = modal_guard;
-                    let _ = supervisor.begin_close_check().await;
-                    allow_close.store(true, Ordering::SeqCst);
-                    if window_for_prompt.close().is_ok() {
-                        return;
-                    }
-                    allow_close.store(false, Ordering::SeqCst);
-                    supervisor.reopen_start_admission();
-                    closing_prompt_open.store(false, Ordering::SeqCst);
+                    let win_close = window_for_prompt.clone();
+                    let win_prompt = window_for_prompt.clone();
+                    let win_stop_err = window_for_prompt.clone();
+                    let win_leave_err = window_for_prompt.clone();
+                    run_close_request_flow(
+                        &supervisor,
+                        &allow_close,
+                        &closing_prompt_open,
+                        modal_guard,
+                        move || win_close.close().is_ok(),
+                        async move |active_count| {
+                            prompt_close_with_running_services(&win_prompt, active_count).await
+                        },
+                        async move || {
+                            show_stop_all_failed_dialog(&win_stop_err).await;
+                        },
+                        async move |detail| {
+                            show_leave_running_failed_dialog(&win_leave_err, &detail).await;
+                        },
+                    )
+                    .await;
                 });
             }
         }
@@ -465,7 +477,6 @@ pub fn build_main_window<R: Runtime>(app: &App<R>, storage_ready: bool) -> tauri
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShutdownChoice {
     StopAndQuit,
@@ -473,14 +484,13 @@ enum ShutdownChoice {
     Cancel,
 }
 
-#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn run_close_request_flow(
     supervisor: &ServiceSupervisor,
     allow_close: &AtomicBool,
     closing_prompt_open: &AtomicBool,
     modal_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    dotfile_writes: Option<&DotfileWriteGate>,
+    #[cfg(target_os = "linux")] dotfile_writes: Option<&DotfileWriteGate>,
     close_window: impl FnOnce() -> bool,
     prompt_choice: impl AsyncFnOnce(usize) -> ShutdownChoice,
     on_stop_failed: impl AsyncFnOnce(),
@@ -516,6 +526,7 @@ async fn run_close_request_flow(
         }
     };
     if should_close {
+        #[cfg(target_os = "linux")]
         if let Some(writes) = dotfile_writes {
             writes.prepare_to_close().await;
         }
@@ -524,6 +535,7 @@ async fn run_close_request_flow(
             return;
         }
         allow_close.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
         if let Some(writes) = dotfile_writes {
             writes.reopen();
         }
@@ -566,7 +578,6 @@ async fn profile_close_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>, stal
     receiver.recv().await.unwrap_or(false)
 }
 
-#[cfg(target_os = "linux")]
 fn format_close_prompt_description(active_count: usize) -> String {
     let count = active_count.max(1);
     let plural = if count == 1 {
@@ -574,9 +585,102 @@ fn format_close_prompt_description(active_count: usize) -> String {
     } else {
         "Owned services are still active."
     };
-    format!(
-        "{plural} Active runs: {count}.\n\nStopping services sends SIGTERM to each service process group (5-second timeout). Leaving them running marks their DevOS state unknown while keeping them alive outside DevOS."
-    )
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{plural} Active runs: {count}.\n\nStopping services sends SIGTERM to each service process group (5-second timeout). Leaving them running marks their DevOS state unknown while keeping them alive outside DevOS."
+        )
+    }
+    #[cfg(windows)]
+    {
+        format!(
+            "{plural} Active runs: {count}.\n\nStopping services sends a graceful stop signal (WM_CLOSE / CTRL_C, 5-second timeout) to each service. Leaving them running detaches their Job Objects and marks their DevOS state unknown while keeping them alive outside DevOS."
+        )
+    }
+}
+
+#[cfg(windows)]
+async fn prompt_close_with_running_services<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    active_count: usize,
+) -> ShutdownChoice {
+    let (sender, mut receiver) = async_runtime::channel(1);
+    let win = window.clone();
+    if window
+        .run_on_main_thread(move || {
+            let Some(owner) = real_hwnd(&win.as_ref().window()) else {
+                let _ = sender.try_send(ShutdownChoice::Cancel);
+                return;
+            };
+            let description = format_close_prompt_description(active_count);
+            let choice =
+                match crate::windows_dialogs::prompt_close_running_services(owner, &description) {
+                    Ok(crate::windows_dialogs::ClosePromptChoice::StopAndQuit) => {
+                        ShutdownChoice::StopAndQuit
+                    }
+                    Ok(crate::windows_dialogs::ClosePromptChoice::LeaveRunningAndQuit) => {
+                        ShutdownChoice::LeaveRunningAndQuit
+                    }
+                    _ => ShutdownChoice::Cancel,
+                };
+            let _ = sender.try_send(choice);
+        })
+        .is_err()
+    {
+        return ShutdownChoice::Cancel;
+    }
+    receiver.recv().await.unwrap_or(ShutdownChoice::Cancel)
+}
+
+#[cfg(windows)]
+async fn show_stop_all_failed_dialog<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    let (sender, mut receiver) = async_runtime::channel(1);
+    let win = window.clone();
+    if window
+        .run_on_main_thread(move || {
+            if let Some(owner) = real_hwnd(&win.as_ref().window()) {
+                let _ = crate::windows_dialogs::show_warning_alert(
+                    owner,
+                    "Services still running",
+                    "DevOS stayed open because services did not stop in time",
+                    "One or more owned services did not exit within the 5-second graceful stop timeout or could not be signaled. Open Services to Force stop stubborn runs, or close again and choose Leave running & quit.",
+                );
+            }
+            let _ = sender.try_send(());
+        })
+        .is_ok()
+    {
+        let _ = receiver.recv().await;
+    }
+}
+
+#[cfg(windows)]
+async fn show_leave_running_failed_dialog<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    detail: &str,
+) {
+    let (sender, mut receiver) = async_runtime::channel(1);
+    let win = window.clone();
+    let detail = detail.to_owned();
+    if window
+        .run_on_main_thread(move || {
+            if let Some(owner) = real_hwnd(&win.as_ref().window()) {
+                let content = format!(
+                    "DevOS could not record running services as unknown in local storage ({detail}). Ownership was retained and the window remains open."
+                );
+                let _ = crate::windows_dialogs::show_warning_alert(
+                    owner,
+                    "Could not release running services",
+                    "DevOS stayed open to keep supervision",
+                    &content,
+                );
+            }
+            let _ = sender.try_send(());
+        })
+        .is_ok()
+    {
+        let _ = receiver.recv().await;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1360,6 +1464,355 @@ mod tests {
                 .stop_service(Uuid::parse_str(&started.run_id).unwrap())
                 .await
                 .unwrap();
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_close_gate_and_run_close_request_flow_enforce_three_way_shutdown_invariants() {
+        use std::{
+            ffi::OsString,
+            fs,
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            sync::atomic::AtomicUsize,
+            time::Instant,
+        };
+        use tempfile::tempdir;
+        use uuid::Uuid;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            System::Threading::{
+                OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+                WaitForSingleObject,
+            },
+        };
+
+        use crate::{
+            repositories::{
+                services::{ServiceDefinitionInput, ServiceMutationResult, env::ExecutionEnv},
+                settings::SettingsRepository,
+            },
+            services::tests_windows::compiled_test_helper_exe,
+        };
+
+        let dialogs = ProjectDialogs::default();
+        let allow_close = AtomicBool::new(false);
+        let closing_prompt_open = AtomicBool::new(false);
+
+        // 1. Modal lock blocks CloseRequested without blocking git_status lock.
+        let held_modal = dialogs.try_lock_modal().unwrap();
+        assert!(dialogs.try_lock_git_status().is_ok());
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::PreventClose
+        ));
+        drop(held_modal);
+
+        let git_guard = dialogs.try_lock_git_status().unwrap();
+        let CloseGate::RunFlow(Some(close_guard)) =
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+        else {
+            panic!("expected RunFlow with modal guard");
+        };
+        assert!(closing_prompt_open.load(Ordering::SeqCst));
+        assert!(dialogs.try_lock_modal().is_err());
+        allow_close.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true),
+            CloseGate::AllowClose
+        ));
+        allow_close.store(false, Ordering::SeqCst);
+        closing_prompt_open.store(false, Ordering::SeqCst);
+        drop(close_guard);
+        drop(git_guard);
+
+        async_runtime::block_on(async {
+            let helper = compiled_test_helper_exe();
+            let helper_dir = helper.parent().unwrap().as_os_str().to_owned();
+            let mut vars = vec![(OsString::from("PATH"), helper_dir.clone())];
+            if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
+                vars.push((OsString::from("SYSTEMROOT"), sysroot));
+            }
+            let exec_env = ExecutionEnv {
+                path_os: Some(helper_dir),
+                vars,
+            };
+
+            let fixture = tempdir().unwrap();
+            let app_data = fixture.path().join("app-data");
+            let project_dir = fixture.path().join("proj");
+            fs::create_dir(&project_dir).unwrap();
+
+            let store = SettingsRepository::open(&app_data).await.unwrap();
+            let (_, proj) = store.projects().register(project_dir).await.unwrap();
+            let project_id: Uuid =
+                serde_json::from_value(serde_json::to_value(proj).unwrap()["id"].clone()).unwrap();
+
+            let ready_clean = fixture.path().join("clean-ready.txt");
+            let ServiceMutationResult::Saved {
+                definition: clean_def,
+                ..
+            } = store
+                .services()
+                .create_with_env_and_approval(
+                    ServiceDefinitionInput {
+                        project_id,
+                        name: "Clean".into(),
+                        executable: helper.to_str().unwrap().to_owned(),
+                        args: vec![
+                            "graceful-ctrl-c".into(),
+                            ready_clean.to_str().unwrap().to_owned(),
+                        ],
+                        relative_cwd: String::new(),
+                        health_url: None,
+                        manifest_source: None,
+                        manifest_script_name: None,
+                        converted_from_script: None,
+                    },
+                    exec_env.clone(),
+                    async |_| Ok(true),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected saved Clean service");
+            };
+            let clean_id = Uuid::parse_str(&clean_def.id).unwrap();
+
+            let ready_stubborn = fixture.path().join("stubborn-ready.txt");
+            let ServiceMutationResult::Saved {
+                definition: stubborn_def,
+                ..
+            } = store
+                .services()
+                .create_with_env_and_approval(
+                    ServiceDefinitionInput {
+                        project_id,
+                        name: "Stubborn".into(),
+                        executable: helper.to_str().unwrap().to_owned(),
+                        args: vec![
+                            "stubborn-tree".into(),
+                            ready_stubborn.to_str().unwrap().to_owned(),
+                        ],
+                        relative_cwd: String::new(),
+                        health_url: None,
+                        manifest_source: None,
+                        manifest_script_name: None,
+                        converted_from_script: None,
+                    },
+                    exec_env.clone(),
+                    async |_| Ok(true),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected saved Stubborn service");
+            };
+            let stubborn_id = Uuid::parse_str(&stubborn_def.id).unwrap();
+
+            let supervisor = ServiceSupervisor::open_for_test(
+                &app_data,
+                store.pool().clone(),
+                Duration::from_millis(500),
+                helper.to_path_buf(),
+            )
+            .await;
+
+            // 2. Zero active runs closes immediately without prompting.
+            let closed_zero = AtomicUsize::new(0);
+            closing_prompt_open.store(true, Ordering::SeqCst);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                None,
+                || {
+                    closed_zero.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                async |_| panic!("unexpected prompt on 0 active runs"),
+                async || panic!("unexpected stop failed"),
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+            assert!(allow_close.load(Ordering::SeqCst));
+            assert_eq!(closed_zero.load(Ordering::SeqCst), 1);
+            allow_close.store(false, Ordering::SeqCst);
+            closing_prompt_open.store(false, Ordering::SeqCst);
+            supervisor.reopen_start_admission();
+
+            // 3. Cancel keeps window open & reopens start admission; StopAndQuit stops Clean service.
+            let _ = supervisor
+                .start_service_with_env(clean_id, exec_env.clone())
+                .await
+                .unwrap();
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !ready_clean.exists() && Instant::now() < wait {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            closing_prompt_open.store(true, Ordering::SeqCst);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                None,
+                || panic!("Cancel must not close window"),
+                async |count| {
+                    assert_eq!(count, 1);
+                    ShutdownChoice::Cancel
+                },
+                async || panic!("unexpected stop failed"),
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+            assert!(!allow_close.load(Ordering::SeqCst));
+            assert!(!closing_prompt_open.load(Ordering::SeqCst));
+            assert_eq!(supervisor.active_run_count(), 1);
+
+            let closed_stop = AtomicUsize::new(0);
+            closing_prompt_open.store(true, Ordering::SeqCst);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                None,
+                || {
+                    closed_stop.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                async |count| {
+                    assert_eq!(count, 1);
+                    ShutdownChoice::StopAndQuit
+                },
+                async || panic!("Clean service should stop within grace window"),
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+            assert!(allow_close.load(Ordering::SeqCst));
+            assert_eq!(closed_stop.load(Ordering::SeqCst), 1);
+            assert_eq!(supervisor.active_run_count(), 0);
+            allow_close.store(false, Ordering::SeqCst);
+            closing_prompt_open.store(false, Ordering::SeqCst);
+            supervisor.reopen_start_admission();
+
+            // 4. Stubborn run: StopAndQuit times out (keeps window open), SQLite failure during
+            //    LeaveRunningAndQuit retains supervision while holding modal lock, then LeaveRunningAndQuit succeeds.
+            let _ = supervisor
+                .start_service_with_env(stubborn_id, exec_env.clone())
+                .await
+                .unwrap();
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !ready_stubborn.exists() && Instant::now() < wait {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let pids: Vec<u32> = fs::read_to_string(&ready_stubborn)
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse::<u32>().unwrap())
+                .collect();
+
+            let stop_failed_calls = AtomicUsize::new(0);
+            closing_prompt_open.store(true, Ordering::SeqCst);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                None,
+                || panic!("window must stay open when stop_all_on_shutdown times out"),
+                async |count| {
+                    assert_eq!(count, 1);
+                    ShutdownChoice::StopAndQuit
+                },
+                async || {
+                    stop_failed_calls.fetch_add(1, Ordering::SeqCst);
+                },
+                async |_| panic!("unexpected leave failed"),
+            )
+            .await;
+            assert_eq!(stop_failed_calls.load(Ordering::SeqCst), 1);
+            assert!(!allow_close.load(Ordering::SeqCst));
+            assert!(!closing_prompt_open.load(Ordering::SeqCst));
+
+            sqlx::query(
+                "CREATE TRIGGER fail_win_leave_unknown
+                 BEFORE UPDATE ON service_runs
+                 WHEN NEW.state = 'unknown'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated unknown write failure');
+                 END;",
+            )
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+            let CloseGate::RunFlow(modal_guard) =
+                acquire_close_gate(&allow_close, &closing_prompt_open, Some(&dialogs), true)
+            else {
+                panic!("expected RunFlow");
+            };
+            let leave_failed_calls = AtomicUsize::new(0);
+            let modal_held_in_err = AtomicBool::new(false);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                modal_guard,
+                || panic!("window must stay open when leave_running_on_exit fails"),
+                async |count| {
+                    assert_eq!(count, 1);
+                    ShutdownChoice::LeaveRunningAndQuit
+                },
+                async || panic!("unexpected stop failed"),
+                async |detail| {
+                    assert!(!detail.is_empty());
+                    modal_held_in_err.store(dialogs.try_lock_modal().is_err(), Ordering::SeqCst);
+                    leave_failed_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+            sqlx::query("DROP TRIGGER fail_win_leave_unknown")
+                .execute(store.pool())
+                .await
+                .unwrap();
+
+            assert_eq!(leave_failed_calls.load(Ordering::SeqCst), 1);
+            assert!(modal_held_in_err.load(Ordering::SeqCst));
+            assert!(dialogs.try_lock_modal().is_ok());
+            assert_eq!(supervisor.active_run_count(), 1);
+
+            // Final clean LeaveRunningAndQuit detaches stubborn tree, then we terminate test PIDs.
+            let closed_leave = AtomicUsize::new(0);
+            closing_prompt_open.store(true, Ordering::SeqCst);
+            run_close_request_flow(
+                &supervisor,
+                &allow_close,
+                &closing_prompt_open,
+                None,
+                || {
+                    closed_leave.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                async |_| ShutdownChoice::LeaveRunningAndQuit,
+                async || panic!("unexpected stop failed"),
+                async |err| panic!("unexpected leave failed: {err}"),
+            )
+            .await;
+            assert!(allow_close.load(Ordering::SeqCst));
+            assert_eq!(closed_leave.load(Ordering::SeqCst), 1);
+
+            for pid in pids {
+                if let Ok(raw) =
+                    unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) }
+                    && !raw.is_invalid()
+                {
+                    let h = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+                    unsafe {
+                        let _ = TerminateProcess(HANDLE(h.as_raw_handle()), 1);
+                        let _ = WaitForSingleObject(HANDLE(h.as_raw_handle()), 2_000);
+                    }
+                }
+            }
         });
     }
 }

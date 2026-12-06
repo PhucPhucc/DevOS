@@ -2,12 +2,21 @@ mod denylist;
 pub mod env;
 pub mod manifest;
 pub mod validation;
+#[cfg(windows)]
+mod win_trust;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_windows;
 
-use std::{ffi::OsString, os::fd::OwnedFd};
+use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
 
+#[cfg(target_os = "linux")]
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -20,14 +29,37 @@ use self::{
         suggest_scripts_with_env,
     },
     validation::{
-        ApprovalDigestInput, ManifestSource, compute_approval_digest, display_text,
-        resolve_executable, validate_args, validate_executable_input, validate_health_url,
-        validate_manifest_binding, validate_name, validate_relative_cwd, verify_cwd_beneath_root,
+        ApprovalDigestInput, ManifestSource, ResolvedExecutable, compute_approval_digest,
+        display_path_text, display_text, resolve_executable_spec, validate_args,
+        validate_executable_input, validate_health_url, validate_manifest_binding, validate_name,
+        validate_relative_cwd, verify_cwd_beneath_root,
     },
 };
 use crate::repositories::projects::{
     Probe, ProjectError, ProjectRepository, RootState, StoredProject,
 };
+#[cfg(windows)]
+use crate::repositories::projects::{
+    SubdirOpenError, read_handle_identity_fingerprint, verify_and_open_subdir_beneath_root,
+};
+
+fn join_verified_cwd(project_canonical_path: &str, relative_cwd: &str) -> String {
+    if relative_cwd.is_empty() {
+        return project_canonical_path.to_owned();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        format!("{project_canonical_path}/{relative_cwd}")
+    }
+    #[cfg(windows)]
+    {
+        format!(
+            "{}\\{}",
+            project_canonical_path.trim_end_matches('\\'),
+            relative_cwd.replace('/', "\\")
+        )
+    }
+}
 
 const MAX_CONVERTED_SCRIPT_LABEL: usize = 128;
 
@@ -109,6 +141,7 @@ pub struct ReviewedServiceSnapshot {
     pub name: String,
     pub executable: String,
     pub resolved_executable: String,
+    pub resolved_entrypoint: Option<String>,
     pub args: Vec<String>,
     pub relative_cwd: String,
     pub verified_cwd: String,
@@ -141,7 +174,7 @@ impl DeleteServiceTarget {
             "Delete saved service \"{}\" in project \"{}\" ({})?\n\nIts saved definition and recorded run history will be permanently deleted. Project files on disk will not be changed.",
             display_text(&self.name),
             display_text(&self.project_name),
-            display_text(&self.project_path),
+            display_path_text(&self.project_path),
         )
     }
 }
@@ -202,14 +235,31 @@ pub struct LaunchSpec {
     pub service_name: String,
     pub project_name: String,
     pub resolved_executable: String,
+    pub resolved_entrypoint: Option<String>,
     pub args: Vec<String>,
+    #[cfg(target_os = "linux")]
     pub cwd_fd: OwnedFd,
-    verified_cwd: String,
+    #[cfg(windows)]
+    pub cwd_handle: OwnedHandle,
+    pub(crate) verified_cwd: String,
     approval_digest: String,
     pub env_pairs: Vec<(OsString, OsString)>,
     pub health_url: Option<String>,
 }
 
+impl LaunchSpec {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn launch_args(&self) -> Vec<String> {
+        match &self.resolved_entrypoint {
+            Some(script) => std::iter::once(script.clone())
+                .chain(self.args.iter().cloned())
+                .collect(),
+            None => self.args.clone(),
+        }
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct AutomationReview {
     pub(crate) target: String,
@@ -271,10 +321,10 @@ pub struct ServiceRepository<'a> {
 }
 
 impl<'a> ServiceRepository<'a> {
-    pub(super) fn new(pool: &'a SqlitePool) -> Self {
+    pub(crate) fn new(pool: &'a SqlitePool) -> Self {
         Self {
             pool,
-            probe: Probe::Linux,
+            probe: Probe::default(),
         }
     }
 
@@ -479,7 +529,11 @@ impl<'a> ServiceRepository<'a> {
                 &mut tx,
                 &service_id,
                 fresh.env_preview.clone(),
-                fresh.resolved_executable.clone(),
+                ResolvedExecutable {
+                    program: fresh.resolved_executable.clone(),
+                    entrypoint_script: fresh.resolved_entrypoint.clone(),
+                }
+                .display_string(),
             )
             .await?;
         tx.commit().await?;
@@ -683,7 +737,11 @@ impl<'a> ServiceRepository<'a> {
                 &mut tx,
                 &existing.id,
                 fresh.env_preview.clone(),
-                fresh.resolved_executable.clone(),
+                ResolvedExecutable {
+                    program: fresh.resolved_executable.clone(),
+                    entrypoint_script: fresh.resolved_entrypoint.clone(),
+                }
+                .display_string(),
             )
             .await?;
         tx.commit().await?;
@@ -809,7 +867,11 @@ impl<'a> ServiceRepository<'a> {
                 &mut tx,
                 &existing.id,
                 fresh.env_preview.clone(),
-                fresh.resolved_executable.clone(),
+                ResolvedExecutable {
+                    program: fresh.resolved_executable.clone(),
+                    entrypoint_script: fresh.resolved_entrypoint.clone(),
+                }
+                .display_string(),
             )
             .await?;
         tx.commit().await?;
@@ -889,6 +951,7 @@ impl<'a> ServiceRepository<'a> {
         .map_err(|_| ServiceError::Task)?
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) async fn prepare_automation_launch(
         &self,
         id: Uuid,
@@ -899,66 +962,132 @@ impl<'a> ServiceRepository<'a> {
         let probe = self.probe.clone();
         tauri::async_runtime::spawn_blocking(move || {
             use sha2::{Digest, Sha256};
-            use std::os::unix::fs::MetadataExt;
 
             let spec = prepare_launch_blocking(row, &env, &probe)?;
-            let executable = std::path::Path::new(&spec.resolved_executable);
-            if matches!(
-                executable.file_name().and_then(|name| name.to_str()),
-                Some(
-                    "sh" | "bash"
-                        | "dash"
-                        | "ash"
-                        | "zsh"
-                        | "fish"
-                        | "ksh"
-                        | "mksh"
-                        | "csh"
-                        | "tcsh"
-                        | "busybox"
-                        | "nu"
-                )
-            ) {
-                return Err(ServiceError::InvalidInput(
-                    "Profiles cannot directly launch a shell.",
-                ));
-            }
-            let metadata =
-                std::fs::metadata(executable).map_err(|_| ServiceError::ExecutableNotFound)?;
-            let cwd_stat =
-                rustix::fs::fstat(&spec.cwd_fd).map_err(|_| ServiceError::CwdUnavailable)?;
-            let target = format!(
-                "{} / {}",
-                display_text(&spec.project_name),
-                display_text(&spec.service_name)
-            );
-            let fingerprint = Sha256::digest(
-                serde_json::json!([
-                    spec.approval_digest,
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+
+                let executable = std::path::Path::new(&spec.resolved_executable);
+                if matches!(
+                    executable.file_name().and_then(|name| name.to_str()),
+                    Some(
+                        "sh" | "bash"
+                            | "dash"
+                            | "ash"
+                            | "zsh"
+                            | "fish"
+                            | "ksh"
+                            | "mksh"
+                            | "csh"
+                            | "tcsh"
+                            | "busybox"
+                            | "nu"
+                    )
+                ) {
+                    return Err(ServiceError::InvalidInput(
+                        "Profiles cannot directly launch a shell.",
+                    ));
+                }
+                let metadata =
+                    std::fs::metadata(executable).map_err(|_| ServiceError::ExecutableNotFound)?;
+                let cwd_stat =
+                    rustix::fs::fstat(&spec.cwd_fd).map_err(|_| ServiceError::CwdUnavailable)?;
+                let target = format!(
+                    "{} / {}",
+                    display_text(&spec.project_name),
+                    display_text(&spec.service_name)
+                );
+                let fingerprint = Sha256::digest(
+                    serde_json::json!([
+                        spec.approval_digest,
+                        target,
+                        cwd_stat.st_dev,
+                        cwd_stat.st_ino,
+                        metadata.dev(),
+                        metadata.ino(),
+                        metadata.len(),
+                        metadata.mode(),
+                        metadata.uid(),
+                        metadata.gid(),
+                        metadata.mtime(),
+                        metadata.mtime_nsec(),
+                        metadata.ctime(),
+                        metadata.ctime_nsec(),
+                    ])
+                    .to_string(),
+                );
+                let review = AutomationReview {
                     target,
-                    cwd_stat.st_dev,
-                    cwd_stat.st_ino,
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.len(),
-                    metadata.mode(),
-                    metadata.uid(),
-                    metadata.gid(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                ])
-                .to_string(),
-            );
-            let review = AutomationReview {
-                target,
-                executable: display_text(&spec.resolved_executable),
-                cwd: display_text(&spec.verified_cwd),
-                argument_count: spec.args.len(),
-                fingerprint: format!("{fingerprint:x}"),
-            };
-            Ok((spec, review))
+                    executable: display_text(&spec.resolved_executable),
+                    cwd: display_text(&spec.verified_cwd),
+                    argument_count: spec.args.len(),
+                    fingerprint: format!("{fingerprint:x}"),
+                };
+                Ok((spec, review))
+            }
+            #[cfg(windows)]
+            {
+                let executable = std::path::Path::new(&spec.resolved_executable);
+                if executable
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(validation::is_denied_windows_shell_stem)
+                {
+                    return Err(ServiceError::InvalidInput(
+                        "Profiles cannot directly launch a shell.",
+                    ));
+                }
+                let (exe_handle, _) =
+                    win_trust::open_trusted_windows_regular_file(executable, true)
+                        .ok_or(ServiceError::ExecutableNotFound)?;
+                let exe_fp = read_handle_identity_fingerprint(&exe_handle)
+                    .ok_or(ServiceError::ExecutableNotFound)?;
+                let entrypoint_fp = match spec.resolved_entrypoint.as_deref() {
+                    Some(script) => {
+                        let (ep_handle, _) = win_trust::open_trusted_windows_regular_file(
+                            std::path::Path::new(script),
+                            true,
+                        )
+                        .ok_or(ServiceError::ExecutableNotFound)?;
+                        Some(
+                            read_handle_identity_fingerprint(&ep_handle)
+                                .ok_or(ServiceError::ExecutableNotFound)?,
+                        )
+                    }
+                    None => None,
+                };
+                let cwd_fp = read_handle_identity_fingerprint(&spec.cwd_handle)
+                    .ok_or(ServiceError::CwdUnavailable)?;
+                let target = format!(
+                    "{} / {}",
+                    display_text(&spec.project_name),
+                    display_text(&spec.service_name)
+                );
+                let fingerprint = Sha256::digest(
+                    serde_json::json!([
+                        spec.approval_digest,
+                        target,
+                        cwd_fp,
+                        exe_fp,
+                        entrypoint_fp,
+                    ])
+                    .to_string(),
+                );
+                let display_exec = ResolvedExecutable {
+                    program: spec.resolved_executable.clone(),
+                    entrypoint_script: spec.resolved_entrypoint.clone(),
+                }
+                .display_string();
+                let review = AutomationReview {
+                    target,
+                    executable: display_path_text(&display_exec),
+                    cwd: display_path_text(&spec.verified_cwd),
+                    argument_count: spec.args.len(),
+                    fingerprint: format!("{fingerprint:x}"),
+                };
+                Ok((spec, review))
+            }
         })
         .await
         .map_err(|_| ServiceError::Task)?
@@ -1065,11 +1194,7 @@ impl<'a> ServiceRepository<'a> {
         let row = self.fetch_stored_row_tx(tx, service_id).await?;
         let args = parse_stored_args(&row.args_json)?;
         let manifest_source = parse_manifest_source(row.manifest_source.as_deref())?;
-        let verified_cwd = if row.relative_cwd.is_empty() {
-            row.project_canonical_path.clone()
-        } else {
-            format!("{}/{}", row.project_canonical_path, row.relative_cwd)
-        };
+        let verified_cwd = join_verified_cwd(&row.project_canonical_path, &row.relative_cwd);
         Ok(ServiceDefinitionDto {
             id: row.id,
             project_id: row.project_id,
@@ -1189,8 +1314,7 @@ fn build_snapshot_blocking(
     let root_fd = project.verified_root_with_probe(probe)?;
     let verified_cwd =
         verify_cwd_beneath_root(&root_fd, project.canonical_path(), &validated.relative_cwd)?;
-    let resolved_executable =
-        resolve_executable(&validated.executable, exec_env.path_os.as_deref())?;
+    let resolved = resolve_executable_spec(&validated.executable, exec_env.path_os.as_deref())?;
 
     let (
         manifest_source,
@@ -1227,7 +1351,8 @@ fn build_snapshot_blocking(
         project_birth_time: project.birth_time(),
         project_root_identity: project.root_identity(),
         executable: &validated.executable,
-        resolved_executable: &resolved_executable,
+        resolved_executable: &resolved.program,
+        resolved_entrypoint: resolved.entrypoint_script.as_deref(),
         args: &validated.args,
         relative_cwd: &validated.relative_cwd,
         verified_cwd: &verified_cwd,
@@ -1243,7 +1368,8 @@ fn build_snapshot_blocking(
         project_name: project_display_name(project.canonical_path()),
         name: validated.name.clone(),
         executable: validated.executable.clone(),
-        resolved_executable,
+        resolved_executable: resolved.program,
+        resolved_entrypoint: resolved.entrypoint_script,
         args: validated.args.clone(),
         relative_cwd: validated.relative_cwd.clone(),
         verified_cwd,
@@ -1283,7 +1409,7 @@ fn evaluate_stored_row(
     let verified_cwd = if row.relative_cwd.is_empty() || !inputs_valid {
         row.project_canonical_path.clone()
     } else {
-        format!("{}/{}", row.project_canonical_path, row.relative_cwd)
+        join_verified_cwd(&row.project_canonical_path, &row.relative_cwd)
     };
 
     let project = StoredProject::from_parts(
@@ -1315,10 +1441,10 @@ fn evaluate_stored_row(
             {
                 ApprovalStatus::CwdUnavailable
             } else {
-                match resolve_executable(&row.executable, exec_env.path_os.as_deref()) {
+                match resolve_executable_spec(&row.executable, exec_env.path_os.as_deref()) {
                     Err(_) => ApprovalStatus::ExecutableUnavailable,
                     Ok(resolved) => {
-                        resolved_executable = Some(resolved.clone());
+                        resolved_executable = Some(resolved.display_string());
                         match (
                             manifest_source,
                             row.manifest_script_name.as_deref(),
@@ -1366,7 +1492,10 @@ fn evaluate_stored_row(
                                                             .project_root_identity
                                                             .as_deref(),
                                                         executable: &row.executable,
-                                                        resolved_executable: &resolved,
+                                                        resolved_executable: &resolved.program,
+                                                        resolved_entrypoint: resolved
+                                                            .entrypoint_script
+                                                            .as_deref(),
                                                         args: &args,
                                                         relative_cwd: &row.relative_cwd,
                                                         verified_cwd: &verified_cwd,
@@ -1393,7 +1522,8 @@ fn evaluate_stored_row(
                                     project_birth_time: row.project_birth_time.as_deref(),
                                     project_root_identity: row.project_root_identity.as_deref(),
                                     executable: &row.executable,
-                                    resolved_executable: &resolved,
+                                    resolved_executable: &resolved.program,
+                                    resolved_entrypoint: resolved.entrypoint_script.as_deref(),
                                     args: &args,
                                     relative_cwd: &row.relative_cwd,
                                     verified_cwd: &verified_cwd,
@@ -1449,11 +1579,8 @@ fn prepare_launch_blocking(
     if !stored_row_inputs_valid(&row, &args) {
         return Err(ServiceError::NotApproved);
     }
-    let verified_cwd = if row.relative_cwd.is_empty() {
-        row.project_canonical_path.clone()
-    } else {
-        format!("{}/{}", row.project_canonical_path, row.relative_cwd)
-    };
+    #[cfg(target_os = "linux")]
+    let verified_cwd = join_verified_cwd(&row.project_canonical_path, &row.relative_cwd);
 
     let project = StoredProject::from_parts(
         row.project_id.clone(),
@@ -1465,6 +1592,7 @@ fn prepare_launch_blocking(
     );
 
     let root_fd = project.verified_root_with_probe(probe)?;
+    #[cfg(target_os = "linux")]
     let cwd_fd = if row.relative_cwd.is_empty() {
         root_fd
             .try_clone()
@@ -1487,8 +1615,18 @@ fn prepare_launch_blocking(
             _ => ServiceError::CwdUnavailable,
         })?
     };
+    #[cfg(windows)]
+    let (cwd_handle, verified_cwd) = verify_and_open_subdir_beneath_root(
+        &root_fd,
+        &row.project_canonical_path,
+        &row.relative_cwd,
+    )
+    .map_err(|error| match error {
+        SubdirOpenError::PermissionDenied => ServiceError::CwdPermissionDenied,
+        SubdirOpenError::Unavailable => ServiceError::CwdUnavailable,
+    })?;
 
-    let resolved_executable = resolve_executable(&row.executable, exec_env.path_os.as_deref())?;
+    let resolved = resolve_executable_spec(&row.executable, exec_env.path_os.as_deref())?;
 
     let script_sha256 = match (
         manifest_source,
@@ -1526,7 +1664,8 @@ fn prepare_launch_blocking(
         project_birth_time: row.project_birth_time.as_deref(),
         project_root_identity: row.project_root_identity.as_deref(),
         executable: &row.executable,
-        resolved_executable: &resolved_executable,
+        resolved_executable: &resolved.program,
+        resolved_entrypoint: resolved.entrypoint_script.as_deref(),
         args: &args,
         relative_cwd: &row.relative_cwd,
         verified_cwd: &verified_cwd,
@@ -1544,9 +1683,13 @@ fn prepare_launch_blocking(
         project_id: row.project_id,
         service_name: row.name,
         project_name: project_display_name(&row.project_canonical_path),
-        resolved_executable,
+        resolved_executable: resolved.program,
+        resolved_entrypoint: resolved.entrypoint_script,
         args,
+        #[cfg(target_os = "linux")]
         cwd_fd,
+        #[cfg(windows)]
+        cwd_handle,
         verified_cwd,
         approval_digest: digest,
         env_pairs: exec_env.filtered_env_pairs(),

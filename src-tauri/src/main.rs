@@ -78,11 +78,15 @@ fn main() -> ExitCode {
 
     #[cfg(windows)]
     {
-        if std::env::args_os()
-            .nth(1)
-            .is_some_and(|arg| arg == "--devos-service-shim")
-        {
-            return ExitCode::FAILURE;
+        if devos::services::shim::is_shim_request(std::env::args_os()) {
+            if is_elevated_admin() {
+                return ExitCode::FAILURE;
+            }
+            let Some(request) = devos::services::shim::parse_shim_request(std::env::args_os())
+            else {
+                return ExitCode::FAILURE;
+            };
+            return devos::services::shim::run_shim(request);
         }
         if is_elevated_admin() {
             eprintln!(

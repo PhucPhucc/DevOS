@@ -5,31 +5,21 @@ use gtk::{
     prelude::*,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
 use tauri::async_runtime::channel;
 use tauri::{Manager, Runtime, State, Webview, ipc::Request};
 use uuid::Uuid;
 
-#[cfg(target_os = "linux")]
-use super::workspace::project_error;
 use super::{
     EmptyRequest, ErrorCode, IpcError, SettingsError, operation_error, startup_error,
-    storage_state, workspace::ProjectDialogs,
-};
-#[cfg(windows)]
-use crate::repositories::services::validation::{
-    validate_args, validate_executable_input, validate_health_url, validate_manifest_binding,
-    validate_name, validate_relative_cwd,
-};
-#[cfg(target_os = "linux")]
-use crate::repositories::services::{
-    ReviewedServiceSnapshot, ServiceDefinitionInput, ServiceUpdateInput,
-    ensure_approvable_snapshot, manifest::ManifestReadStatus, validation::display_text,
+    storage_state,
+    workspace::{ProjectDialogs, project_error},
 };
 use crate::{
     repositories::services::{
-        ServiceDefinitionDto, ServiceDeleteResult, ServiceError, ServiceMutationResult,
-        manifest::ProjectScriptsDto, validation::ManifestSource,
+        ReviewedServiceSnapshot, ServiceDefinitionDto, ServiceDefinitionInput, ServiceDeleteResult,
+        ServiceError, ServiceMutationResult, ServiceUpdateInput, ensure_approvable_snapshot,
+        manifest::{ManifestReadStatus, ProjectScriptsDto},
+        validation::{ManifestSource, display_path_text, display_text},
     },
     services::{
         ForceStopResult, LogQueryCursor, LogUnavailableReason, ServiceRunDto, ServiceRunList,
@@ -115,20 +105,12 @@ pub(super) async fn suggest_project_scripts<R: Runtime>(
     request: Request<'_>,
 ) -> Result<ProjectScriptsDto, IpcError> {
     let input = validate_services_request::<ProjectIdRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = input.project_id;
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let state = storage_state(&webview)?;
-        let repository = state.inner().as_ref().map_err(startup_error)?.services();
-        repository
-            .suggest_project_scripts(input.project_id)
-            .await
-            .map_err(service_error)
-    }
+    let state = storage_state(&webview)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?.services();
+    repository
+        .suggest_project_scripts(input.project_id)
+        .await
+        .map_err(service_error)
 }
 
 #[tauri::command]
@@ -138,68 +120,39 @@ pub(super) async fn create_service_definition<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceMutationResult, IpcError> {
     let input = validate_services_request::<CreateServiceRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = (&dialogs, input.project_id, input.converted_from_script);
-        validate_name(&input.name).map_err(service_error)?;
-        let executable = validate_executable_input(&input.executable).map_err(service_error)?;
-        let args = validate_args(&input.args).map_err(service_error)?;
-        let relative_cwd = validate_relative_cwd(&input.relative_cwd).map_err(service_error)?;
-        validate_health_url(input.health_url.as_deref()).map_err(service_error)?;
-        validate_manifest_binding(
-            input.manifest_source,
-            input.manifest_script_name.as_deref(),
-            &executable,
-            &args,
-            &relative_cwd,
-        )
-        .map_err(service_error)?;
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _dialog = dialogs
-            .try_lock_modal()
-            .map_err(|_| service_dialog_busy())?;
-        let state = storage_state(&webview)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        let _project_guard = supervisor
-            .acquire_project_mutation_guard(input.project_id)
-            .await
-            .map_err(supervisor_error)?;
-        let repository = state.inner().as_ref().map_err(startup_error)?.services();
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
+    let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let _project_guard = supervisor
+        .acquire_project_mutation_guard(input.project_id)
+        .await
+        .map_err(supervisor_error)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?.services();
 
-        repository
-            .create_with_approval(
-                ServiceDefinitionInput {
-                    project_id: input.project_id,
-                    name: input.name,
-                    executable: input.executable,
-                    args: input.args,
-                    relative_cwd: input.relative_cwd,
-                    health_url: input.health_url,
-                    manifest_source: input.manifest_source,
-                    manifest_script_name: input.manifest_script_name,
-                    converted_from_script: input.converted_from_script,
-                },
-                async |snapshot| {
-                    let snapshot = snapshot.clone();
-                    on_services_main_window(&webview, move |parent| {
-                        Ok(show_approval_dialog(
-                            parent,
-                            "Approve service definition",
-                            &snapshot,
-                        ))
-                    })
+    repository
+        .create_with_approval(
+            ServiceDefinitionInput {
+                project_id: input.project_id,
+                name: input.name,
+                executable: input.executable,
+                args: input.args,
+                relative_cwd: input.relative_cwd,
+                health_url: input.health_url,
+                manifest_source: input.manifest_source,
+                manifest_script_name: input.manifest_script_name,
+                converted_from_script: input.converted_from_script,
+            },
+            async |snapshot| {
+                confirm_service_approval_dialog(&webview, "Approve service definition", snapshot)
                     .await
-                    .map_err(|_| ServiceError::Task)?
-                },
-            )
-            .await
-            .map_err(service_error)
-    }
+            },
+        )
+        .await
+        .map_err(service_error)
 }
 
 #[tauri::command]
@@ -209,65 +162,40 @@ pub(super) async fn update_service_definition<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceMutationResult, IpcError> {
     let input = validate_services_request::<UpdateServiceRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = (&dialogs, input.service_id);
-        validate_name(&input.name).map_err(service_error)?;
-        let executable = validate_executable_input(&input.executable).map_err(service_error)?;
-        let args = validate_args(&input.args).map_err(service_error)?;
-        let relative_cwd = validate_relative_cwd(&input.relative_cwd).map_err(service_error)?;
-        validate_health_url(input.health_url.as_deref()).map_err(service_error)?;
-        validate_manifest_binding(
-            input.manifest_source,
-            input.manifest_script_name.as_deref(),
-            &executable,
-            &args,
-            &relative_cwd,
-        )
-        .map_err(service_error)?;
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _dialog = dialogs
-            .try_lock_modal()
-            .map_err(|_| service_dialog_busy())?;
-        let state = storage_state(&webview)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        let _lifecycle_guard = supervisor
-            .acquire_service_mutation_guard(input.service_id)
-            .await
-            .map_err(supervisor_error)?;
-        let repository = state.inner().as_ref().map_err(startup_error)?.services();
-        let update_input = ServiceUpdateInput {
-            service_id: input.service_id,
-            name: input.name,
-            executable: input.executable,
-            args: input.args,
-            relative_cwd: input.relative_cwd,
-            health_url: input.health_url,
-            manifest_source: input.manifest_source,
-            manifest_script_name: input.manifest_script_name,
-        };
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
+    let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let _lifecycle_guard = supervisor
+        .acquire_service_mutation_guard(input.service_id)
+        .await
+        .map_err(supervisor_error)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?.services();
+    let update_input = ServiceUpdateInput {
+        service_id: input.service_id,
+        name: input.name,
+        executable: input.executable,
+        args: input.args,
+        relative_cwd: input.relative_cwd,
+        health_url: input.health_url,
+        manifest_source: input.manifest_source,
+        manifest_script_name: input.manifest_script_name,
+    };
 
-        repository
-            .update_with_approval(update_input, async |snapshot| {
-                let snapshot = snapshot.clone();
-                on_services_main_window(&webview, move |parent| {
-                    Ok(show_approval_dialog(
-                        parent,
-                        "Approve updated service definition",
-                        &snapshot,
-                    ))
-                })
-                .await
-                .map_err(|_| ServiceError::Task)?
-            })
+    repository
+        .update_with_approval(update_input, async |snapshot| {
+            confirm_service_approval_dialog(
+                &webview,
+                "Approve updated service definition",
+                snapshot,
+            )
             .await
-            .map_err(service_error)
-    }
+        })
+        .await
+        .map_err(service_error)
 }
 
 #[tauri::command]
@@ -277,42 +205,26 @@ pub(super) async fn approve_service_definition<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceMutationResult, IpcError> {
     let input = validate_services_request::<ServiceIdRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = (&dialogs, input.service_id);
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _dialog = dialogs
-            .try_lock_modal()
-            .map_err(|_| service_dialog_busy())?;
-        let state = storage_state(&webview)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        let _lifecycle_guard = supervisor
-            .acquire_service_mutation_guard(input.service_id)
-            .await
-            .map_err(supervisor_error)?;
-        let repository = state.inner().as_ref().map_err(startup_error)?.services();
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
+    let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let _lifecycle_guard = supervisor
+        .acquire_service_mutation_guard(input.service_id)
+        .await
+        .map_err(supervisor_error)?;
+    let repository = state.inner().as_ref().map_err(startup_error)?.services();
 
-        repository
-            .approve_with_approval(input.service_id, async |snapshot| {
-                let snapshot = snapshot.clone();
-                on_services_main_window(&webview, move |parent| {
-                    Ok(show_approval_dialog(
-                        parent,
-                        "Re-approve service definition",
-                        &snapshot,
-                    ))
-                })
+    repository
+        .approve_with_approval(input.service_id, async |snapshot| {
+            confirm_service_approval_dialog(&webview, "Re-approve service definition", snapshot)
                 .await
-                .map_err(|_| ServiceError::Task)?
-            })
-            .await
-            .map_err(service_error)
-    }
+        })
+        .await
+        .map_err(service_error)
 }
 
 #[tauri::command]
@@ -322,67 +234,78 @@ pub(super) async fn delete_service_definition<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ServiceDeleteResult, IpcError> {
     let input = validate_services_request::<ServiceIdRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = (&dialogs, input.service_id);
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _dialog = dialogs
-            .try_lock_modal()
-            .map_err(|_| service_dialog_busy())?;
-        let state = storage_state(&webview)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        let _lifecycle_guard = supervisor
-            .acquire_service_mutation_guard(input.service_id)
-            .await
-            .map_err(supervisor_error)?;
-        let storage = state.inner().as_ref().map_err(startup_error)?;
-        let repository = storage.services();
-        super::profiles::ensure_target_unused(storage.pool(), input.service_id, false).await?;
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
+    let state = storage_state(&webview)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let _lifecycle_guard = supervisor
+        .acquire_service_mutation_guard(input.service_id)
+        .await
+        .map_err(supervisor_error)?;
+    let storage = state.inner().as_ref().map_err(startup_error)?;
+    let repository = storage.services();
+    super::profiles::ensure_target_unused(storage.pool(), input.service_id, false).await?;
 
-        let target = repository
-            .delete_target(input.service_id)
-            .await
-            .map_err(service_error)?;
-        let description = target.confirmation_description();
-        let confirmed = on_services_main_window(&webview, move |parent| {
-            let dialog = MessageDialog::builder()
-                .transient_for(parent)
-                .modal(true)
-                .message_type(MessageType::Warning)
-                .buttons(ButtonsType::None)
-                .title("Delete service")
-                .text("Delete service definition?")
-                .secondary_text(description)
-                .build();
-            dialog.add_button("Cancel", ResponseType::Cancel);
-            dialog.add_button("Delete", ResponseType::Accept);
-            dialog.set_default_response(ResponseType::Cancel);
-            let confirmed = dialog.run() == ResponseType::Accept;
-            dialog.close();
-            Ok(confirmed)
-        })
-        .await?;
-
-        if !confirmed {
-            return Ok(ServiceDeleteResult::Cancelled);
+    let target = repository
+        .delete_target(input.service_id)
+        .await
+        .map_err(service_error)?;
+    let description = target.confirmation_description();
+    let confirmed = {
+        #[cfg(target_os = "linux")]
+        {
+            on_services_main_window(&webview, move |parent| {
+                let dialog = MessageDialog::builder()
+                    .transient_for(parent)
+                    .modal(true)
+                    .message_type(MessageType::Warning)
+                    .buttons(ButtonsType::None)
+                    .title("Delete service")
+                    .text("Delete service definition?")
+                    .secondary_text(description)
+                    .build();
+                dialog.add_button("Cancel", ResponseType::Cancel);
+                dialog.add_button("Delete", ResponseType::Accept);
+                dialog.set_default_response(ResponseType::Cancel);
+                let confirmed = dialog.run() == ResponseType::Accept;
+                dialog.close();
+                Ok(confirmed)
+            })
+            .await?
         }
-        repository
-            .delete(input.service_id)
-            .await
-            .map_err(|err| match err {
-                ServiceError::Database(ref db) if super::profiles::is_target_constraint(db) => {
-                    super::profiles::target_in_use()
-                }
-                err => service_error(err),
-            })?;
-        supervisor.purge_service_logs(input.service_id);
-        Ok(ServiceDeleteResult::Deleted)
+        #[cfg(windows)]
+        {
+            on_services_main_window(&webview, move |owner| {
+                crate::windows_dialogs::confirm_warning(
+                    owner,
+                    "Delete service",
+                    "Delete service definition?",
+                    &description,
+                    "Delete",
+                )
+                .map_err(|_| services_window_unavailable())
+            })
+            .await?
+        }
+    };
+
+    if !confirmed {
+        return Ok(ServiceDeleteResult::Cancelled);
     }
+    repository
+        .delete(input.service_id)
+        .await
+        .map_err(|err| match err {
+            ServiceError::Database(ref db) if super::profiles::is_target_constraint(db) => {
+                super::profiles::target_in_use()
+            }
+            err => service_error(err),
+        })?;
+    supervisor.purge_service_logs(input.service_id);
+    Ok(ServiceDeleteResult::Deleted)
 }
 
 #[tauri::command]
@@ -391,25 +314,17 @@ pub(super) async fn start_service<R: Runtime>(
     request: Request<'_>,
 ) -> Result<ServiceRunDto, IpcError> {
     let input = validate_services_request::<ServiceIdRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = input.service_id;
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _storage = storage_state(&webview)?
-            .inner()
-            .as_ref()
-            .map_err(startup_error)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        supervisor
-            .start_service(input.service_id)
-            .await
-            .map_err(supervisor_error)
-    }
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    supervisor
+        .start_service(input.service_id)
+        .await
+        .map_err(supervisor_error)
 }
 
 #[tauri::command]
@@ -418,25 +333,17 @@ pub(super) async fn stop_service<R: Runtime>(
     request: Request<'_>,
 ) -> Result<ServiceRunDto, IpcError> {
     let input = validate_services_request::<RunIdRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = input.run_id;
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _storage = storage_state(&webview)?
-            .inner()
-            .as_ref()
-            .map_err(startup_error)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        supervisor
-            .stop_service(input.run_id)
-            .await
-            .map_err(supervisor_error)
-    }
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    supervisor
+        .stop_service(input.run_id)
+        .await
+        .map_err(supervisor_error)
 }
 
 #[tauri::command]
@@ -446,68 +353,87 @@ pub(super) async fn force_stop_service<R: Runtime>(
     dialogs: State<'_, ProjectDialogs>,
 ) -> Result<ForceStopResult, IpcError> {
     let input = validate_services_request::<RunIdRequest, _>(&webview, request)?;
-    #[cfg(windows)]
-    {
-        let _ = (&dialogs, input.run_id);
-        Err(windows_services_unavailable())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _dialog = dialogs
-            .try_lock_modal()
-            .map_err(|_| service_dialog_busy())?;
-        let _storage = storage_state(&webview)?
-            .inner()
-            .as_ref()
-            .map_err(startup_error)?;
-        let supervisor = webview
-            .try_state::<ServiceSupervisor>()
-            .ok_or_else(supervisor_unavailable)?;
-        let target = supervisor
-            .prepare_force_stop(input.run_id)
-            .await
-            .map_err(supervisor_error)?;
-        let description = format!(
-            "Force stop service \"{}\" in project \"{}\"?\n\nRun ID: {}\n\nDevOS will send SIGKILL to the service process group. Unsaved work in child processes may be lost.",
-            display_text(&target.service_name),
-            display_text(&target.project_name),
-            display_text(&target.run_id),
-        );
-        let confirmed = match on_services_main_window(&webview, move |parent| {
-            let dialog = MessageDialog::builder()
-                .transient_for(parent)
-                .modal(true)
-                .message_type(MessageType::Warning)
-                .buttons(ButtonsType::None)
-                .title("Force stop service")
-                .text("Force stop running service?")
-                .secondary_text(description)
-                .build();
-            dialog.add_button("Cancel", ResponseType::Cancel);
-            dialog.add_button("Force stop", ResponseType::Accept);
-            dialog.set_default_response(ResponseType::Cancel);
-            let confirmed = dialog.run() == ResponseType::Accept;
-            dialog.close();
-            Ok(confirmed)
-        })
+    let _dialog = dialogs
+        .try_lock_modal()
+        .map_err(|_| service_dialog_busy())?;
+    let _storage = storage_state(&webview)?
+        .inner()
+        .as_ref()
+        .map_err(startup_error)?;
+    let supervisor = webview
+        .try_state::<ServiceSupervisor>()
+        .ok_or_else(supervisor_unavailable)?;
+    let target = supervisor
+        .prepare_force_stop(input.run_id)
         .await
+        .map_err(supervisor_error)?;
+    #[cfg(target_os = "linux")]
+    let description = format!(
+        "Force stop service \"{}\" in project \"{}\"?\n\nRun ID: {}\n\nDevOS will send SIGKILL to the service process group. Unsaved work in child processes may be lost.",
+        display_text(&target.service_name),
+        display_text(&target.project_name),
+        display_text(&target.run_id),
+    );
+    #[cfg(windows)]
+    let description = format!(
+        "Force stop service \"{}\" in project \"{}\"?\n\nRun ID: {}\n\nDevOS will terminate the service Job Object and all child processes immediately. Unsaved work in child processes may be lost.",
+        display_text(&target.service_name),
+        display_text(&target.project_name),
+        display_text(&target.run_id),
+    );
+    let confirm_result = {
+        #[cfg(target_os = "linux")]
         {
-            Ok(confirmed) => confirmed,
-            Err(err) => {
-                supervisor.cancel_force_stop(&target);
-                return Err(err);
-            }
-        };
-
-        if !confirmed {
-            supervisor.cancel_force_stop(&target);
-            return Ok(ForceStopResult::Cancelled);
-        }
-        supervisor
-            .commit_force_stop(&target)
+            on_services_main_window(&webview, move |parent| {
+                let dialog = MessageDialog::builder()
+                    .transient_for(parent)
+                    .modal(true)
+                    .message_type(MessageType::Warning)
+                    .buttons(ButtonsType::None)
+                    .title("Force stop service")
+                    .text("Force stop running service?")
+                    .secondary_text(description)
+                    .build();
+                dialog.add_button("Cancel", ResponseType::Cancel);
+                dialog.add_button("Force stop", ResponseType::Accept);
+                dialog.set_default_response(ResponseType::Cancel);
+                let confirmed = dialog.run() == ResponseType::Accept;
+                dialog.close();
+                Ok(confirmed)
+            })
             .await
-            .map_err(supervisor_error)
+        }
+        #[cfg(windows)]
+        {
+            on_services_main_window(&webview, move |owner| {
+                crate::windows_dialogs::confirm_warning(
+                    owner,
+                    "Force stop service",
+                    "Force stop running service?",
+                    &description,
+                    "Force stop",
+                )
+                .map_err(|_| services_window_unavailable())
+            })
+            .await
+        }
+    };
+    let confirmed = match confirm_result {
+        Ok(confirmed) => confirmed,
+        Err(err) => {
+            supervisor.cancel_force_stop(&target);
+            return Err(err);
+        }
+    };
+
+    if !confirmed {
+        supervisor.cancel_force_stop(&target);
+        return Ok(ForceStopResult::Cancelled);
     }
+    supervisor
+        .commit_force_stop(&target)
+        .await
+        .map_err(supervisor_error)
 }
 
 #[tauri::command]
@@ -569,16 +495,6 @@ pub(super) async fn get_service_run_logs<R: Runtime>(
         .map_err(supervisor_error)
 }
 
-#[cfg(windows)]
-fn windows_services_unavailable() -> IpcError {
-    IpcError::new(
-        ErrorCode::Unavailable,
-        "Owned service management is not yet available in the Windows preview.",
-        false,
-    )
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) struct ApprovalDialogContent {
     pub(crate) summary: String,
     pub(crate) tracking_change_note: Option<String>,
@@ -589,7 +505,6 @@ pub(crate) struct ApprovalDialogContent {
     pub(crate) script_note: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn format_approval_dialog_content(
     snapshot: &ReviewedServiceSnapshot,
 ) -> Result<ApprovalDialogContent, ServiceError> {
@@ -619,12 +534,24 @@ pub(crate) fn format_approval_dialog_content(
         snapshot.env_preview.passed_names.join(", ")
     };
 
+    let entrypoint_block = snapshot
+        .resolved_entrypoint
+        .as_deref()
+        .map(|entrypoint| {
+            format!(
+                "\n\nVerified runner entrypoint (shell-free):\n  {}",
+                display_path_text(entrypoint)
+            )
+        })
+        .unwrap_or_default();
+
     let metadata = format!(
-        "Resolved executable:\n  {}\n\nConfigured executable:\n  {}\n\nArguments (argv):\n{}\n\nVerified working folder (cwd):\n  {}\n\nLoopback health URL:\n  {}\n\nLive filtered session environment preview ({} passed, {} filtered at launch; previewed from the current session, values never shown, .env files not read):\n  {}",
-        display_text(&snapshot.resolved_executable),
-        display_text(&snapshot.executable),
+        "Resolved executable:\n  {}{}\n\nConfigured executable:\n  {}\n\nArguments (argv):\n{}\n\nVerified working folder (cwd):\n  {}\n\nLoopback health URL:\n  {}\n\nLive filtered session environment preview ({} passed, {} filtered at launch; previewed from the current session, values never shown, .env files not read):\n  {}",
+        display_path_text(&snapshot.resolved_executable),
+        entrypoint_block,
+        display_path_text(&snapshot.executable),
         args_lines,
-        display_text(&snapshot.verified_cwd),
+        display_path_text(&snapshot.verified_cwd),
         snapshot
             .health_url
             .as_deref()
@@ -695,6 +622,67 @@ pub(crate) fn format_approval_dialog_content(
         current_script_full,
         script_note,
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn format_windows_approval_dialog_parts(
+    snapshot: &ReviewedServiceSnapshot,
+) -> Result<(String, String, Option<String>), ServiceError> {
+    let content = format_approval_dialog_content(snapshot)?;
+    let main_body = [content.tracking_change_note, Some(content.metadata)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let expanded_script = match (content.script_heading, content.current_script_full) {
+        (Some(heading), Some(full_script)) => {
+            let parts = [
+                content.previous_script_preview,
+                Some(heading),
+                Some(full_script),
+                content.script_note,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            Some(parts.join("\n\n"))
+        }
+        _ => None,
+    };
+    Ok((content.summary, main_body, expanded_script))
+}
+
+async fn confirm_service_approval_dialog<R: Runtime>(
+    webview: &Webview<R>,
+    title: &'static str,
+    snapshot: &ReviewedServiceSnapshot,
+) -> Result<bool, ServiceError> {
+    #[cfg(target_os = "linux")]
+    {
+        let snapshot = snapshot.clone();
+        on_services_main_window(webview, move |parent| {
+            Ok(show_approval_dialog(parent, title, &snapshot))
+        })
+        .await
+        .map_err(|_| ServiceError::Task)?
+    }
+    #[cfg(windows)]
+    {
+        let (instruction, main_body, expanded_script) =
+            format_windows_approval_dialog_parts(snapshot)?;
+        on_services_main_window(webview, move |owner| {
+            crate::windows_dialogs::confirm_service_approval(
+                owner,
+                title,
+                &instruction,
+                &main_body,
+                expanded_script.as_deref(),
+            )
+            .map_err(|_| services_window_unavailable())
+        })
+        .await
+        .map_err(|_| ServiceError::Task)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -817,7 +805,6 @@ fn show_approval_dialog(
     Ok(accepted)
 }
 
-#[cfg(target_os = "linux")]
 fn service_error(error: ServiceError) -> IpcError {
     match error {
         ServiceError::InvalidInput(message) => {
@@ -907,21 +894,6 @@ fn service_error(error: ServiceError) -> IpcError {
     }
 }
 
-#[cfg(windows)]
-fn service_error(error: ServiceError) -> IpcError {
-    match error {
-        ServiceError::InvalidInput(message) => {
-            IpcError::new(ErrorCode::InvalidInput, message, false)
-        }
-        ServiceError::InvalidHealthUrl => IpcError::new(
-            ErrorCode::InvalidHealthUrl,
-            "Health URL must use http or https with localhost, 127.0.0.1, or [::1] and no userinfo.",
-            false,
-        ),
-        ServiceError::Database(db_err) => operation_error(&SettingsError::Database(db_err)),
-    }
-}
-
 fn validate_services_request<T: serde::de::DeserializeOwned, R: Runtime>(
     webview: &Webview<R>,
     request: Request<'_>,
@@ -956,7 +928,28 @@ async fn on_services_main_window<T: Send + 'static, R: Runtime>(
         .ok_or_else(services_window_unavailable)?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+async fn on_services_main_window<T: Send + 'static, R: Runtime>(
+    webview: &Webview<R>,
+    run: impl FnOnce(windows::Win32::Foundation::HWND) -> Result<T, IpcError> + Send + 'static,
+) -> Result<T, IpcError> {
+    let (sender, mut receiver) = channel(1);
+    let window = webview.window();
+    webview
+        .run_on_main_thread(move || {
+            let result = window
+                .hwnd()
+                .map_err(|_| services_window_unavailable())
+                .and_then(|hwnd| run(windows::Win32::Foundation::HWND(hwnd.0)));
+            let _ = sender.try_send(result);
+        })
+        .map_err(|_| services_window_unavailable())?;
+    receiver
+        .recv()
+        .await
+        .ok_or_else(services_window_unavailable)?
+}
+
 fn service_dialog_busy() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
@@ -965,7 +958,6 @@ fn service_dialog_busy() -> IpcError {
     )
 }
 
-#[cfg(target_os = "linux")]
 fn services_window_unavailable() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
@@ -982,7 +974,6 @@ pub(super) fn supervisor_unavailable() -> IpcError {
     )
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn supervisor_error(error: SupervisorError) -> IpcError {
     match error {
         SupervisorError::Unavailable => IpcError::new(
@@ -1050,26 +1041,11 @@ pub(super) fn supervisor_error(error: SupervisorError) -> IpcError {
     }
 }
 
-#[cfg(windows)]
-pub(super) fn supervisor_error(error: SupervisorError) -> IpcError {
-    match error {
-        SupervisorError::Unavailable => IpcError::new(
-            ErrorCode::Unavailable,
-            "Another DevOS instance owns this profile.",
-            false,
-        ),
-        SupervisorError::RunNotFound => IpcError::new(
-            ErrorCode::ServiceRunNotFound,
-            "This service run was not found.",
-            false,
-        ),
-        SupervisorError::Database(db_err) => operation_error(&SettingsError::Database(db_err)),
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::format_approval_dialog_content;
+    #[cfg(windows)]
+    use super::format_windows_approval_dialog_parts;
     use crate::repositories::services::{
         ReviewedServiceSnapshot,
         env::EnvPreviewDto,
@@ -1093,6 +1069,7 @@ mod tests {
             name: "Dev".into(),
             executable: "bun".into(),
             resolved_executable: "/usr/bin/bun".into(),
+            resolved_entrypoint: None,
             args: vec!["run".into(), "dev".into()],
             relative_cwd: String::new(),
             verified_cwd: "/tmp/app".into(),
@@ -1146,6 +1123,7 @@ mod tests {
             name: "Dev".into(),
             executable: "bun".into(),
             resolved_executable: "/usr/bin/bun".into(),
+            resolved_entrypoint: None,
             args: vec!["run".into(), "dev".into()],
             relative_cwd: String::new(),
             verified_cwd: "/tmp/app".into(),
@@ -1177,6 +1155,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn repro_f02_approval_dialog_and_digest_bind_pre_main_and_post_hooks() {
         use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt};
@@ -1347,5 +1326,65 @@ mod tests {
                 "removing empty-string predev (Some(\"\") -> None) must invalidate approval"
             );
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_approval_dialog_formats_shell_free_runner_entrypoint_and_full_hooks() {
+        let snapshot = ReviewedServiceSnapshot {
+            service_id: Some("s1".into()),
+            project_id: "p1".into(),
+            project_name: "win-app".into(),
+            name: "Dev".into(),
+            executable: "npm".into(),
+            resolved_executable: r"C:\Program Files\nodejs\node.exe".into(),
+            resolved_entrypoint: Some(
+                r"C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js".into(),
+            ),
+            args: vec!["run".into(), "dev".into()],
+            relative_cwd: String::new(),
+            verified_cwd: r"C:\Work\win-app".into(),
+            health_url: Some("http://127.0.0.1:5173/health".into()),
+            manifest_source: Some(ManifestSource::PackageJson),
+            manifest_script_name: Some("dev".into()),
+            script_has_pre_hook: true,
+            script_has_post_hook: true,
+            script_sha256: Some(hash_script_text("vite")),
+            script_preview: Some("vite".into()),
+            script_full_display: Some(
+                "[scripts.predev]\necho pre\n\n[scripts.dev]\nvite\n\n[scripts.postdev]\necho post"
+                    .into(),
+            ),
+            previous_script_sha256: None,
+            previous_script_preview: None,
+            tracking_change_note: None,
+            env_preview: EnvPreviewDto {
+                passed_names: vec!["PATH".into(), "SystemRoot".into()],
+                filtered_count: 2,
+            },
+            approval_digest: "digest".into(),
+        };
+
+        let (instruction, main_body, expanded) =
+            format_windows_approval_dialog_parts(&snapshot).unwrap();
+        assert!(instruction.contains("win-app"));
+        assert!(main_body.contains(r"C:\Program Files\nodejs\node.exe"));
+        assert!(main_body.contains("Verified runner entrypoint (shell-free):"));
+        assert!(main_body.contains(r"C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js"));
+        assert!(main_body.contains(r"C:\Work\win-app"));
+        let script_block = expanded.expect("tracked script must populate expanded info");
+        assert!(script_block.contains("scripts.predev → scripts.dev → scripts.postdev"));
+        assert!(script_block.contains("[scripts.postdev]\necho post"));
+
+        let mut missing_full = snapshot;
+        missing_full.script_full_display = None;
+        assert!(matches!(
+            format_windows_approval_dialog_parts(&missing_full),
+            Err(
+                crate::repositories::services::ServiceError::ManifestScriptUnavailable(
+                    crate::repositories::services::manifest::ManifestReadStatus::Unreadable
+                )
+            )
+        ));
     }
 }

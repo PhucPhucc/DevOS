@@ -2224,3 +2224,101 @@ test('Services workbench wraps ToolbarSlot for Escape dismissal, upserts definit
     else Reflect.deleteProperty(globalThis, 'window');
   }
 });
+
+test('Windows CTRL_C, JOB_TERMINATE, and .exe runner signals render accurately while keeping Linux SIGTERM/SIGKILL copy intact', () => {
+  expect(matchesTrackedScriptCommand('bun.exe', ['run', 'dev'], 'dev')).toBe(true);
+  expect(matchesTrackedScriptCommand('C:\\Users\\dev\\.bun\\bin\\bun.exe', ['run', 'dev'], 'dev')).toBe(true);
+  expect(matchesTrackedScriptCommand('C:\\Program Files\\nodejs\\pnpm.EXE', ['run', 'dev'], 'dev')).toBe(true);
+  expect(matchesTrackedScriptCommand('cmd.exe', ['run', 'dev'], 'dev')).toBe(false);
+
+  const winCtrlCRun: ServiceRun = {
+    runId: '11111111-2222-4333-8444-555555555555',
+    serviceId: 's1',
+    state: 'exited',
+    startedAt: stamp,
+    endedAt: stamp,
+    exitCode: null,
+    signal: 'CTRL_C',
+    outcomeReason: 'stopped',
+    forceStopAvailable: false,
+    stopRetryAvailable: false,
+    escapedDescendantsWarning: false,
+    health: null,
+  };
+  expect(formatRunStateBadge(winCtrlCRun)).toEqual({
+    label: 'Stopped (CTRL_C)',
+    tone: 'neutral',
+  });
+
+  const winJobTerminateRun: ServiceRun = {
+    ...winCtrlCRun,
+    state: 'failed',
+    signal: 'JOB_TERMINATE',
+    outcomeReason: 'force_stopped',
+  };
+  const winCleanupRun: ServiceRun = {
+    ...winCtrlCRun,
+    state: 'stopping',
+    signal: null,
+    outcomeReason: 'job_terminate_sent_cleanup_pending',
+  };
+  expect(formatForceStopFeedback({ outcome: 'signalSent', run: winCleanupRun })).toBe(
+    'Job termination sent; waiting for process group cleanup.',
+  );
+
+  const service: ServiceDefinition = {
+    id: 's1',
+    projectId: 'p1',
+    projectName: 'win-app',
+    name: 'API',
+    executable: 'bun',
+    resolvedExecutable: 'C:\\Users\\dev\\.bun\\bin\\bun.exe',
+    args: ['run', 'dev'],
+    relativeCwd: '',
+    verifiedCwd: 'C:\\Work\\win-app',
+    healthUrl: null,
+    manifestSource: 'package.json',
+    manifestScriptName: 'dev',
+    approvedScriptPreview: 'vite',
+    approvalStatus: 'approved',
+    approvedAt: stamp,
+    createdAt: stamp,
+    updatedAt: stamp,
+    scriptDrift: null,
+    envPreview: { passedNames: ['PATH'], filteredCount: 1 },
+  };
+
+  const ctrlCMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={emptyFeed}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [service] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [winCtrlCRun] } }}
+    />,
+  );
+  expect(ctrlCMarkup).toContain('Stopped (CTRL_C)');
+  expect(ctrlCMarkup).toContain('Stopped gracefully after CTRL_C.');
+
+  const jobTermMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={emptyFeed}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [service] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [winJobTerminateRun] } }}
+    />,
+  );
+  expect(jobTermMarkup).toContain('Force-stopped via Job Object termination.');
+
+  const cleanupMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={emptyFeed}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [service] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [winCleanupRun] } }}
+    />,
+  );
+  expect(cleanupMarkup).toContain('Job Object termination was sent to the process group.');
+});

@@ -1,15 +1,19 @@
+#[cfg(windows)]
+#[path = "health_windows_tls.rs"]
+mod windows_tls;
+
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
 use gtk::gio::{
     self, Cancellable, InetAddress, InetSocketAddress, NetworkAddress, SocketClient,
     TlsClientConnection, prelude::*,
@@ -340,7 +344,20 @@ impl HealthProber for LoopbackHttpProber {
                     probe_http_loopback(target, self.probe_timeout, self.connect_timeout).await
                 }
                 ProbeScheme::Https => {
-                    probe_https_loopback_gio(target, self.probe_timeout, self.connect_timeout).await
+                    #[cfg(target_os = "linux")]
+                    {
+                        probe_https_loopback_gio(target, self.probe_timeout, self.connect_timeout)
+                            .await
+                    }
+                    #[cfg(windows)]
+                    {
+                        windows_tls::probe_https_loopback_schannel(
+                            target,
+                            self.probe_timeout,
+                            self.connect_timeout,
+                        )
+                        .await
+                    }
                 }
             }
         })
@@ -586,11 +603,13 @@ async fn exchange_http11_over_tokio(
     }
 }
 
+#[cfg(target_os = "linux")]
 struct CancelGioOnDrop {
     cancellable: Cancellable,
     disarmed: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl CancelGioOnDrop {
     fn new(cancellable: Cancellable) -> Self {
         Self {
@@ -604,6 +623,7 @@ impl CancelGioOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for CancelGioOnDrop {
     fn drop(&mut self) {
         if !self.disarmed {
@@ -612,8 +632,10 @@ impl Drop for CancelGioOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct ScopeGuard<F: FnOnce()>(Option<F>);
 
+#[cfg(target_os = "linux")]
 impl<F: FnOnce()> Drop for ScopeGuard<F> {
     fn drop(&mut self) {
         if let Some(cleanup) = self.0.take() {
@@ -622,6 +644,7 @@ impl<F: FnOnce()> Drop for ScopeGuard<F> {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn probe_https_loopback_gio(
     target: &VerifiedHealthTarget,
     probe_timeout: Duration,
@@ -672,7 +695,7 @@ async fn probe_https_loopback_gio(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 async fn probe_https_loopback_gio_for_test(
     target: &VerifiedHealthTarget,
     probe_timeout: Duration,
@@ -727,6 +750,7 @@ async fn probe_https_loopback_gio_for_test(
     (outcome, weak_cancellable)
 }
 
+#[cfg(target_os = "linux")]
 fn run_with_attempt_cancellable<T, F>(
     outer_cancellable: &Cancellable,
     attempt_budget: Duration,
@@ -758,6 +782,7 @@ where
     op(&attempt_cancellable)
 }
 
+#[cfg(target_os = "linux")]
 fn probe_https_loopback_gio_blocking(
     target: &VerifiedHealthTarget,
     started: Instant,
@@ -978,6 +1003,7 @@ fn classify_io_connect_error(err: &io::Error) -> CandidateConnectFailure {
     if err.kind() == io::ErrorKind::TimedOut {
         return CandidateConnectFailure::TimedOut;
     }
+    #[cfg(target_os = "linux")]
     if matches!(
         err.raw_os_error(),
         Some(
@@ -990,9 +1016,24 @@ fn classify_io_connect_error(err: &io::Error) -> CandidateConnectFailure {
     ) {
         return CandidateConnectFailure::UnreachableFamily;
     }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        match code {
+            // WSAECONNREFUSED
+            10061 => return CandidateConnectFailure::Refused,
+            // WSAETIMEDOUT
+            10060 => return CandidateConnectFailure::TimedOut,
+            // WSAEADDRNOTAVAIL | WSAENETUNREACH | WSAEHOSTUNREACH | WSAEAFNOSUPPORT | WSAEPROTONOSUPPORT
+            10049 | 10051 | 10065 | 10047 | 10043 => {
+                return CandidateConnectFailure::UnreachableFamily;
+            }
+            _ => {}
+        }
+    }
     CandidateConnectFailure::Failed
 }
 
+#[cfg(target_os = "linux")]
 fn classify_gio_tls_error(err: &gtk::glib::Error, cert_rejected: bool) -> HealthFailureReason {
     if cert_rejected
         || err.matches(gio::TlsError::BadCertificate)
@@ -1016,6 +1057,7 @@ fn classify_gio_tls_error(err: &gtk::glib::Error, cert_rejected: bool) -> Health
     HealthFailureReason::TlsError
 }
 
+#[cfg(target_os = "linux")]
 fn classify_gio_post_handshake_error(err: &gtk::glib::Error) -> HealthFailureReason {
     if err.matches(gio::IOErrorEnum::Cancelled) || err.matches(gio::IOErrorEnum::TimedOut) {
         return HealthFailureReason::TimedOut;
@@ -1083,7 +1125,7 @@ pub fn parse_http_status_line(raw_line: &[u8]) -> Option<u16> {
     (100..=599).contains(&code).then_some(code)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::{process::Command as StdCommand, sync::atomic::AtomicUsize};
 
@@ -2086,3 +2128,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "health_tests_windows.rs"]
+mod tests_windows;

@@ -527,7 +527,9 @@ function ServiceInspector({
       !matchesTrackedScriptCommand(service.executable, service.args, service.manifestScriptName));
   const canDirectApprove = service.approvalStatus !== 'approved' && !hasRootMismatch;
   const controlsDisabled = Boolean(pending || lifecycleBusy);
-  const latestReason = latestRun ? formatOutcomeReason(latestRun.outcomeReason) : null;
+  const latestReason = latestRun
+    ? formatOutcomeReason(latestRun.outcomeReason, latestRun.signal)
+    : null;
 
   const pinnedRun = pinnedLogRunId
     ? serviceRuns.find((entry) => entry.runId === pinnedLogRunId)
@@ -961,7 +963,8 @@ function ServiceInspector({
 
           {latestRun?.state === 'stopping' && (
             <section className="service-lifecycle-notice" aria-label="Stop status">
-              <h3><OctagonAlert size={14} aria-hidden="true" /> {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
+              <h3><OctagonAlert size={14} aria-hidden="true" /> {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending' ||
+                latestRun.outcomeReason === 'job_terminate_sent_cleanup_pending'
                 ? 'Waiting for process group cleanup'
                 : latestRun.outcomeReason === 'exited_pending_reconciliation'
                 ? 'Reconciling exited service'
@@ -973,6 +976,8 @@ function ServiceInspector({
               <p className="selectable">
                 {latestRun.outcomeReason === 'sigkill_sent_cleanup_pending'
                   ? 'SIGKILL was sent to the process group. Waiting for all owned processes to exit cleanup.'
+                  : latestRun.outcomeReason === 'job_terminate_sent_cleanup_pending'
+                  ? 'Job Object termination was sent to the process group. Waiting for all owned processes to exit cleanup.'
                   : latestRun.outcomeReason === 'exited_pending_reconciliation'
                   ? 'The process group had already exited before the stop signal could be sent. Waiting for final exit reconciliation.'
                   : latestRun.stopRetryAvailable
@@ -1147,7 +1152,7 @@ function ServiceInspector({
               <ul className="service-runs-list tabular">
                 {serviceRuns.map((run, idx) => {
                   const badge = formatRunStateBadge(run);
-                  const reason = formatOutcomeReason(run.outcomeReason);
+                  const reason = formatOutcomeReason(run.outcomeReason, run.signal);
                   return (
                     <li className="service-run-item" key={run.runId}>
                       <div className="service-run-head">

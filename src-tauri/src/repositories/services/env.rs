@@ -1,16 +1,20 @@
+#[cfg(target_os = "linux")]
+use std::ffi::CStr;
 use std::{
     collections::{BTreeSet, HashSet},
-    ffi::{CStr, OsStr, OsString},
-    fs,
-    os::unix::ffi::OsStrExt,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
+#[cfg(target_os = "linux")]
+use std::{fs, os::unix::ffi::OsStrExt};
 
+#[cfg(target_os = "linux")]
 use rustix::fs::FileType;
 use serde::Serialize;
 
 pub use super::denylist::is_denied_env_name;
 
+#[cfg(target_os = "linux")]
 const MAX_NVM_NODE_ENTRIES: usize = 64;
 
 const EXECUTION_EXACT_DENYLIST: &[&str] = &[
@@ -18,6 +22,10 @@ const EXECUTION_EXACT_DENYLIST: &[&str] = &[
     "BASH_ENV",
     "BUN_OPTIONS",
     "CARGO_BUILD_RUSTC_WRAPPER",
+    "CORECLR_ENABLE_PROFILING",
+    "COR_ENABLE_PROFILING",
+    "DOTNET_STARTUP_HOOKS",
+    "ELECTRON_RUN_AS_NODE",
     "ENV",
     "GCONV_PATH",
     "GIO_EXTRA_MODULES",
@@ -51,9 +59,17 @@ const EXECUTION_EXACT_DENYLIST: &[&str] = &[
     "SHELLOPTS",
     "ZDOTDIR",
     "_JAVA_OPTIONS",
+    "__COMPAT_LAYER",
 ];
 
-const EXECUTION_PREFIX_DENYLIST: &[&str] = &["BASH_FUNC_", "LD_", "WEBKIT_"];
+const EXECUTION_PREFIX_DENYLIST: &[&str] = &[
+    "BASH_FUNC_",
+    "CORECLR_PROFILER",
+    "COR_PROFILER",
+    "LD_",
+    "WEBKIT_",
+    "WEBVIEW2_",
+];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +85,7 @@ pub struct ExecutionEnv {
 }
 
 impl ExecutionEnv {
+    #[cfg(target_os = "linux")]
     pub fn from_process() -> Self {
         Self::from_env_with_user_dirs(
             std::env::vars_os().collect(),
@@ -78,12 +95,23 @@ impl ExecutionEnv {
         )
     }
 
+    #[cfg(windows)]
+    pub fn from_process() -> Self {
+        // Strip Windows CRT per-drive hidden pseudo-variables (`=C:`, `=ExitCode`, etc.)
+        // before env preview/filtering so they are neither passed nor reported as malformed.
+        let vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(key, _)| !key.to_str().is_some_and(|name| name.starts_with('=')))
+            .collect();
+        Self::from_env_with_windows_dirs(vars, None, None, None, None)
+    }
+
     pub async fn from_process_async() -> Result<Self, super::ServiceError> {
         tauri::async_runtime::spawn_blocking(Self::from_process)
             .await
             .map_err(|_| super::ServiceError::Task)
     }
 
+    #[cfg(target_os = "linux")]
     pub fn from_env_with_user_dirs(
         mut vars: Vec<(OsString, OsString)>,
         home_override: Option<&Path>,
@@ -143,10 +171,80 @@ impl ExecutionEnv {
         Self { path_os, vars }
     }
 
+    #[cfg(windows)]
+    pub fn from_env_with_windows_dirs(
+        mut vars: Vec<(OsString, OsString)>,
+        profile_override: Option<&Path>,
+        local_app_data_override: Option<&Path>,
+        roaming_app_data_override: Option<&Path>,
+        program_files_override: Option<&Path>,
+    ) -> Self {
+        let existing_path = vars
+            .iter()
+            .rfind(|(key, _)| is_windows_path_key(key))
+            .map(|(_, value)| value.clone());
+
+        let user_profile = match profile_override {
+            Some(path) => valid_windows_base_dir(path),
+            None => find_windows_env_path(&vars, "USERPROFILE")
+                .or_else(|| known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Profile)),
+        };
+        let local_app_data = match local_app_data_override {
+            Some(path) => valid_windows_base_dir(path),
+            None => find_windows_env_path(&vars, "LOCALAPPDATA")
+                .or_else(|| known_folder_path(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)),
+        };
+        let roaming_app_data = match roaming_app_data_override {
+            Some(path) => valid_windows_base_dir(path),
+            None => find_windows_env_path(&vars, "APPDATA")
+                .or_else(|| known_folder_path(&windows::Win32::UI::Shell::FOLDERID_RoamingAppData)),
+        };
+        let program_files = match program_files_override {
+            Some(path) => valid_windows_base_dir(path),
+            None => find_windows_env_path(&vars, "ProgramFiles")
+                .or_else(|| valid_windows_base_dir(Path::new(r"C:\Program Files"))),
+        };
+
+        let path_os = augment_windows_path_with_toolchains(
+            existing_path,
+            user_profile.as_deref(),
+            local_app_data.as_deref(),
+            roaming_app_data.as_deref(),
+            program_files.as_deref(),
+        );
+
+        match path_os {
+            Some(ref resolved_path) => {
+                let mut updated = false;
+                vars.retain_mut(|(key, value)| {
+                    if is_windows_path_key(key) {
+                        if updated {
+                            return false;
+                        }
+                        *value = resolved_path.clone();
+                        updated = true;
+                    }
+                    true
+                });
+                if !updated {
+                    vars.push((OsString::from("PATH"), resolved_path.clone()));
+                }
+            }
+            None => {
+                vars.retain(|(key, _)| !is_windows_path_key(key));
+            }
+        }
+
+        Self { path_os, vars }
+    }
+
     pub fn preview(&self) -> EnvPreviewDto {
         let mut passed = BTreeSet::new();
         let mut filtered_names = BTreeSet::new();
         let mut non_utf8_or_malformed = 0usize;
+
+        #[cfg(windows)]
+        let mut seen_passed_ci = HashSet::new();
 
         for (raw_key, raw_val) in &self.vars {
             let Some(name) = raw_key.to_str() else {
@@ -158,14 +256,28 @@ impl ExecutionEnv {
                 continue;
             }
             if is_denied_execution_env_name(name) {
+                #[cfg(windows)]
+                filtered_names.insert(name.to_ascii_uppercase());
+                #[cfg(target_os = "linux")]
                 filtered_names.insert(name.to_owned());
             } else {
+                #[cfg(windows)]
+                {
+                    let upper = name.to_ascii_uppercase();
+                    if seen_passed_ci.insert(upper) {
+                        passed.insert(name.to_owned());
+                    }
+                }
+                #[cfg(target_os = "linux")]
                 passed.insert(name.to_owned());
             }
         }
+        #[cfg(target_os = "linux")]
         for denied in &filtered_names {
             passed.remove(denied);
         }
+        #[cfg(windows)]
+        passed.retain(|name| !filtered_names.contains(&name.to_ascii_uppercase()));
 
         EnvPreviewDto {
             passed_names: passed.into_iter().collect(),
@@ -174,19 +286,43 @@ impl ExecutionEnv {
     }
 
     pub fn filtered_env_pairs(&self) -> Vec<(OsString, OsString)> {
-        self.vars
-            .iter()
-            .filter_map(|(raw_key, raw_val)| {
-                let name = raw_key.to_str()?;
+        #[cfg(target_os = "linux")]
+        {
+            self.vars
+                .iter()
+                .filter_map(|(raw_key, raw_val)| {
+                    let name = raw_key.to_str()?;
+                    if !is_valid_env_name(name) || is_denied_execution_env_name(name) {
+                        return None;
+                    }
+                    if raw_val.as_encoded_bytes().contains(&0) {
+                        return None;
+                    }
+                    Some((raw_key.clone(), raw_val.clone()))
+                })
+                .collect()
+        }
+        #[cfg(windows)]
+        {
+            let mut by_upper: std::collections::BTreeMap<String, (OsString, OsString)> =
+                std::collections::BTreeMap::new();
+            for (raw_key, raw_val) in &self.vars {
+                let Some(name) = raw_key.to_str() else {
+                    continue;
+                };
                 if !is_valid_env_name(name) || is_denied_execution_env_name(name) {
-                    return None;
+                    continue;
                 }
                 if raw_val.as_encoded_bytes().contains(&0) {
-                    return None;
+                    continue;
                 }
-                Some((raw_key.clone(), raw_val.clone()))
-            })
-            .collect()
+                by_upper.insert(
+                    name.to_ascii_uppercase(),
+                    (raw_key.clone(), raw_val.clone()),
+                );
+            }
+            by_upper.into_values().collect()
+        }
     }
 }
 
@@ -244,6 +380,7 @@ pub fn is_denied_execution_env_name(name: &str) -> bool {
     is_denied_env_name(name) || is_runtime_injection_env_name(name)
 }
 
+#[cfg(target_os = "linux")]
 fn find_absolute_env_path(vars: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
     vars.iter()
         .rfind(|(key, _)| key == OsStr::new(name))
@@ -256,6 +393,7 @@ fn find_absolute_env_path(vars: &[(OsString, OsString)], name: &str) -> Option<P
         })
 }
 
+#[cfg(target_os = "linux")]
 fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
     // SAFETY: `sysconf(_SC_GETPW_R_SIZE_MAX)` returns buffer upper bound or -1.
     let buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
@@ -284,6 +422,7 @@ fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
     (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn has_clean_path_bytes(path: &Path) -> bool {
     let bytes = path.as_os_str().as_bytes();
     if bytes
@@ -300,6 +439,26 @@ pub(super) fn has_clean_path_bytes(path: &Path) -> bool {
     std::env::join_paths([path]).is_ok()
 }
 
+#[cfg(windows)]
+pub(super) fn has_clean_path_bytes(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if text.is_empty()
+        || text.contains(';')
+        || text.contains('"')
+        || text.contains('\0')
+        || super::validation::has_forbidden_control_or_bidi(text)
+    {
+        return false;
+    }
+    if super::win_trust::local_disk_drive(path).is_none() {
+        return false;
+    }
+    std::env::join_paths([path]).is_ok()
+}
+
+#[cfg(target_os = "linux")]
 fn validate_user_toolchain_dir(candidate: &Path, expected_uid: u32) -> Option<PathBuf> {
     if !candidate.is_absolute() || !has_clean_path_bytes(candidate) {
         return None;
@@ -322,6 +481,7 @@ fn validate_user_toolchain_dir(candidate: &Path, expected_uid: u32) -> Option<Pa
     Some(canonical)
 }
 
+#[cfg(target_os = "linux")]
 fn parse_nvm_node_semver(name: &OsStr) -> Option<(u64, u64, u64)> {
     let text = name.to_str()?.strip_prefix('v')?;
     let mut parts = text.split('.');
@@ -342,6 +502,7 @@ fn parse_nvm_node_semver(name: &OsStr) -> Option<(u64, u64, u64)> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 fn highest_nvm_version_bin(home_dir: &Path, expected_uid: u32) -> Option<PathBuf> {
     let versions_dir = home_dir.join(".nvm/versions/node");
     let canonical_versions = validate_user_toolchain_dir(&versions_dir, expected_uid)?;
@@ -365,6 +526,7 @@ fn highest_nvm_version_bin(home_dir: &Path, expected_uid: u32) -> Option<PathBuf
     best.map(|(_, path)| path)
 }
 
+#[cfg(target_os = "linux")]
 fn candidate_toolchain_dirs(
     home_dir: Option<&Path>,
     xdg_data_home: Option<&Path>,
@@ -417,6 +579,7 @@ fn candidate_toolchain_dirs(
     candidates
 }
 
+#[cfg(target_os = "linux")]
 fn augment_path_with_user_toolchains(
     existing_path: Option<OsString>,
     home_dir: Option<&Path>,
@@ -462,6 +625,147 @@ fn augment_path_with_user_toolchains(
         }
         seen_raw.insert(candidate);
         seen_canonical.insert(canonical.clone());
+        final_dirs.push(canonical);
+        appended = true;
+    }
+
+    if final_dirs.is_empty() {
+        return None;
+    }
+    if !appended && !sanitized {
+        return existing_path;
+    }
+    std::env::join_paths(final_dirs).ok()
+}
+
+#[cfg(windows)]
+fn is_windows_path_key(key: &OsStr) -> bool {
+    key.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("PATH"))
+}
+
+#[cfg(windows)]
+fn valid_windows_base_dir(path: &Path) -> Option<PathBuf> {
+    has_clean_path_bytes(path).then(|| path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn find_windows_env_path(vars: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
+    vars.iter()
+        .rfind(|(key, _)| key.to_str().is_some_and(|k| k.eq_ignore_ascii_case(name)))
+        .and_then(|(_, val)| valid_windows_base_dir(Path::new(val)))
+}
+
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+    // SAFETY: `SHGetKnownFolderPath` allocates a wide string freed via `CoTaskMemFree`.
+    unsafe {
+        let raw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let converted = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        converted.and_then(|s| valid_windows_base_dir(Path::new(&s)))
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn candidate_windows_toolchain_dirs(
+    user_profile: Option<&Path>,
+    local_app_data: Option<&Path>,
+    roaming_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(profile) = user_profile {
+        candidates.push(profile.join(r".bun\bin"));
+        candidates.push(profile.join(r".cargo\bin"));
+    }
+    if let Some(local) = local_app_data {
+        candidates.push(local.join("pnpm"));
+        candidates.push(local.join(r"Volta\bin"));
+        candidates.push(local.join(r"mise\shims"));
+    }
+    if let Some(roaming) = roaming_app_data {
+        candidates.push(roaming.join("npm"));
+        candidates.push(roaming.join(r"fnm\aliases\default"));
+    }
+    if let Some(profile) = user_profile {
+        candidates.push(profile.join(r".deno\bin"));
+        candidates.push(profile.join(r"go\bin"));
+    }
+    if let Some(pf) = program_files {
+        candidates.push(pf.join("nodejs"));
+    }
+    candidates
+}
+
+#[cfg(windows)]
+fn augment_windows_path_with_toolchains(
+    existing_path: Option<OsString>,
+    user_profile: Option<&Path>,
+    local_app_data: Option<&Path>,
+    roaming_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Option<OsString> {
+    let mut seen_ci: HashSet<String> = HashSet::new();
+    let mut final_dirs: Vec<PathBuf> = Vec::new();
+    let mut sanitized = false;
+
+    if let Some(ref current) = existing_path {
+        if current.is_empty() {
+            sanitized = true;
+        } else {
+            for dir in std::env::split_paths(current) {
+                if dir.as_os_str().is_empty() || !has_clean_path_bytes(&dir) {
+                    sanitized = true;
+                    continue;
+                }
+                let raw_key = normalize_windows_path_key(&dir);
+                if !seen_ci.insert(raw_key) {
+                    sanitized = true;
+                    continue;
+                }
+                if let Some(canonical) = super::win_trust::validate_trusted_windows_dir(&dir) {
+                    seen_ci.insert(normalize_windows_path_key(&canonical));
+                }
+                final_dirs.push(dir);
+            }
+        }
+    }
+
+    let mut appended = false;
+    for candidate in candidate_windows_toolchain_dirs(
+        user_profile,
+        local_app_data,
+        roaming_app_data,
+        program_files,
+    ) {
+        if !has_clean_path_bytes(&candidate) {
+            continue;
+        }
+        let Some(canonical) = super::win_trust::validate_trusted_windows_dir(&candidate) else {
+            continue;
+        };
+        if !has_clean_path_bytes(&canonical) {
+            continue;
+        }
+        let cand_key = normalize_windows_path_key(&candidate);
+        let canon_key = normalize_windows_path_key(&canonical);
+        if seen_ci.contains(&cand_key) || seen_ci.contains(&canon_key) {
+            continue;
+        }
+        seen_ci.insert(cand_key);
+        seen_ci.insert(canon_key);
         final_dirs.push(canonical);
         appended = true;
     }

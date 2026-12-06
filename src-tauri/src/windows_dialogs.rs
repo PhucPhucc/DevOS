@@ -15,7 +15,8 @@ use windows::{
         UI::{
             Controls::{
                 TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_INFORMATION_ICON,
-                TD_WARNING_ICON, TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+                TD_WARNING_ICON, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON,
+                TDF_ALLOW_DIALOG_CANCELLATION, TDF_EXPANDED_BY_DEFAULT, TDF_SIZE_TO_CONTENT,
             },
             Shell::{
                 FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
@@ -148,6 +149,44 @@ pub(crate) fn pick_folder(
     }
 }
 
+fn run_task_dialog(config: &TASKDIALOGCONFIG) -> Result<i32, DialogError> {
+    let mut pressed = IDCANCEL.0;
+    // Resolve `TaskDialogIndirect` dynamically from the process's active WinSxS `comctl32.dll` v6
+    // (loaded via Tauri's embedded manifest in `devos.exe`), avoiding static IAT loader crashes
+    // in unit-test harnesses without an embedded Common Controls v6 manifest and failing closed
+    // whenever v6 is unavailable.
+    // SAFETY: `GetModuleHandleW` / `LoadLibraryW` / `GetProcAddress` follow standard Win32 lookup
+    // semantics; `config` and all referenced UTF-16 buffers live for the duration of the call.
+    unsafe {
+        let (module, should_free): (HMODULE, bool) = match GetModuleHandleW(w!("comctl32.dll")) {
+            Ok(existing) => (existing, false),
+            Err(_) => {
+                let loaded =
+                    LoadLibraryW(w!("comctl32.dll")).map_err(|_| DialogError::Unavailable)?;
+                (loaded, true)
+            }
+        };
+        let proc = GetProcAddress(module, s!("TaskDialogIndirect"));
+        let call_result = match proc {
+            Some(func) => {
+                let task_dialog_indirect: TaskDialogIndirectFn = std::mem::transmute(func);
+                let hr =
+                    task_dialog_indirect(config, &mut pressed, ptr::null_mut(), ptr::null_mut());
+                if hr.is_ok() {
+                    Ok(pressed)
+                } else {
+                    Err(DialogError::Unavailable)
+                }
+            }
+            None => Err(DialogError::Unavailable),
+        };
+        if should_free {
+            let _ = FreeLibrary(module);
+        }
+        call_result
+    }
+}
+
 pub(crate) fn confirm_warning(
     owner: HWND,
     title: &str,
@@ -204,41 +243,150 @@ pub(crate) fn confirm_dialog(
         ..Default::default()
     };
 
-    let mut pressed = IDCANCEL.0;
-    // Resolve `TaskDialogIndirect` dynamically from the process's active WinSxS `comctl32.dll` v6
-    // (loaded via Tauri's embedded manifest in `devos.exe`), avoiding static IAT loader crashes
-    // in unit-test harnesses without an embedded Common Controls v6 manifest and failing closed
-    // whenever v6 is unavailable.
-    // SAFETY: `GetModuleHandleW` / `LoadLibraryW` / `GetProcAddress` follow standard Win32 lookup
-    // semantics; `config` and all referenced UTF-16 buffers live for the duration of the call.
-    unsafe {
-        let (module, should_free): (HMODULE, bool) = match GetModuleHandleW(w!("comctl32.dll")) {
-            Ok(existing) => (existing, false),
-            Err(_) => {
-                let loaded =
-                    LoadLibraryW(w!("comctl32.dll")).map_err(|_| DialogError::Unavailable)?;
-                (loaded, true)
-            }
-        };
-        let proc = GetProcAddress(module, s!("TaskDialogIndirect"));
-        let call_result = match proc {
-            Some(func) => {
-                let task_dialog_indirect: TaskDialogIndirectFn = std::mem::transmute(func);
-                let hr =
-                    task_dialog_indirect(&config, &mut pressed, ptr::null_mut(), ptr::null_mut());
-                if hr.is_ok() {
-                    Ok(pressed == IDYES.0)
-                } else {
-                    Err(DialogError::Unavailable)
-                }
-            }
-            None => Err(DialogError::Unavailable),
-        };
-        if should_free {
-            let _ = FreeLibrary(module);
-        }
-        call_result
+    Ok(run_task_dialog(&config)? == IDYES.0)
+}
+
+pub(crate) fn confirm_service_approval(
+    owner: HWND,
+    title: &str,
+    instruction: &str,
+    content: &str,
+    expanded_script: Option<&str>,
+) -> Result<bool, DialogError> {
+    if !is_valid_owner_hwnd(owner) {
+        return Err(DialogError::Unavailable);
     }
+    let title_wide = wide_null(title)?;
+    let instruction_wide = wide_null(instruction)?;
+    let content_wide = wide_null(content)?;
+    let confirm_wide = wide_null("Approve & save")?;
+    let expanded_wide = expanded_script.map(wide_null).transpose()?;
+    let hide_wide = wide_null("Hide manifest script")?;
+    let show_wide = wide_null("Show manifest script")?;
+
+    let buttons = [TASKDIALOG_BUTTON {
+        nButtonID: IDYES.0,
+        pszButtonText: PCWSTR(confirm_wide.as_ptr()),
+    }];
+
+    let mut flags = TDF_ALLOW_DIALOG_CANCELLATION;
+    if expanded_wide.is_some() {
+        flags |= TDF_EXPANDED_BY_DEFAULT | TDF_SIZE_TO_CONTENT;
+    }
+
+    // Plain-text only: `TDF_ENABLE_HYPERLINKS` is NEVER enabled, default button is Cancel.
+    let mut config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: flags,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: PCWSTR(title_wide.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_INFORMATION_ICON,
+        },
+        pszMainInstruction: PCWSTR(instruction_wide.as_ptr()),
+        pszContent: PCWSTR(content_wide.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+    if let Some(ref script_wide) = expanded_wide {
+        config.pszExpandedInformation = PCWSTR(script_wide.as_ptr());
+        config.pszExpandedControlText = PCWSTR(hide_wide.as_ptr());
+        config.pszCollapsedControlText = PCWSTR(show_wide.as_ptr());
+    }
+
+    Ok(run_task_dialog(&config)? == IDYES.0)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClosePromptChoice {
+    StopAndQuit,
+    LeaveRunningAndQuit,
+    Cancel,
+}
+
+pub(crate) fn prompt_close_running_services(
+    owner: HWND,
+    description: &str,
+) -> Result<ClosePromptChoice, DialogError> {
+    const STOP_AND_QUIT_ID: i32 = 1001;
+    const LEAVE_RUNNING_ID: i32 = 1002;
+
+    if !is_valid_owner_hwnd(owner) {
+        return Err(DialogError::Unavailable);
+    }
+    let title_wide = wide_null("Running services")?;
+    let instruction_wide = wide_null("Stop running services before quitting?")?;
+    let content_wide = wide_null(description)?;
+    let stop_wide = wide_null("Stop services & quit")?;
+    let leave_wide = wide_null("Leave running & quit")?;
+
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: STOP_AND_QUIT_ID,
+            pszButtonText: PCWSTR(stop_wide.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: LEAVE_RUNNING_ID,
+            pszButtonText: PCWSTR(leave_wide.as_ptr()),
+        },
+    ];
+
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: PCWSTR(title_wide.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: PCWSTR(instruction_wide.as_ptr()),
+        pszContent: PCWSTR(content_wide.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+
+    match run_task_dialog(&config)? {
+        STOP_AND_QUIT_ID => Ok(ClosePromptChoice::StopAndQuit),
+        LEAVE_RUNNING_ID => Ok(ClosePromptChoice::LeaveRunningAndQuit),
+        _ => Ok(ClosePromptChoice::Cancel),
+    }
+}
+
+pub(crate) fn show_warning_alert(
+    owner: HWND,
+    title: &str,
+    instruction: &str,
+    content: &str,
+) -> Result<(), DialogError> {
+    if !is_valid_owner_hwnd(owner) {
+        return Err(DialogError::Unavailable);
+    }
+    let title_wide = wide_null(title)?;
+    let instruction_wide = wide_null(instruction)?;
+    let content_wide = wide_null(content)?;
+
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CLOSE_BUTTON,
+        pszWindowTitle: PCWSTR(title_wide.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: PCWSTR(instruction_wide.as_ptr()),
+        pszContent: PCWSTR(content_wide.as_ptr()),
+        ..Default::default()
+    };
+
+    let _ = run_task_dialog(&config)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -258,6 +406,30 @@ mod tests {
         assert!(
             confirm_dialog(mock_sentinel, "End", "End?", "Body", "End process", false).is_err()
         );
+        assert!(
+            confirm_service_approval(
+                HWND::default(),
+                "Approve",
+                "Approve?",
+                "Body",
+                Some("scripts.dev"),
+            )
+            .is_err()
+        );
+        assert!(
+            confirm_service_approval(
+                mock_sentinel,
+                "Approve",
+                "Approve?",
+                "Body",
+                Some("scripts.dev"),
+            )
+            .is_err()
+        );
+        assert!(prompt_close_running_services(HWND::default(), "Active runs: 1").is_err());
+        assert!(prompt_close_running_services(mock_sentinel, "Active runs: 1").is_err());
+        assert!(show_warning_alert(HWND::default(), "Title", "Instr", "Body").is_err());
+        assert!(show_warning_alert(mock_sentinel, "Title", "Instr", "Body").is_err());
         assert!(wide_null("bad\0title").is_err());
     }
 }
