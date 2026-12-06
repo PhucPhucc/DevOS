@@ -123,6 +123,17 @@ export function DotfilePreviewContent({ preview, showPath = true }: { preview: D
   </div>;
 }
 
+export function PortableDotfileBackups({ backups }: { backups: ConfigBackup[] }) {
+  return <section className="linux-dotfiles" aria-label="Dotfile backups">
+    <p className="linux-inventory-status muted">
+      Read-only portable Linux dotfile backup metadata from SQLite storage. Preview, backup, and restore are only available on Linux.
+    </p>
+    <SplitPane>
+      <BackupHistory backups={backups} />
+    </SplitPane>
+  </section>;
+}
+
 export function BackupHistory({ backups, disabled, onPreview }: {
   backups: ConfigBackup[]; disabled?: boolean; onPreview?: (id: string, trigger: HTMLButtonElement) => void;
 }) {

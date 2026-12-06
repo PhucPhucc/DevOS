@@ -59,6 +59,9 @@ fn main() -> ExitCode {
         }
         #[cfg(windows)]
         {
+            if is_elevated_admin() {
+                return ExitCode::FAILURE;
+            }
             return git_status::run_worker();
         }
     }

@@ -4,13 +4,14 @@ import { DataTable, navigateTableRows, visibleTableRowButtons, type DataColumn }
 import { EmptyState } from '../../components/ui/empty-state';
 import { FilterBar } from '../../components/ui/filter-bar';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
-import type { SystemdUnit, UnitInventory, UnitScope, UserUnitAction, UserUnitActionRequest, UserUnitActionResult } from '../../ipc/linux';
+import type { HostPlatform, SystemdUnit, UnitInventory, UnitScope, UserUnitAction, UserUnitActionRequest, UserUnitActionResult } from '../../ipc/linux';
 import { InventoryPages, SampleTime, inventoryPageSize, issueLabels } from './inventory-display';
 
 const actionLabels = { start: 'Start', stop: 'Stop', restart: 'Restart' } as const;
 
-export function LinuxUnits({ scope, onScopeChange, onClearActionNotice, inventory, onAction, actionsDisabled, actionPending,
+export function LinuxUnits({ platform, scope, onScopeChange, onClearActionNotice, inventory, onAction, actionsDisabled, actionPending,
   actionRequest, actionResult, actionError }: {
+  platform?: HostPlatform;
   scope: UnitScope;
   onScopeChange: (scope: UnitScope) => void;
   onClearActionNotice?: () => void;
@@ -22,6 +23,7 @@ export function LinuxUnits({ scope, onScopeChange, onClearActionNotice, inventor
   actionResult?: UserUnitActionResult;
   actionError?: string;
 }) {
+  const isWindows = platform === 'windows';
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
   const [selectedName, setSelectedName] = useState<string | null>(null);
@@ -44,74 +46,88 @@ export function LinuxUnits({ scope, onScopeChange, onClearActionNotice, inventor
     setSelectedName(null);
   }
 
-  return <section className="linux-units" aria-label="Systemd unit inventory" onKeyDown={(event) => {
+  const noun = isWindows
+    ? (rows.length === 1 ? 'service' : 'services')
+    : (rows.length === 1 ? 'unit' : 'units');
+
+  return <section className="linux-units" aria-label={isWindows ? 'Windows service inventory' : 'Systemd unit inventory'} onKeyDown={(event) => {
     if (event.key === 'Escape' && selected && !event.defaultPrevented && !document.querySelector('dialog[open]')) {
       event.preventDefault();
       closeInspector();
     }
   }}>
-    <FilterBar search={{ label: 'Search systemd units', placeholder: 'Search systemd units', value: search,
-      onValueChange: (value) => { setSearch(value); setPage(0); } }} trailing={
-      <select className="button secondary-button linux-inventory-source" aria-label="Unit scope" value={scope}
+    <FilterBar search={{
+      label: isWindows ? 'Search Windows services' : 'Search systemd units',
+      placeholder: isWindows ? 'Search Windows services' : 'Search systemd units',
+      value: search,
+      onValueChange: (value) => { setSearch(value); setPage(0); },
+    }} trailing={
+      <select className="button secondary-button linux-inventory-source" aria-label={isWindows ? 'Service scope' : 'Unit scope'} value={scope}
         onChange={(event) => { onScopeChange(event.currentTarget.value === 'user' ? 'user' : 'system'); setPage(0); setSelectedName(null); }}>
         <option value="user">User</option>
         <option value="system">System</option>
       </select>
     } />
-    {inventory && <SplitPane inspector={selected && <InspectorPane label="Unit details" onClose={closeInspector}>
-      <UnitDetails unit={selected} scope={scope} inventory={inventory} onAction={onAction}
+    {inventory && <SplitPane inspector={selected && <InspectorPane label={isWindows ? 'Service details' : 'Unit details'} onClose={closeInspector}>
+      <UnitDetails platform={platform} unit={selected} scope={scope} inventory={inventory} onAction={onAction}
         actionsDisabled={Boolean(actionsDisabled || actionPending)} />
     </InspectorPane>}>
-    <div className="linux-unit-results" ref={list} role="region" aria-label="Unit results" tabIndex={0}
+    <div className="linux-unit-results" ref={list} role="region" aria-label={isWindows ? 'Service results' : 'Unit results'} tabIndex={0}
       onKeyDown={navigateTableRows}>
-      {scope === 'user' && actionRequest && <UnitActionNotice request={actionRequest} pending={actionPending}
+      {!isWindows && scope === 'user' && actionRequest && <UnitActionNotice request={actionRequest} pending={actionPending}
         result={actionResult} error={actionError} />}
       {inventory.runtimeIssue && <CapabilityBanner title="Runtime states unavailable"
         detail={issueLabels[inventory.runtimeIssue]} tone="warning" />}
-      {inventory.unitFilesIssue && <CapabilityBanner title="Unit file states unavailable"
+      {inventory.unitFilesIssue && <CapabilityBanner title={isWindows ? 'Startup configuration unavailable' : 'Unit file states unavailable'}
         detail={issueLabels[inventory.unitFilesIssue]} tone="warning" />}
       <div className="linux-inventory-status muted" role="status">
-        <span>{rows.length} {search.trim() ? 'matching ' : ''}{rows.length === 1 ? 'unit' : 'units'}
+        <span>{rows.length} {search.trim() ? 'matching ' : ''}{noun}
           {(inventory.runtimeIssue || inventory.unitFilesIssue) ? ' from available data' : ''}</span>
         <span>Sampled <SampleTime sampledAt={inventory.sampledAt} /></span>
       </div>
       {rows.length ? <>
-        <InventoryPages label="Unit pages" page={currentPage} pageCount={pageCount} onPageChange={setPage} />
-        <UnitTable rows={visibleRows} inventory={inventory} selectedName={selectedName ?? ''}
+        <InventoryPages label={isWindows ? 'Service pages' : 'Unit pages'} page={currentPage} pageCount={pageCount} onPageChange={setPage} />
+        <UnitTable platform={platform} rows={visibleRows} inventory={inventory} selectedName={selectedName ?? ''}
           onSelect={(name) => { if (name !== selectedName) onClearActionNotice?.(); setSelectedName(name); }} />
-      </> : <EmptyState title={search.trim() ? 'No matching units' : 'No units from available data'} />}
+      </> : <EmptyState title={search.trim()
+        ? (isWindows ? 'No matching services' : 'No matching units')
+        : (isWindows ? 'No services from available data' : 'No units from available data')} />}
     </div></SplitPane>}
   </section>;
 }
 
-function UnitTable({ rows, inventory, selectedName, onSelect }: {
-  rows: SystemdUnit[]; inventory: UnitInventory; selectedName: string; onSelect: (name: string) => void;
+function UnitTable({ platform, rows, inventory, selectedName, onSelect }: {
+  platform?: HostPlatform; rows: SystemdUnit[]; inventory: UnitInventory; selectedName: string; onSelect: (name: string) => void;
 }) {
+  const isWindows = platform === 'windows';
   const columns: DataColumn<SystemdUnit>[] = [
-    { id: 'name', label: 'Unit', render: (row) => <>
+    { id: 'name', label: isWindows ? 'Service' : 'Unit', render: (row) => <>
       <span className="selectable">{row.name}</span>
       {row.runtime?.description && <div className="muted linux-unit-description">{row.runtime.description}</div>}
     </> },
-    { id: 'load', label: 'Load', render: (row) => row.runtime?.loadState ?? (inventory.runtimeIssue ? 'Unknown' : 'Not loaded') },
-    { id: 'active', label: 'Active', render: (row) => row.runtime?.activeState ?? (inventory.runtimeIssue ? 'Unknown' : '—') },
-    { id: 'sub', label: 'Substate', render: (row) => row.runtime?.subState ?? (inventory.runtimeIssue ? 'Unknown' : '—') },
-    { id: 'file', label: 'Unit file', render: (row) => row.unitFileState ?? (inventory.unitFilesIssue ? 'Unknown' : 'Not listed') },
+    { id: 'load', label: isWindows ? 'Hosting' : 'Load', render: (row) => row.runtime?.loadState ?? (inventory.runtimeIssue ? 'Unknown' : 'Not loaded') },
+    { id: 'active', label: isWindows ? 'State' : 'Active', render: (row) => row.runtime?.activeState ?? (inventory.runtimeIssue ? 'Unknown' : '—') },
+    { id: 'sub', label: isWindows ? 'Process' : 'Substate', render: (row) => row.runtime?.subState ?? (inventory.runtimeIssue ? 'Unknown' : '—') },
+    { id: 'file', label: isWindows ? 'Startup' : 'Unit file', render: (row) => row.unitFileState ?? (inventory.unitFilesIssue ? 'Unknown' : 'Not listed') },
   ];
-  return <DataTable label="Systemd units" columns={columns} rows={rows} getRowId={(row) => row.name}
+  return <DataTable label={isWindows ? 'Windows services' : 'Systemd units'} columns={columns} rows={rows} getRowId={(row) => row.name}
     selection={{ id: selectedName, onSelect }} />;
 }
 
-export function UnitDetails({ unit, scope, inventory, onAction, actionsDisabled }: {
+export function UnitDetails({ platform, unit, scope, inventory, onAction, actionsDisabled }: {
+  platform?: HostPlatform;
   unit: SystemdUnit;
   scope: UnitScope;
   inventory: UnitInventory;
   onAction?: (request: UserUnitActionRequest) => void;
   actionsDisabled?: boolean;
 }) {
-  const actions = scope === 'user' && !inventory.runtimeIssue ? availableActions(unit) : [];
+  const isWindows = platform === 'windows';
+  const actions = !isWindows && scope === 'user' && !inventory.runtimeIssue ? availableActions(unit) : [];
   return <div className="linux-unit-details">
     <h2 className="selectable">{unit.name}</h2>
     {unit.runtime?.description && <p className="muted">{unit.runtime.description}</p>}
+    {isWindows && <p className="muted">Windows SCM services are read-only in DevOS. Manage project processes in Services.</p>}
     {actions.length > 0 && <div className="linux-unit-actions" role="group" aria-label="User service actions">
       {actions.map((action) => <button type="button" className="button secondary-button" key={action}
         disabled={actionsDisabled || !onAction} onClick={() => onAction?.({ unitName: unit.name, action })}>
@@ -120,8 +136,19 @@ export function UnitDetails({ unit, scope, inventory, onAction, actionsDisabled 
     </div>}
     <dl className="linux-os-fields">
       <dt>Scope</dt><dd>{scope === 'user' ? 'User' : 'System'}</dd>
-      <dt>Active</dt><dd>{unit.runtime?.activeState ?? (inventory.runtimeIssue ? 'Unknown' : 'Not loaded')}</dd>
-      <dt>Unit file</dt><dd>{unit.unitFileState ?? (inventory.unitFilesIssue ? 'Unknown' : 'Not listed')}</dd>
+      {isWindows ? (
+        <>
+          <dt>Hosting</dt><dd>{unit.runtime?.loadState ?? (inventory.runtimeIssue ? 'Unknown' : 'Not loaded')}</dd>
+          <dt>State</dt><dd>{unit.runtime?.activeState ?? (inventory.runtimeIssue ? 'Unknown' : 'Not loaded')}</dd>
+          <dt>Process</dt><dd>{unit.runtime?.subState ?? (inventory.runtimeIssue ? 'Unknown' : '—')}</dd>
+          <dt>Startup</dt><dd>{unit.unitFileState ?? (inventory.unitFilesIssue ? 'Unknown' : 'Not listed')}</dd>
+        </>
+      ) : (
+        <>
+          <dt>Active</dt><dd>{unit.runtime?.activeState ?? (inventory.runtimeIssue ? 'Unknown' : 'Not loaded')}</dd>
+          <dt>Unit file</dt><dd>{unit.unitFileState ?? (inventory.unitFilesIssue ? 'Unknown' : 'Not listed')}</dd>
+        </>
+      )}
     </dl>
   </div>;
 }

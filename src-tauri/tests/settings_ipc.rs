@@ -2309,41 +2309,152 @@ fn windows_preview_ipc_reports_truthful_unavailable_and_validates_all_domains() 
     let disabled_again = invoke(&main, "list_containers", APP_ORIGIN, json!({})).unwrap();
     assert_eq!(disabled_again["adapterStatus"], "disabled");
 
-    // Linux inventory & dotfiles -> truthful unavailable / sourceMissing
+    // Phase 14: Windows Host Control Center (`get_os_info`, `list_packages`, read-only SCM `list_units`, portable `list_config_backups`)
     let os_info = invoke(&main, "get_os_info", APP_ORIGIN, json!({})).unwrap();
-    assert_eq!(os_info["distribution"]["status"], "unavailable");
-    assert_eq!(os_info["distribution"]["issue"], "sourceMissing");
+    assert_eq!(os_info["platform"], "windows");
+    assert!(os_info["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(os_info["distribution"]["status"], "ready");
+    assert!(
+        os_info["distribution"]["name"]
+            .as_str()
+            .unwrap()
+            .contains("Windows"),
+        "unexpected Windows product name: {os_info}"
+    );
+    assert!(
+        os_info["kernelRelease"]
+            .as_str()
+            .unwrap()
+            .starts_with("10.0.")
+    );
+    assert_eq!(os_info["architecture"], "x86_64");
+    let win_env = &os_info["windowsEnvironment"];
+    assert!(matches!(
+        win_env["developerMode"].as_str(),
+        Some("enabled" | "disabled" | "unknown")
+    ));
+    assert!(matches!(
+        win_env["longPaths"].as_str(),
+        Some("enabled" | "disabled" | "unknown")
+    ));
+    assert!(matches!(
+        win_env["wslStatus"].as_str(),
+        Some("configured" | "installed" | "notInstalled")
+    ));
+
     let packages = invoke(&main, "list_packages", APP_ORIGIN, json!({})).unwrap();
     assert!(packages["native"].is_null());
     assert_eq!(packages["flatpakUser"]["status"], "unavailable");
-    assert_eq!(
-        invoke(&main, "list_units", APP_ORIGIN, json!({"scope": "user"})).unwrap_err()["code"],
-        "UNAVAILABLE"
+    assert_eq!(packages["flatpakSystem"]["status"], "unavailable");
+    let win_sources = packages["windowsSources"]
+        .as_array()
+        .expect("windowsSources array");
+    assert_eq!(win_sources.len(), 3);
+    assert_eq!(win_sources[0]["source"], "winUser");
+    assert_eq!(win_sources[1]["source"], "winSystem64");
+    assert_eq!(win_sources[2]["source"], "winSystem32");
+    assert_eq!(win_sources[1]["reading"]["status"], "ready");
+
+    let user_units = invoke(&main, "list_units", APP_ORIGIN, json!({"scope": "user"})).unwrap();
+    assert!(user_units["sampledAt"].as_str().unwrap().ends_with('Z'));
+    assert!(user_units["units"].is_array());
+    for unit in user_units["units"].as_array().unwrap() {
+        let load = unit["runtime"]["loadState"].as_str().unwrap();
+        assert!(
+            matches!(load, "user-own" | "user-shared"),
+            "unexpected user SCM loadState {load} on {unit}"
+        );
+    }
+
+    let system_units = invoke(&main, "list_units", APP_ORIGIN, json!({"scope": "system"})).unwrap();
+    assert!(system_units["sampledAt"].as_str().unwrap().ends_with('Z'));
+    let sys_list = system_units["units"].as_array().unwrap();
+    assert!(
+        !sys_list.is_empty(),
+        "expected non-empty Windows system SCM services"
     );
+    for unit in sys_list {
+        let load = unit["runtime"]["loadState"].as_str().unwrap();
+        assert!(
+            matches!(load, "own-process" | "shared-process"),
+            "unexpected system SCM loadState {load} on {unit}"
+        );
+    }
+
+    let unit_action_err = invoke(
+        &main,
+        "user_unit_action",
+        APP_ORIGIN,
+        json!({"unitName": "demo.service", "action": "restart"}),
+    )
+    .unwrap_err();
+    assert_eq!(unit_action_err["code"], "UNAVAILABLE");
     assert_eq!(
-        invoke(
-            &main,
-            "user_unit_action",
-            APP_ORIGIN,
-            json!({"unitName": "demo.service", "action": "restart"})
-        )
-        .unwrap_err()["code"],
-        "UNAVAILABLE"
+        unit_action_err["message"],
+        "Windows SCM services are read-only in DevOS. Manage project processes in Services."
     );
-    assert_eq!(
-        invoke(
-            &main,
-            "preview_config_change",
-            APP_ORIGIN,
-            json!({"target": "niri"})
-        )
-        .unwrap_err()["code"],
-        "UNAVAILABLE"
-    );
+    assert_eq!(unit_action_err["retryable"], false);
+
+    for (cmd, payload) in [
+        ("preview_config_change", json!({"target": "niri"})),
+        (
+            "create_config_backup",
+            json!({"target": "niri", "expectedSha256": "a".repeat(64)}),
+        ),
+        (
+            "preview_config_restore",
+            json!({"backupId": uuid::Uuid::nil()}),
+        ),
+        (
+            "restore_config_backup",
+            json!({"backupId": uuid::Uuid::nil(), "expectedRevision": "a".repeat(64)}),
+        ),
+    ] {
+        let err = invoke(&main, cmd, APP_ORIGIN, payload).unwrap_err();
+        assert_eq!(err["code"], "UNAVAILABLE", "{cmd}");
+        assert_eq!(err["retryable"], false, "{cmd}");
+    }
     assert_eq!(
         invoke(&main, "list_config_backups", APP_ORIGIN, json!({})).unwrap(),
         json!([])
     );
+
+    // Portable SQLite DB carrying Linux config_backups metadata remains safely readable on Windows.
+    let portable_backup_id = uuid::Uuid::new_v4().to_string();
+    let portable_backup_path = format!("config-backups/{portable_backup_id}.backup");
+    let portable_sha = "f".repeat(64);
+    let storage_state = app.state::<Result<SettingsRepository, SettingsError>>();
+    let repo_pool = storage_state.inner().as_ref().unwrap().pool().clone();
+    block_on(async {
+        sqlx::query(
+            "INSERT INTO config_backups (id, target, original_path, backup_path, checksum, size_bytes, created_at)
+             VALUES (?, 'niri', '/home/dev/.config/niri/config.kdl', ?, ?, 256, '2026-12-06T00:00:00Z')",
+        )
+        .bind(&portable_backup_id)
+        .bind(&portable_backup_path)
+        .bind(&portable_sha)
+        .execute(&repo_pool)
+        .await
+        .unwrap();
+    });
+    let portable_backups = invoke(&main, "list_config_backups", APP_ORIGIN, json!({})).unwrap();
+    let backup_rows = portable_backups.as_array().unwrap();
+    assert_eq!(backup_rows.len(), 1);
+    assert_eq!(backup_rows[0]["id"], portable_backup_id);
+    assert_eq!(backup_rows[0]["target"], "niri");
+    assert_eq!(
+        backup_rows[0]["originalPath"],
+        "/home/dev/.config/niri/config.kdl"
+    );
+    assert_eq!(backup_rows[0]["sha256"], portable_sha);
+    assert_eq!(backup_rows[0]["sizeBytes"], 256);
+    block_on(async {
+        sqlx::query("DELETE FROM config_backups WHERE id = ?")
+            .bind(&portable_backup_id)
+            .execute(&repo_pool)
+            .await
+            .unwrap();
+    });
 
     // System process signaling: validates format, PID 1/4 guards, and nonexistent targets cleanly.
     assert_eq!(

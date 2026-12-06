@@ -11,11 +11,22 @@ export type LinuxInventoryIssue =
 
 type Unavailable = { status: 'unavailable'; issue: LinuxInventoryIssue };
 
+export type HostPlatform = 'linux' | 'windows';
+export type WindowsFeatureState = 'enabled' | 'disabled' | 'unknown';
+export type WslStatus = 'configured' | 'installed' | 'notInstalled';
+export type WindowsEnvironment = {
+  developerMode: WindowsFeatureState;
+  longPaths: WindowsFeatureState;
+  wslStatus: WslStatus;
+};
+
 export type OsInfo = {
+  platform?: HostPlatform;
   sampledAt: string;
   distribution: { status: 'ready'; name: string; id: string | null; versionId: string | null } | Unavailable;
   kernelRelease: string | null;
   architecture: string | null;
+  windowsEnvironment?: WindowsEnvironment;
 };
 
 export type InstalledPackage = {
@@ -26,13 +37,16 @@ export type InstalledPackage = {
 };
 
 type NativePackageSource = 'rpm' | 'dpkg' | 'pacman';
-export type PackageSource = NativePackageSource | 'flatpakUser' | 'flatpakSystem';
+export type WindowsPackageSource = 'winUser' | 'winSystem64' | 'winSystem32';
+export type PackageSource = NativePackageSource | 'flatpakUser' | 'flatpakSystem' | WindowsPackageSource;
 export type PackageReading = { status: 'ready'; packages: InstalledPackage[] } | Unavailable;
+export type WindowsPackageSourceEntry = { source: WindowsPackageSource; reading: PackageReading };
 export type PackageInventory = {
   sampledAt: string;
   native: { source: NativePackageSource; reading: PackageReading } | null;
   flatpakUser: PackageReading;
   flatpakSystem: PackageReading;
+  windowsSources?: WindowsPackageSourceEntry[];
 };
 
 export type UnitScope = 'user' | 'system';

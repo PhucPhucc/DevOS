@@ -27,6 +27,8 @@ pub(crate) struct PackageInventory {
     native: Option<NativePackages>,
     flatpak_user: PackageReading,
     flatpak_system: PackageReading,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows_sources: Option<()>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -76,6 +78,7 @@ pub(crate) async fn list_packages() -> PackageInventory {
         native,
         flatpak_user,
         flatpak_system,
+        windows_sources: None,
     }
 }
 

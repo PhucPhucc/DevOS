@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useRouter, useRouterState } from '@tanstack/react-router';
 import { PanelLeftClose, PanelLeftOpen, Terminal } from 'lucide-react';
 import { ContainerProvider } from '../features/containers/container-provider';
 import { ListenerProvider } from '../features/services/listener-provider';
 import { SettingsProvider, useSettingsStorage } from '../features/settings/settings-storage';
 import { SystemMonitorProvider } from '../features/system/system-provider';
-import { formatNavShortcutTitle, routes, usesSystemMonitor } from './navigation';
+import { getOsInfo, linuxOsQueryKey, type OsInfo } from '../ipc/linux';
+import type { IpcError } from '../ipc/settings';
+import { formatNavShortcutTitle, resolveRouteLabel, routes, usesSystemMonitor } from './navigation';
 import { StatusBar } from './status-bar';
 import { ToolbarProvider } from './toolbar-context';
-import type { WindowAttention } from './window-attention';
+import { observeWindowAttention, type WindowAttention } from './window-attention';
 
 function restrictContextMenu(event: MouseEvent) {
   if (!(event.target instanceof Element)) return;
@@ -33,9 +36,21 @@ function ShellLayout() {
   const router = useRouter();
   const path = useRouterState({ select: (state) => state.location.pathname });
   const monitorRequested = usesSystemMonitor(path);
-  const title = routes.find(({ to }) => to === path)?.label ?? 'DevOS';
   const [collapsed, setCollapsed] = useState(false);
   const [attention, setAttention] = useState<WindowAttention>('hidden');
+  const [shellVisible, setShellVisible] = useState(false);
+  useEffect(() => observeWindowAttention((mode) => setShellVisible(mode !== 'hidden')), []);
+  const osInfo = useQuery<OsInfo, IpcError>({
+    queryKey: linuxOsQueryKey,
+    queryFn: getOsInfo,
+    enabled: shellVisible,
+    networkMode: 'always',
+    retry: false,
+    staleTime: Infinity,
+  });
+  const platform = osInfo.data?.platform;
+  const matchedRoute = routes.find(({ to }) => to === path);
+  const title = matchedRoute ? resolveRouteLabel(matchedRoute, platform) : 'DevOS';
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
   const toggleLabel = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
   const toggleSidebar = () => setCollapsed((value) => !value);
@@ -90,17 +105,21 @@ function ShellLayout() {
             </button>
           </div>
           <nav id="primary-nav" className="primary-nav" aria-label="Primary">
-            {routes.map(({ to, label, icon: Icon }, index) => (
-              <Link key={to} to={to} className={`nav-link${to === '/settings' ? ' settings-link' : ''}`}
-                activeOptions={{ exact: true }} title={formatNavShortcutTitle(label, index)} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
-                <Icon size={16} aria-hidden="true" />
-                <span className="nav-label">{label}</span>
-              </Link>
-            ))}
+            {routes.map((route, index) => {
+              const label = resolveRouteLabel(route, platform);
+              const Icon = route.icon;
+              return (
+                <Link key={route.to} to={route.to} className={`nav-link${route.to === '/settings' ? ' settings-link' : ''}`}
+                  activeOptions={{ exact: true }} title={formatNavShortcutTitle(label, index)} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
+                  <Icon size={16} aria-hidden="true" />
+                  <span className="nav-label">{label}</span>
+                </Link>
+              );
+            })}
           </nav>
         </aside>
         <div className="main-column">
-          <ToolbarProvider title={title} path={path} attention={attention} toggleSidebar={toggleSidebar} focusRef={heading}>
+          <ToolbarProvider title={title} path={path} platform={platform} attention={attention} toggleSidebar={toggleSidebar} focusRef={heading}>
             <main id="main-content" ref={main} className="main-content" tabIndex={-1}>
               <SystemMonitorProvider requested={monitorRequested} onAttention={setAttention}>
                 <ListenerProvider requested={path === '/services'} onAttention={setAttention}>

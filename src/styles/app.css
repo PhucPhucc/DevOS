@@ -645,8 +645,9 @@ kbd {
 .linux-os-fields dt { color: var(--color-muted); font-size: 13px; }
 .linux-os-fields dd { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .linux-overview .linux-os-fields { max-width: 720px; padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-panel); background: var(--color-surface-subtle); }
-.linux-overview .linux-os-fields dd:first-of-type { font-size: 20px; font-weight: 700; letter-spacing: -.015em; }
-.linux-overview .linux-os-fields dd:nth-of-type(4) { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 600; }
+.linux-overview > .linux-os-fields dd:first-of-type { font-size: 20px; font-weight: 700; letter-spacing: -.015em; }
+.linux-overview > .linux-os-fields dd:nth-of-type(4) { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 600; }
+.linux-dev-env { display: grid; gap: var(--space-2); max-width: 720px; }
 .linux-packages, .linux-units, .linux-dotfiles { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
 .linux-inventory-source { padding-inline-end: var(--space-2); }
 .linux-package-results { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }

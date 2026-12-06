@@ -16,8 +16,9 @@ use crate::linux::{
 };
 #[cfg(windows)]
 use crate::linux::{
-    OsInfo, PackageInventory, UnitAction, UnitActionResult, UnitInventory, UnitScope,
-    list_packages as read_packages, read_os_info, valid_service_name,
+    InventoryIssue, OsInfo, PackageInventory, UnitAction, UnitActionResult, UnitInventory,
+    UnitScope, list_packages as read_packages, list_units as read_units, read_os_info,
+    valid_service_name,
 };
 
 use super::{EmptyRequest, ErrorCode, IpcError, validate_request, workspace::ProjectDialogs};
@@ -25,10 +26,8 @@ use super::{EmptyRequest, ErrorCode, IpcError, validate_request, workspace::Proj
 pub(super) struct LinuxReads {
     os: std::sync::Arc<Semaphore>,
     packages: Semaphore,
-    #[cfg(target_os = "linux")]
-    user_units: Semaphore,
-    #[cfg(target_os = "linux")]
-    system_units: Semaphore,
+    user_units: std::sync::Arc<Semaphore>,
+    system_units: std::sync::Arc<Semaphore>,
     #[cfg(target_os = "linux")]
     pub(super) unit_action: std::sync::Arc<Semaphore>,
 }
@@ -38,10 +37,8 @@ impl Default for LinuxReads {
         Self {
             os: std::sync::Arc::new(Semaphore::new(1)),
             packages: Semaphore::new(1),
-            #[cfg(target_os = "linux")]
-            user_units: Semaphore::new(1),
-            #[cfg(target_os = "linux")]
-            system_units: Semaphore::new(1),
+            user_units: std::sync::Arc::new(Semaphore::new(1)),
+            system_units: std::sync::Arc::new(Semaphore::new(1)),
             #[cfg(target_os = "linux")]
             unit_action: std::sync::Arc::new(Semaphore::new(1)),
         }
@@ -118,12 +115,26 @@ pub(super) async fn list_units<R: Runtime>(
     }
     #[cfg(windows)]
     {
-        let _ = scope;
-        Err(IpcError::new(
-            ErrorCode::Unavailable,
-            "systemd unit inspection is only available on Linux.",
-            false,
-        ))
+        let reads = webview
+            .state::<std::sync::Arc<LinuxReads>>()
+            .inner()
+            .clone();
+        let gate = match scope {
+            UnitScope::User => &reads.user_units,
+            UnitScope::System => &reads.system_units,
+        };
+        let permit = std::sync::Arc::clone(gate)
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read_units(scope)
+        });
+        timeout(Duration::from_secs(3), task)
+            .await
+            .map_err(|_| unit_error(InventoryIssue::TimedOut))?
+            .map_err(|_| unit_error(InventoryIssue::ReadFailed))?
+            .map_err(unit_error)
     }
 }
 
@@ -161,7 +172,7 @@ pub(super) async fn user_unit_action<R: Runtime>(
         let _ = (&dialogs, input.action);
         Err(IpcError::new(
             ErrorCode::Unavailable,
-            "systemd user service actions are only available on Linux.",
+            "Windows SCM services are read-only in DevOS. Manage project processes in Services.",
             false,
         ))
     }
@@ -294,6 +305,37 @@ fn unit_error(issue: InventoryIssue) -> IpcError {
         InventoryIssue::LimitReached => (
             ErrorCode::Unavailable,
             "systemd exceeded the unit inventory limit.",
+        ),
+    };
+    IpcError::new(code, message, true)
+}
+
+#[cfg(windows)]
+fn unit_error(issue: InventoryIssue) -> IpcError {
+    let (code, message) = match issue {
+        InventoryIssue::SourceMissing => (
+            ErrorCode::Unavailable,
+            "The Windows Service Control Manager is unavailable.",
+        ),
+        InventoryIssue::PermissionDenied => (
+            ErrorCode::PermissionDenied,
+            "Permission to read Windows services for this scope was denied.",
+        ),
+        InventoryIssue::TimedOut => (
+            ErrorCode::Timeout,
+            "Reading Windows services took too long.",
+        ),
+        InventoryIssue::ReadFailed => (
+            ErrorCode::Unavailable,
+            "DevOS could not read Windows services.",
+        ),
+        InventoryIssue::MalformedData => (
+            ErrorCode::Unavailable,
+            "Windows returned unreadable service data.",
+        ),
+        InventoryIssue::LimitReached => (
+            ErrorCode::Unavailable,
+            "Windows services exceeded the inventory limit.",
         ),
     };
     IpcError::new(code, message, true)

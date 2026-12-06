@@ -1287,6 +1287,60 @@ test('linux and dotfile IPC wrappers cover all 9 commands, enforce visibility ga
       { cmd: 'restore_config_backup', payload: { backupId: 'b1', expectedRevision: revision } },
     ]);
 
+    const windowsOsInfo: OsInfo = {
+      platform: 'windows',
+      sampledAt: '2026-12-06T09:00:00Z',
+      distribution: { status: 'ready', name: 'Windows 11 Pro', id: 'Professional', versionId: '26H2' },
+      kernelRelease: '10.0.26300.9974',
+      architecture: 'x86_64',
+      windowsEnvironment: { developerMode: 'enabled', longPaths: 'disabled', wslStatus: 'installed' },
+    };
+    const windowsPackages: PackageInventory = {
+      sampledAt: '2026-12-06T09:00:00Z',
+      native: null,
+      flatpakUser: { status: 'unavailable', issue: 'sourceMissing' },
+      flatpakSystem: { status: 'unavailable', issue: 'sourceMissing' },
+      windowsSources: [
+        { source: 'winUser', reading: { status: 'ready', packages: [{ name: 'Visual Studio Code', architecture: null, version: '1.99.0', branch: 'Microsoft Corporation' }] } },
+        { source: 'winSystem64', reading: { status: 'ready', packages: [{ name: 'Git', architecture: 'x86_64', version: '2.49.0', branch: 'The Git Development Community' }] } },
+        { source: 'winSystem32', reading: { status: 'ready', packages: [] } },
+      ],
+    };
+    const windowsUnits: UnitInventory = {
+      sampledAt: '2026-12-06T09:00:00Z',
+      units: [{
+        name: 'Spooler',
+        runtime: { description: 'Print Spooler', loadState: 'own-process', activeState: 'running', subState: 'pid 4120' },
+        unitFileState: 'automatic',
+      }],
+      runtimeIssue: null,
+      unitFilesIssue: null,
+    };
+    mockIPC((cmd, payload) => {
+      if (cmd === 'get_os_info') return windowsOsInfo;
+      if (cmd === 'list_packages') return windowsPackages;
+      if (cmd === 'list_units') {
+        expect(payload).toEqual({ scope: 'system' });
+        return windowsUnits;
+      }
+      if (cmd === 'user_unit_action') {
+        return Promise.reject({
+          code: 'UNAVAILABLE',
+          message: 'Windows SCM services are read-only in DevOS. Manage project processes in Services.',
+          retryable: false,
+        });
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    expect(await getOsInfo()).toEqual(windowsOsInfo);
+    expect(await listPackages()).toEqual(windowsPackages);
+    expect(await listUnits('system')).toEqual(windowsUnits);
+    await expect(userUnitAction({ unitName: 'demo.service', action: 'stop' })).rejects.toEqual({
+      code: 'UNAVAILABLE',
+      message: 'Windows SCM services are read-only in DevOS. Manage project processes in Services.',
+      retryable: false,
+    });
+
     mockIPC((cmd) => {
       if (cmd === 'preview_config_change') {
         return Promise.reject({

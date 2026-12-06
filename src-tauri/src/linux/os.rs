@@ -12,13 +12,22 @@ use super::{InventoryIssue, label, sampled_at};
 
 const MAX_OS_RELEASE_BYTES: u64 = 32 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HostPlatform {
+    Linux,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OsInfo {
+    platform: HostPlatform,
     sampled_at: String,
     distribution: DistributionReading,
     kernel_release: Option<String>,
     architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows_environment: Option<()>,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,10 +71,12 @@ pub(crate) fn read_os_info() -> OsInfo {
         }
     };
     OsInfo {
+        platform: HostPlatform::Linux,
         sampled_at: sampled_at(),
         distribution,
         kernel_release,
         architecture,
+        windows_environment: None,
     }
 }
 

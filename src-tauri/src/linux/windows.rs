@@ -1,57 +1,33 @@
+#[path = "windows/os.rs"]
+mod os;
+#[path = "windows/packages.rs"]
+mod packages;
+#[path = "windows/registry.rs"]
+mod registry;
+#[cfg(test)]
+#[path = "windows/tests.rs"]
+mod tests;
+#[path = "windows/units.rs"]
+mod units;
+
+pub(crate) use os::{OsInfo, read_os_info};
+pub(crate) use packages::{PackageInventory, list_packages};
+pub(crate) use units::{UnitInventory, UnitScope, list_units};
+
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::repositories::services::validation::display_text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum InventoryIssue {
     SourceMissing,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct OsInfo {
-    sampled_at: String,
-    distribution: DistributionReading,
-    kernel_release: Option<String>,
-    architecture: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-enum DistributionReading {
-    Unavailable { issue: InventoryIssue },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PackageInventory {
-    sampled_at: String,
-    native: Option<serde_json::Value>,
-    flatpak_user: PackageReading,
-    flatpak_system: PackageReading,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-enum PackageReading {
-    Unavailable { issue: InventoryIssue },
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum UnitScope {
-    User,
-    System,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct UnitInventory {
-    sampled_at: String,
+    PermissionDenied,
+    TimedOut,
+    ReadFailed,
+    MalformedData,
+    LimitReached,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -82,34 +58,23 @@ pub(crate) fn valid_service_name(name: &str) -> bool {
         })
 }
 
-pub(crate) fn read_os_info() -> OsInfo {
-    OsInfo {
-        sampled_at: sampled_at(),
-        distribution: DistributionReading::Unavailable {
-            issue: InventoryIssue::SourceMissing,
-        },
-        kernel_release: None,
-        architecture: None,
-    }
-}
-
-pub(crate) async fn list_packages() -> PackageInventory {
-    PackageInventory {
-        sampled_at: sampled_at(),
-        native: None,
-        flatpak_user: PackageReading::Unavailable {
-            issue: InventoryIssue::SourceMissing,
-        },
-        flatpak_system: PackageReading::Unavailable {
-            issue: InventoryIssue::SourceMissing,
-        },
-    }
-}
-
 fn sampled_at() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("the current UTC timestamp fits RFC 3339")
+}
+
+fn label(value: &str) -> String {
+    display_text(&value.chars().take(256).collect::<String>())
+}
+
+fn non_empty_label(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized = label(trimmed);
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 pub(crate) mod niri_visibility {

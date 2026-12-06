@@ -1,4 +1,5 @@
 import { Activity, Box, ClipboardList, Folder, Info, LayoutDashboard, Network, Settings } from 'lucide-react';
+import type { HostPlatform } from '../ipc/linux';
 
 export const routes = [
   { to: '/', label: 'Overview', icon: LayoutDashboard },
@@ -19,4 +20,9 @@ export function usesSystemMonitor(path: string) {
 
 export function formatNavShortcutTitle(label: string, index: number) {
   return `${label} (Ctrl+${index + 1})`;
+}
+
+export function resolveRouteLabel(route: { to: AppRoute; label: string }, platform?: HostPlatform): string {
+  if (route.to === '/linux' && platform === 'windows') return 'Windows';
+  return route.label;
 }

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { createPortal } from 'react-dom';
+import type { HostPlatform } from '../ipc/linux';
 import { CommandPalette } from './command-palette';
 import type { WindowAttention } from './window-attention';
 
@@ -11,9 +12,10 @@ const ToolbarContext = createContext<{
   consumeRegistration: () => boolean;
 } | null>(null);
 
-export function ToolbarProvider({ title, path, attention, toggleSidebar, focusRef, children }: {
+export function ToolbarProvider({ title, path, platform, attention, toggleSidebar, focusRef, children }: {
   title: string;
   path: string;
+  platform?: HostPlatform;
   attention: WindowAttention;
   toggleSidebar: () => void;
   focusRef: Ref<HTMLDivElement>;
@@ -60,7 +62,7 @@ export function ToolbarProvider({ title, path, attention, toggleSidebar, focusRe
           <h1 className="toolbar-fallback" tabIndex={-1}>{title}</h1>
         </div>
         <div className="toolbar-actions" ref={setActions} />
-        <CommandPalette refreshAction={refreshAction} requestRegistration={requestRegistration} toggleSidebar={toggleSidebar} />
+        <CommandPalette platform={platform} refreshAction={refreshAction} requestRegistration={requestRegistration} toggleSidebar={toggleSidebar} />
       </header>
       {children}
     </ToolbarContext.Provider>

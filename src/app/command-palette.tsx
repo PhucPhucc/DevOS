@@ -3,12 +3,14 @@ import { useRouter } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { Folder, FolderPlus, PanelLeft, RefreshCw, Search, X, type LucideIcon } from 'lucide-react';
 import { displayPath, workspaceProjects } from '../features/workspace/workspace-data';
+import { linuxOsQueryKey, type HostPlatform, type OsInfo } from '../ipc/linux';
 import type { Project } from '../ipc/workspace';
-import { routes } from './navigation';
+import { resolveRouteLabel, routes } from './navigation';
 
 type Command = { id: string; label: string; detail?: string; shortcut?: string; icon: LucideIcon; run: () => void };
 
-export function CommandPalette({ refreshAction, requestRegistration, toggleSidebar }: {
+export function CommandPalette({ platform, refreshAction, requestRegistration, toggleSidebar }: {
+  platform?: HostPlatform;
   refreshAction: () => HTMLButtonElement | null | undefined;
   requestRegistration: () => void;
   toggleSidebar: () => void;
@@ -38,9 +40,11 @@ export function CommandPalette({ refreshAction, requestRegistration, toggleSideb
     input.current?.focus();
   }, [client, refreshAction]);
 
+  const hostPlatform = platform ?? client.getQueryData<OsInfo>(linuxOsQueryKey)?.platform;
   const groups: { label: string; commands: Command[] }[] = [
-    { label: 'Navigation', commands: routes.map(({ to, label, icon }, position) => ({
-      id: to, label, icon, shortcut: 'Ctrl+' + (position + 1), run: () => { void router.navigate({ to }); },
+    { label: 'Navigation', commands: routes.map((route, position) => ({
+      id: route.to, label: resolveRouteLabel(route, hostPlatform), icon: route.icon, shortcut: 'Ctrl+' + (position + 1),
+      run: () => { void router.navigate({ to: route.to }); },
     })) },
     { label: 'Quick Actions', commands: [
       { id: 'register', label: 'Register project…', icon: FolderPlus, run: () => {

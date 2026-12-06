@@ -1,6 +1,6 @@
 # Linux Control Center
 
-Status: Phase 5 checkpoints 5a–5e implemented in `v0.4.0`.
+Status: Phase 5 checkpoints 5a–5e implemented in `v0.4.0`; Phase 14 extends `/linux` (`Ctrl+6`) into a cross-platform Host OS Control Center preserving 100% of Linux behavior while adapting to **Windows** (`Ctrl+6`) on Windows 11.
 
 ## Scope
 Checkpoint 5a provides read-only OS identity and installed package inventory. RPM packages and Flatpak apps and runtimes are read from the local host. Flatpak covers the current user's installation and the default system installation.
@@ -110,6 +110,13 @@ Phase 5 requires read-only system scope, unprivileged operations, valid backup b
 
 - The `v0.4.0` post-review hardening pass passed Cargo formatting, Clippy, 217 Rust tests with 5 ignored (verified under `umask` `0000`, `0002`, and `0022`), Bun lint, typecheck, 101 Bun tests (3,151 assertions), and the frontend build (the prior `v0.4.0` gate also passed 215 Rust tests with 5 ignored, 98 Bun tests, and the standalone Tauri release build). Tests covered byte-identical restore, a verified safety backup, preserving existing permissions, recreating a missing file without overwriting an intervening creation, checksum mismatch, origin binding, inode drift, unchanged-file handling, `0700` directory creation under permissive/restrictive `umask`s, `v7 -> v8` migration & `config_backups` `CHECK` constraints, and `exit 0` package warnings past `16 KiB` stderr. IPC and frontend tests verified strict backup IDs and revisions, the scoped 40-command allowlist, client visibility gates across Linux/dotfile wrappers, and `Ctrl+1…7` shortcut copy.
 - The standalone `v0.4.0` binary passed the offline Fedora 44/Niri Wayland smoke with a fresh temporary XDG profile. The GTK test exercised the exact path, Cancel, and changes during confirmation. The restore rejected an altered archive, a symlink and a denied destination directory. It preserved the existing `0640` mode on overwrite and recreated a missing file with `0600`. Independent reads verified restored bytes and safety backup bytes. Restart preserved history and the unchanged-file preview. The comparison fit at 1280×800, 900×600 and 640×460 with the smallest window using a test-only minimum override.
+
+## Cross-platform Windows host mode (Phase 14)
+On Windows (`OsInfo.platform === 'windows'`), the `/linux` route keeps its URL and `Ctrl+6` shortcut while Sidebar, Command Palette (`Ctrl+K`), and Toolbar display **Windows** (`Windows (Ctrl+6)`):
+- **Overview** renders `Edition` (normalizing Windows 10 product prefixes to Windows 11 when `dwBuildNumber >= 22000`), `Edition ID`, `Feature update`, `OS build` (`<major>.<minor>.<build>.<ubr>`), `Architecture`, and **Developer environment** (`Developer Mode`, `Win32 long paths`, and `WSL`).
+- **Packages** switches to three independent read-only Registry `Uninstall` sources (`Current user`, `System (x64)`, `System (x86)` via `PackageInventory.windowsSources`, `RRF_NOEXPAND`, skipping `SystemComponent == 1` and blank names, capped at `30,000` rows), suppresses the Linux native-source banner, and labels the `Branch` column **Publisher**.
+- **Services** replaces the `Units` tab label with read-only Windows SCM enumeration (`User` = `SERVICE_USER_SERVICE`, `System` = `SERVICE_WIN32` excluding per-user instances) paired with `HKLM\SYSTEM\CurrentControlSet\Services` startup configuration (falling back from `<base>_<hex_luid>` to `<base>`), displaying `Service`, `Hosting`, `State`, `Process`, and `Startup` columns without start/stop/restart buttons (`user_unit_action` returns `UNAVAILABLE`).
+- **Dotfiles** is hidden by default when `config_backups` is empty; if a portable SQLite database carries saved Linux backup metadata, a read-only **Dotfile backups** tab displays `BackupHistory` without `Preview restore` or write actions.
 
 ## Out of scope
 Package upgrades, system service writes. Do not implement later-phase behavior without approval.
