@@ -1,11 +1,17 @@
 # Changelog
+
+## 0.6.1 Linux preview
+
+- Restored Linux workspace builds and strict Clippy checks after the Windows parity refactors, including the optional Intel GPU helper build.
+- Bun lint, type checking, 156 frontend tests, and the production bundle passed. Rust formatting and strict workspace Clippy passed. The workspace tests reported 297 passed and 7 ignored.
+- The x86_64 application packages passed installation, dynamic-link checks, and removal in rootless containers on Fedora 44, Ubuntu 24.04 and 26.04, Debian 13, and Arch Linux. The executable extracted from the RPM opened and closed twice as a regular user in nested Niri 26.04 on Fedora 44 with isolated XDG data and no network route. Both launches verified all nine SQLite migrations and private storage modes.
+
 ## Unreleased
 ### Changed
 - Enforce `LF` text line endings via `.gitattributes` for cross-platform SQLx migration checksum and script parity ahead of Windows checkouts, ignore local `.agents/` and `skills-lock.json` skill files in `.gitignore`, and sync `ServiceSupervisor` profile-lock drop wording in [Process management](PROCESS_MANAGEMENT.md).
 - Redesign the five System tabs with a persistent tab strip, compact Overview charts and traffic history, and aligned GPU readings with per-engine utilization bars. [System Monitor](modules/04-system.md#ux)
 
 ### Fixed
-- Restore Linux workspace compilation, strict `cargo clippy --workspace --all-targets -- -D warnings` cleanliness, and unit test gates following the Phases 8–14 Windows parity refactors: widen `GROUP`, `tool`, and `invalid` in `mod linux_package` to `pub(super)` in `src-tauri/crates/intel-gpu-perf/src/package.rs` and import `super::linux_package::{GROUP, invalid, tool}` in `src-tauri/crates/intel-gpu-perf/src/package_group.rs` so `intel-gpu-package` builds and formats cleanly; widen `ObserverLease.state` and `ObserverLeaseState` to `pub(super)` in `src-tauri/src/services/lease.rs` for Linux `services::health::tests`; drop unused `http_framing` re-exports in `src-tauri/src/containers/unix_http.rs`; separate `#[cfg(not(windows))]` and `#[cfg(windows)]` tail expressions in `webview::is_window_effectively_visible` (`src-tauri/src/webview.rs`); and gate Windows-only `ProfileRunner` test helpers in `src-tauri/src/commands/profiles/runner.rs` under `#[cfg(all(test, windows))]` (`297` passed Rust workspace tests + `7` ignored, `intel-gpu-perf` release `--bins`, and `156/156` Bun tests / `28,715` assertions).
 - Add the optional Intel GPU helper prototype. Verify engine load and GPU power on Fedora at the existing kernel security setting and preserve permission reasons on systems without the helper. Setup and companion packaging have separate verification gates.
 - Show all GPUs together in System, using the same summary layout and each device's own readings and history.
 - System Monitoring S3.1 distinguishes Intel shared memory, unavailable GPU temperature sensors, and denied engine or power counters. Intel readings use kernel device counters when exposed to the current account.
