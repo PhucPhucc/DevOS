@@ -1,6 +1,6 @@
 use std::io;
 
-use super::{GROUP, invalid, tool};
+use super::linux_package::{GROUP, invalid, tool};
 
 const GETENT: &str = "/usr/bin/getent";
 const GROUPADD: &str = "/usr/sbin/groupadd";

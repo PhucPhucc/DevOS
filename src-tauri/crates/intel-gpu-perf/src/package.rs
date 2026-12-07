@@ -26,7 +26,7 @@ mod linux_package {
 
     use serde::{Deserialize, Serialize};
 
-    const GROUP: &str = "devos-gpu";
+    pub(super) const GROUP: &str = "devos-gpu";
     const PAYLOAD: &str = "/usr/lib/devos-intel-gpu/intel-gpu-probe";
     const INSTALL_DIR: &str = "/usr/lib/devos";
     const INSTALL_PATH: &str = "/usr/lib/devos/intel-gpu-probe";
@@ -420,7 +420,7 @@ mod linux_package {
         header[..7] == *b"\x7fELF\x02\x01\x01" && matches!(header[16..20], [2 | 3, 0, 62, 0])
     }
 
-    fn tool(path: &str) -> Command {
+    pub(super) fn tool(path: &str) -> Command {
         let mut command = Command::new(path);
         command
             .env_clear()
@@ -437,7 +437,7 @@ mod linux_package {
         }
     }
 
-    fn invalid(message: &str) -> io::Error {
+    pub(super) fn invalid(message: &str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 

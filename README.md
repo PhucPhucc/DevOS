@@ -61,9 +61,9 @@ Use an x86_64 build environment with the target distro's Tauri prerequisites. Bu
 Verify an archive against its supplied SHA-256 before installing it. Run one of the following on the matching distro, then open **DevOS** from the desktop menu as your regular user.
 
 ```sh
-sudo apt install ./DevOS_0.6.0_amd64.deb
-sudo dnf install ./DevOS-0.6.0-1.x86_64.rpm
-sudo pacman -U ./devos-0.6.0-1-x86_64.pkg.tar.zst
+sudo apt install ./DevOS_0.6.1_amd64.deb
+sudo dnf install ./DevOS-0.6.1-1.x86_64.rpm
+sudo pacman -U ./devos-0.6.1-1-x86_64.pkg.tar.zst
 ```
 
 Remove the application with `sudo apt remove dev-os`, `sudo dnf remove dev-os`, or `sudo pacman -R devos`, respectively. DevOS keeps user data under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.phucphucc.devos/`. See the [Phase 7 verification notes](docs/modules/08-integrations.md#verification) for tested distro and desktop combinations.
@@ -79,9 +79,9 @@ bun install --frozen-lockfile
 bun run package:windows
 ```
 
-The script writes `src-tauri/target/release/bundle/nsis/DevOS_0.6.0_x64-setup.exe` (`currentUser` install mode) and prints its SHA-256 checksum. Run the installer as a standard user; DevOS installs under `%LOCALAPPDATA%\DevOS\` and stores private SQLite data under `%LOCALAPPDATA%\io.github.phucphucc.devos\storage\` with a Protected Owner-Only NTFS DACL. Uninstalling removes the application binary while leaving user data intact. See [Native Windows Preview](docs/modules/09-windows.md#verification).
+The script writes `src-tauri/target/release/bundle/nsis/DevOS_0.6.1_x64-setup.exe` (`currentUser` install mode) and prints its SHA-256 checksum. Run the installer as a standard user; DevOS installs under `%LOCALAPPDATA%\DevOS\` and stores private SQLite data under `%LOCALAPPDATA%\io.github.phucphucc.devos\storage\` with a Protected Owner-Only NTFS DACL. Uninstalling removes the application binary while leaving user data intact. See [Native Windows Preview](docs/modules/09-windows.md#verification).
 
 ## Documentation
 Start with [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Database](docs/DATABASE.md), [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md). Module specifications live in `docs/modules/`.
 
-DevOS is a standalone, isolated application. License and distribution policy are undecided.
+DevOS is closed-source. Preview binaries are shared with invited testers through a separate private GitHub repository.

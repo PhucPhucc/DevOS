@@ -92,16 +92,15 @@ fn real_hwnd<R: Runtime>(window: &tauri::Window<R>) -> Option<windows::Win32::Fo
 }
 
 pub(crate) fn is_window_effectively_visible<R: Runtime>(window: &tauri::Window<R>) -> bool {
-    if !matches!(window.is_visible(), Ok(true)) {
-        return false;
+    #[cfg(not(windows))]
+    {
+        matches!(window.is_visible(), Ok(true))
     }
     #[cfg(windows)]
     {
-        if let Some(hwnd) = real_hwnd(window) {
-            return !is_hwnd_cloaked_or_iconic(hwnd);
-        }
+        matches!(window.is_visible(), Ok(true))
+            && real_hwnd(window).is_none_or(|hwnd| !is_hwnd_cloaked_or_iconic(hwnd))
     }
-    true
 }
 
 #[cfg(windows)]

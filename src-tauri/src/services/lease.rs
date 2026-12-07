@@ -11,11 +11,11 @@ use tokio::sync::{Notify, watch};
 pub const OBSERVER_LEASE_DURATION: Duration = Duration::from_secs(8);
 
 pub struct ObserverLease {
-    state: StdMutex<ObserverLeaseState>,
+    pub(super) state: StdMutex<ObserverLeaseState>,
     notify: Notify,
 }
 
-struct ObserverLeaseState {
+pub(super) struct ObserverLeaseState {
     last_observed_at: Option<tokio::time::Instant>,
     lease_duration: Duration,
 }

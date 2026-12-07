@@ -8,13 +8,9 @@ use rustix::fs::{AtFlags, CWD, FileType, statat};
 use rustix::io::Errno;
 use tokio::net::UnixStream;
 
-pub use super::http_framing::{
-    HttpBodyReader, MAX_ACTION_ERROR_BYTES, MAX_LIST_BODY_BYTES, MAX_VERSION_OR_DETAIL_BYTES,
-    ProbeError, SocketScope, action_deadline, default_deadline,
-};
 use super::http_framing::{
-    ParsedHeaders, read_response_body, remaining_until, send_request_and_read_headers,
-    validate_request_path,
+    HttpBodyReader, ParsedHeaders, ProbeError, SocketScope, read_response_body, remaining_until,
+    send_request_and_read_headers, validate_request_path,
 };
 
 pub const SYSTEM_DOCKER_SOCKET: &str = "/run/docker.sock";

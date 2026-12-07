@@ -385,7 +385,7 @@ pub(super) fn now() -> String {
         .expect("UTC timestamp")
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl ProfileRunner {
     pub(crate) fn begin_test_run(self: &Arc<Self>, profile: Profile, targets: Vec<String>) -> Id {
         let profile_id = Id(Uuid::parse_str(&profile.summary.id).expect("uuid"));
