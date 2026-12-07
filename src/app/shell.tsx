@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useRouter, useRouterState } from '@tanstack/react-router';
-import { PanelLeftClose, PanelLeftOpen, Terminal } from 'lucide-react';
+import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import appIcon from '../../src-tauri/icons/icon.png?no-inline';
 import { ContainerProvider } from '../features/containers/container-provider';
 import { ListenerProvider } from '../features/services/listener-provider';
 import { SettingsProvider, useSettingsStorage } from '../features/settings/settings-storage';
@@ -96,7 +97,7 @@ function ShellLayout() {
       <div className="workbench-body" data-collapsed={collapsed || undefined}>
         <aside className="sidebar">
           <div className="brand">
-            <span className="brand-mark"><Terminal size={16} aria-hidden="true" /></span>
+            <img className="brand-mark" src={appIcon} alt="" width={26} height={26} />
             <span className="brand-name">DevOS</span>
             <button type="button" className="button icon-button sidebar-toggle" title={toggleLabel}
               aria-label={toggleLabel} aria-expanded={!collapsed} aria-controls="primary-nav"

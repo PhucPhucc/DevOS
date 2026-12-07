@@ -1,4 +1,5 @@
-# DevOS
+<h1><img src="docs/assets/branding/devos-logo.png" alt="DevOS" width="420"></h1>
+
 Your development environment, under control.
 
 DevOS is a local-first Linux desktop application for developer workspaces and local system operations. The roadmap covers project discovery, Git status, localhost services, system monitoring, containers, Linux controls, and automation profiles.

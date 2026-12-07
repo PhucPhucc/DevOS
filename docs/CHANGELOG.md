@@ -2,6 +2,7 @@
 
 ## 0.6.1 Linux preview
 
+- Added the DevOS wordmark to the README and shipped the new icon in the app sidebar and Linux launchers.
 - Restored Linux workspace builds and strict Clippy checks after the Windows parity refactors, including the optional Intel GPU helper build.
 - Bun lint, type checking, 156 frontend tests, and the production bundle passed. Rust formatting and strict workspace Clippy passed. The workspace tests reported 297 passed and 7 ignored.
 - The x86_64 application packages passed installation, dynamic-link checks, and removal in rootless containers on Fedora 44, Ubuntu 24.04 and 26.04, Debian 13, and Arch Linux. The executable extracted from the RPM opened and closed twice as a regular user in nested Niri 26.04 on Fedora 44 with isolated XDG data and no network route. Both launches verified all nine SQLite migrations and private storage modes.
