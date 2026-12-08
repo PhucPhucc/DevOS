@@ -106,7 +106,21 @@ test('the development HTTP response sends its own CSP and production excludes de
   expect(windowsProductionCsp).toContain('connect-src ipc: http://ipc.localhost;');
   expect(windowsProductionCsp).toContain("frame-src 'none'");
   expect(windowsConfig.bundle.icon).toContain('icons/icon.ico');
+  expect(windowsConfig.bundle.windows.webviewInstallMode).toEqual({
+    type: 'embedBootstrapper',
+    silent: true,
+  });
   expect(windowsConfig.bundle.windows.nsis.installMode).toBe('currentUser');
+  expect(windowsConfig.bundle.windows.nsis.installerIcon).toBe('icons/icon.ico');
+  expect(windowsConfig.bundle.windows.nsis.uninstallerIcon).toBe('icons/icon.ico');
+});
+
+test('embedded Windows application manifest omits XML declaration so tauri-winres spacing cannot break WinSxS', async () => {
+  const buildRs = await Bun.file(new URL('../src-tauri/build.rs', import.meta.url)).text();
+  expect(buildRs).toContain('<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">');
+  expect(buildRs).toContain('Microsoft.Windows.Common-Controls');
+  expect(buildRs).toContain('level="asInvoker" uiAccess="false"');
+  expect(buildRs).not.toContain('<?xml');
 });
 
 test('desktop stylesheet enforces the type scale hierarchy and 11px minimum text floor', async () => {

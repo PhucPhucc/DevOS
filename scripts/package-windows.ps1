@@ -125,6 +125,37 @@ if (-not $installer) {
     exit 1
 }
 
+$exePath = Join-Path $env:CARGO_TARGET_DIR 'release\devos.exe'
+if (-not (Test-Path -LiteralPath $exePath)) {
+    [Console]::Error.WriteLine("Windows release binary was not found at $exePath.")
+    exit 1
+}
+
+$latin1 = [System.Text.Encoding]::GetEncoding(28591)
+$exeText = $latin1.GetString([System.IO.File]::ReadAllBytes($exePath))
+if ($exeText.IndexOf('connect-src ipc: http://ipc.localhost;', [System.StringComparison]::Ordinal) -lt 0) {
+    [Console]::Error.WriteLine('Embedded Windows production CSP was not found in release\devos.exe.')
+    exit 1
+}
+if ($exeText.IndexOf(' <?xml', [System.StringComparison]::Ordinal) -ge 0) {
+    [Console]::Error.WriteLine('Invalid leading-space XML declaration found in release\devos.exe RT_MANIFEST.')
+    exit 1
+}
+if ($exeText.IndexOf('127.0.0.1:1420', [System.StringComparison]::Ordinal) -ge 0) {
+    [Console]::Error.WriteLine('Development devUrl reference leaked into release\devos.exe.')
+    exit 1
+}
+
+$nsiPath = Join-Path $env:CARGO_TARGET_DIR 'release\nsis\x64\installer.nsi'
+if (Test-Path -LiteralPath $nsiPath) {
+    $nsiText = [System.IO.File]::ReadAllText($nsiPath)
+    if ($nsiText.IndexOf('!define INSTALLWEBVIEW2MODE "embedBootstrapper"', [System.StringComparison]::Ordinal) -lt 0 -or
+        $nsiText.IndexOf('!define INSTALLWEBVIEW2MODE "downloadBootstrapper"', [System.StringComparison]::Ordinal) -ge 0) {
+        [Console]::Error.WriteLine("Expected embedBootstrapper WebView2 mode in $nsiPath.")
+        exit 1
+    }
+}
+
 $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Output ("Installer: " + $installer.FullName)
 Write-Output ("Size: " + $installer.Length + " bytes")
