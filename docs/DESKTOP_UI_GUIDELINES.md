@@ -55,7 +55,8 @@ Keep shortcuts scoped to the focused DevOS window. Preserve normal text editing 
 
 ### Master-detail and inspector
 
-- Keep the list or table as the primary surface. Open `InspectorPane` for a selected row when it has details or actions that need more space.
+- Keep the list or table as the primary surface and keep `InspectorPane` closed by default until the user selects a row or triggers a creation flow. Open `InspectorPane` for a selected row when it has details or actions that need more space.
+- Use `ViewTabs` for multi-surface views (`Services`, `Containers`, `Linux`/`Windows`) and keep `FilterBar` focused on search, match counts, and compact trailing status controls without duplicating persistent sampling/timestamp strips in healthy state.
 - Use independent pane scrolling through `SplitPane`. Keep the row selection and list scroll position while the inspector is open and when focus returns.
 - Give the inspector an accessible name and a close action. Keep the master list reachable by keyboard at every supported size.
 - Keep the view title in the contextual top bar and place its shared actions in `ToolbarSlot`. Put row-specific actions inline on the row or in the inspector.

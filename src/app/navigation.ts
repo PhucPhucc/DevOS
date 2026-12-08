@@ -2,14 +2,14 @@ import { Activity, Box, ClipboardList, Folder, Info, LayoutDashboard, Network, S
 import type { HostPlatform } from '../ipc/linux';
 
 export const routes = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard },
-  { to: '/workspace', label: 'Workspace', icon: Folder },
-  { to: '/services', label: 'Services', icon: Network },
-  { to: '/system', label: 'System', icon: Activity },
-  { to: '/containers', label: 'Containers', icon: Box },
-  { to: '/linux', label: 'Linux', icon: Info },
-  { to: '/profiles', label: 'Profiles', icon: ClipboardList },
-  { to: '/settings', label: 'Settings', icon: Settings },
+  { to: '/', label: 'Overview', icon: LayoutDashboard, section: 'Workbench' },
+  { to: '/workspace', label: 'Workspace', icon: Folder, section: 'Workbench' },
+  { to: '/services', label: 'Services', icon: Network, section: 'Workbench' },
+  { to: '/system', label: 'System', icon: Activity, section: 'Host & Runtime' },
+  { to: '/containers', label: 'Containers', icon: Box, section: 'Host & Runtime' },
+  { to: '/linux', label: 'Linux', icon: Info, section: 'Host & Runtime' },
+  { to: '/profiles', label: 'Profiles', icon: ClipboardList, section: 'Automation' },
+  { to: '/settings', label: 'Settings', icon: Settings, section: undefined },
 ] as const;
 
 export type AppRoute = (typeof routes)[number]['to'];

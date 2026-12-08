@@ -188,6 +188,7 @@ test('verified project and process labels survive endpoint refreshes, pause, and
   function expectAttribution(status: 'Resolved' | 'Last verified') {
     const markup = renderToStaticMarkup(<ServicesScreen projects={new Map([['p1', 'Verified project']])}
       endpoints={client.getQueryData(listenerKey) ?? emptyFeed} owners={client.getQueryData(processKey) ?? emptyFeed}
+      initialMode={{ kind: 'socket', socketId: socket.id }}
       refresh={monitor.refreshPorts} />);
     expect(markup).toContain('<span>Verified project</span>');
     expect(markup).toContain('<td data-column="process">verified-dev-server</td>');
@@ -247,10 +248,21 @@ test('projects lead the list and exact-port search exposes collapsed matches wit
       { id: 'udp4:42:0.0.0.0:5353', pid: 992, processName: 'old-port-process', issue: null, projectId: 'p1', projectMatchReason: null },
     ],
   });
-  const render = (search = '') => renderToStaticMarkup(<ServicesScreen
+  const render = (search = '', initialMode?: { kind: 'socket'; socketId: string }) => renderToStaticMarkup(<ServicesScreen
     endpoints={endpoints} owners={owners} projects={new Map([['p1', 'My workspace']])}
-    search={search} refresh={async () => {}} />);
-  const markup = render();
+    search={search} initialMode={initialMode} refresh={async () => {}} />);
+  const defaultMarkup = render();
+  expect(defaultMarkup).not.toContain('<aside class="inspector-pane"');
+  expect(defaultMarkup).not.toContain('class="services-sampling"');
+  expect(defaultMarkup).not.toContain('<section class="services-listeners"');
+  expect(defaultMarkup).toContain('<th scope="col" data-column="port">Port</th>');
+  expect(defaultMarkup).toContain('<th scope="col" data-column="process">Process</th>');
+  expect(defaultMarkup).toContain('<th scope="col" data-column="scope">Project / Scope</th>');
+  expect(defaultMarkup).toContain('<th scope="col" data-column="exposure">Exposure</th>');
+  expect(defaultMarkup).not.toContain('<th scope="col" data-column="protocol">');
+  expect(defaultMarkup).not.toContain('<th scope="col" data-column="reach">');
+
+  const markup = render('', { kind: 'socket', socketId: socket.id });
   expect(markup).toContain('3 listening sockets');
   expect(markup).toContain('Project dev servers');
   expect(markup).toContain('My workspace');
@@ -260,9 +272,7 @@ test('projects lead the list and exact-port search exposes collapsed matches wit
   expect(markup).toContain('Socket UID unavailable');
   expect(markup).toContain('Technical details');
   expect(markup).toContain('Socket inode');
-  expect(markup).toContain('<th scope="col" data-column="reach">Reachability</th>');
-  expect(markup).toMatch(/<section class="services-listeners" aria-labelledby="([^"]+)"><h2 id="\1">Listening ports<\/h2>/);
-  expect(markup).toContain('aria-current="true"><span class="tabular">Port 8443');
+  expect(markup).toContain('aria-current="true"><span class="socket-port-cell"><span class="tabular">Port 8443');
   expect(markup.match(/<aside class="inspector-pane"/g)).toHaveLength(1);
   expect(markup).not.toContain('service-port-details');
   expect(markup).not.toContain('old-port-process');
@@ -270,11 +280,15 @@ test('projects lead the list and exact-port search exposes collapsed matches wit
   expect(markup).toContain('docker-proxy');
   expect(markup).toContain('Flatpak');
 
-  const matching = render('3000');
+  const matchingClosed = render('3000');
+  expect(matchingClosed).not.toContain('<aside class="inspector-pane"');
+  expect(matchingClosed).toContain('Port 3000');
+
+  const matching = render('3000', { kind: 'socket', socketId: outside.id });
   expect(matching).toContain('<details class="services-group" open="">');
   expect(matching).toContain('1 matching socket');
   expect(matching).toContain('Port 3000');
-  expect(matching).toContain('aria-current="true"><span class="tabular">Port 3000');
+  expect(matching).toContain('aria-current="true"><span class="socket-port-cell"><span class="tabular">Port 3000');
   expect(matching).not.toContain('Port 8443');
   expect(render('300')).toContain('No listening sockets on that port');
 });
@@ -391,15 +405,32 @@ test('owned services render loading, error, empty, approved, drift, and unavaila
       services={{ data: [] }} />,
   )).toContain('No service definitions yet');
 
-  const approvedMarkup = renderToStaticMarkup(
+  const approvedMasterMarkup = renderToStaticMarkup(
     <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
       services={{ data: [baseService] }} />,
+  );
+  expect(approvedMasterMarkup).toContain('class="view-tabs"');
+  expect(approvedMasterMarkup).toContain('Owned services');
+  expect(approvedMasterMarkup).toContain('Listening ports');
+  expect(approvedMasterMarkup).not.toContain('<aside class="inspector-pane"');
+  expect(approvedMasterMarkup).not.toContain('class="services-sampling"');
+  expect(approvedMasterMarkup).not.toContain('data-column="cwd"');
+  expect(approvedMasterMarkup).not.toContain('data-column="approval"');
+  expect(approvedMasterMarkup).not.toContain('>Approved<');
+  expect(approvedMasterMarkup).toContain('Stopped');
+  expect(approvedMasterMarkup).toContain('aria-label="Start Frontend"');
+
+  const approvedMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [baseService] }} initialMode={{ kind: 'service', serviceId: 's1' }} />,
   );
   expect(approvedMarkup).toContain('Owned services');
   expect(approvedMarkup).toContain('Approved');
   expect(approvedMarkup).toContain('Stopped');
   expect(approvedMarkup).toContain('aria-label="Start Frontend"');
   expect(approvedMarkup).toContain('/usr/bin/bun');
+  expect(approvedMarkup).toContain('<details class="service-env-section inspector-disclosure" aria-label="Passed environment variable names">');
+  expect(approvedMarkup).not.toContain('<details class="service-env-section inspector-disclosure" aria-label="Passed environment variable names" open=""');
   expect(approvedMarkup).toContain('HOME, PATH');
   expect(approvedMarkup).toContain('2 passed · 3 filtered');
   expect(approvedMarkup).not.toContain('Running');
@@ -409,9 +440,14 @@ test('owned services render loading, error, empty, approved, drift, and unavaila
     approvalStatus: 'scriptChanged',
     scriptDrift: { approvedScript: 'vite --port 5173', currentScript: 'vite --port 4000', previewIdentical: false },
   };
-  const driftMarkup = renderToStaticMarkup(
+  const driftMasterMarkup = renderToStaticMarkup(
     <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
       services={{ data: [driftService] }} />,
+  );
+  expect(driftMasterMarkup).toContain('Script changed');
+  const driftMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [driftService] }} initialMode={{ kind: 'service', serviceId: 's1' }} />,
   );
   expect(driftMarkup).toContain('Script changed');
   expect(driftMarkup).toContain('vite --port 5173');
@@ -426,7 +462,7 @@ test('owned services render loading, error, empty, approved, drift, and unavaila
   };
   const identicalMarkup = renderToStaticMarkup(
     <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
-      services={{ data: [identicalPreviewDrift] }} />,
+      services={{ data: [identicalPreviewDrift] }} initialMode={{ kind: 'service', serviceId: 's1' }} />,
   );
   expect(identicalMarkup).toContain('1,024-character preview matches');
 
@@ -436,9 +472,15 @@ test('owned services render loading, error, empty, approved, drift, and unavaila
     verifiedCwd: '/tmp/web-app/apps/sub',
     approvalStatus: 'needsReview',
   };
-  const mismatchMarkup = renderToStaticMarkup(
+  const mismatchMasterMarkup = renderToStaticMarkup(
     <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
       services={{ data: [mismatchService] }} />,
+  );
+  expect(mismatchMasterMarkup).toContain('Needs review');
+  expect(mismatchMasterMarkup).toContain('apps/sub');
+  const mismatchMarkup = renderToStaticMarkup(
+    <ServicesScreen endpoints={endpoints} owners={emptyFeed} refresh={async () => {}}
+      services={{ data: [mismatchService] }} initialMode={{ kind: 'service', serviceId: 's1' }} />,
   );
   expect(mismatchMarkup).toContain('Needs review');
   expect(mismatchMarkup).toContain('Edit to resolve');
@@ -557,6 +599,7 @@ test('legacy project reverification prompts one-time Needs review re-approval an
       owners={emptyFeed}
       refresh={async () => {}}
       services={{ data: [legacyNeedsReview] }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(needsReviewMarkup).toContain('Needs review');
@@ -576,6 +619,7 @@ test('legacy project reverification prompts one-time Needs review re-approval an
       owners={emptyFeed}
       refresh={async () => {}}
       services={{ data: [unavailableService] }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(unavailableMarkup).toContain('Project unavailable');
@@ -633,6 +677,18 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
   expect(formatForceStopFeedback({ outcome: 'forced', run: { ...baseRun, state: 'stopping', outcomeReason: 'sigkill_sent_cleanup_pending' } })).toContain('waiting for process group cleanup');
   expect(formatForceStopFeedback({ outcome: 'forced', run: { ...baseRun, state: 'unknown', outcomeReason: 'exit_status_unavailable' } })).toContain('final exit status could not be verified');
 
+  const runningClosedMarkup = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+    />,
+  );
+  expect(runningClosedMarkup).toContain('1 active');
+  expect(runningClosedMarkup).not.toContain('<aside class="inspector-pane"');
+
   const runningMarkup = renderToStaticMarkup(
     <ServicesScreen
       endpoints={endpoints}
@@ -640,6 +696,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [baseRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(runningMarkup).toContain('Running');
@@ -666,6 +723,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [newerHistory, baseRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(prioritizedMarkup).toContain('Running');
@@ -684,6 +742,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [stoppingUncertainBeforeTimeout] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(uncertainEarlyMarkup).toContain('Process group liveness uncertain');
@@ -703,6 +762,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [stoppingTimeoutRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(forceStopMarkup).toContain('Stopping…');
@@ -727,6 +787,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [retryStopRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(retryStopMarkup).toContain('aria-label="Retry Stop Frontend"');
@@ -743,6 +804,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       owners={emptyFeed}
       refresh={async () => {}}
       services={{ data: [baseService] }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
       runs={{
         data: {
           supervisorAvailable: true,
@@ -775,6 +837,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [reconcilingRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(reconcilingMarkup).toContain('Reconciling exited service');
@@ -790,6 +853,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       owners={emptyFeed}
       refresh={async () => {}}
       services={{ data: [baseService] }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
       runs={{
         data: {
           supervisorAvailable: true,
@@ -826,6 +890,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       owners={emptyFeed}
       refresh={async () => {}}
       services={{ data: [baseService] }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
       runs={{
         data: {
           supervisorAvailable: false,
@@ -848,6 +913,7 @@ test('service lifecycle renders Start, Stop, Force stop, badges, timeout & escap
       owners={emptyFeed}
       refresh={async () => {}}
       services={{ data: [baseService] }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
       runs={{
         data: {
           supervisorAvailable: true,
@@ -1533,6 +1599,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
       refresh={async () => {}}
       services={{ data: [unconfiguredService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [runningUnconfigured] } }}
+      initialMode={{ kind: 'service', serviceId: unconfiguredService.id }}
     />,
   );
   expect(unconfiguredMarkup).toContain('Running');
@@ -1573,6 +1640,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
         refresh={async () => {}}
         services={{ data: [baseService] }}
         runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [nonProbingRun] } }}
+        initialMode={{ kind: 'service', serviceId: 's1' }}
       />,
     );
     expect(inactiveMarkup).toContain('<dt>Health check</dt><dd class="muted">Inactive (probed while service is running)</dd>');
@@ -1602,6 +1670,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [checkingRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(checkingMarkup).toContain('service-state-cell');
@@ -1632,6 +1701,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [healthyRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(healthyDetailsMarkup).toContain('data-tone="success"');
@@ -1682,6 +1752,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [bootingRefusedRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(bootingMarkup).toContain('>Unreachable<');
@@ -1722,6 +1793,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
       refresh={async () => {}}
       services={{ data: [bidiHealthService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [degradedHttpRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(degradedMarkup).toContain('>Unhealthy<');
@@ -1754,6 +1826,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
       refresh={async () => {}}
       services={{ data: [baseService] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [redirectRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(redirectMarkup).toContain('>Redirect blocked<');
@@ -1790,6 +1863,7 @@ test('Checkpoint 3d loopback health checks render truthful states across table, 
         refresh={async () => {}}
         services={{ data: [baseService] }}
         runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [failureRun] } }}
+        initialMode={{ kind: 'service', serviceId: 's1' }}
       />,
     );
     expect(failureMarkup).toContain(expectedTitle);
@@ -2295,6 +2369,7 @@ test('Windows CTRL_C, JOB_TERMINATE, and .exe runner signals render accurately w
       refresh={async () => {}}
       services={{ data: [service] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [winCtrlCRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(ctrlCMarkup).toContain('Stopped (CTRL_C)');
@@ -2307,6 +2382,7 @@ test('Windows CTRL_C, JOB_TERMINATE, and .exe runner signals render accurately w
       refresh={async () => {}}
       services={{ data: [service] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [winJobTerminateRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(jobTermMarkup).toContain('Force-stopped via Job Object termination.');
@@ -2318,7 +2394,52 @@ test('Windows CTRL_C, JOB_TERMINATE, and .exe runner signals render accurately w
       refresh={async () => {}}
       services={{ data: [service] }}
       runs={{ data: { supervisorAvailable: true, supervisorIssue: null, runs: [winCleanupRun] } }}
+      initialMode={{ kind: 'service', serviceId: 's1' }}
     />,
   );
   expect(cleanupMarkup).toContain('Job Object termination was sent to the process group.');
+});
+
+test('ServicesScreen surface tabs switch cleanly and leave inspector closed by default', () => {
+  const endpoints = ready(inventory([socket]));
+  const ownedDefault = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+    />,
+  );
+  expect(ownedDefault).toContain('role="tab" class="view-tab" aria-selected="true" tabindex="0"><span>Owned services</span><span class="view-tab-count tabular">1</span>');
+  expect(ownedDefault).toContain('role="tab" class="view-tab" aria-selected="false" tabindex="-1"><span>Listening ports</span><span class="view-tab-count tabular">1</span>');
+  expect(ownedDefault).toContain('id="service-search"');
+  expect(ownedDefault).not.toContain('id="port-search"');
+  expect(ownedDefault).not.toContain('<aside class="inspector-pane"');
+
+  const portsExplicit = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      initialSurface="ports"
+    />,
+  );
+  expect(portsExplicit).toContain('role="tab" class="view-tab" aria-selected="false" tabindex="-1"><span>Owned services</span>');
+  expect(portsExplicit).toContain('role="tab" class="view-tab" aria-selected="true" tabindex="0"><span>Listening ports</span>');
+  expect(portsExplicit).toContain('id="port-search"');
+  expect(portsExplicit).not.toContain('id="service-search"');
+  expect(portsExplicit).not.toContain('<aside class="inspector-pane"');
+
+  const portsBySearch = renderToStaticMarkup(
+    <ServicesScreen
+      endpoints={endpoints}
+      owners={emptyFeed}
+      refresh={async () => {}}
+      services={{ data: [baseService] }}
+      search="8443"
+    />,
+  );
+  expect(portsBySearch).toContain('id="port-search"');
+  expect(portsBySearch).toContain('Port 8443');
 });

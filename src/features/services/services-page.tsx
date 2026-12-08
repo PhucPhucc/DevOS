@@ -10,6 +10,7 @@ import { LogViewer, type LogStreamFilter, type LogViewerState } from '../../comp
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
 import { StatusIndicator } from '../../components/ui/status-indicator';
+import { ViewTabs } from '../../components/ui/view-tabs';
 import type {
   ListenerIssueCode, ListenerRow, ListenerSnapshot, ProcessAttribution, ProcessSnapshot,
 } from '../../ipc/listeners';
@@ -122,6 +123,7 @@ export type ProjectScriptsState = {
 };
 
 export type ServiceInspectorTab = 'details' | 'logs';
+export type ServicesSurfaceTab = 'owned' | 'ports';
 
 export type ServiceLogsState = {
   snapshotsByRunId?: Readonly<Record<string, ServiceRunLogs | undefined>>;
@@ -304,7 +306,18 @@ function buildServiceColumns({
 }): readonly DataColumn<ServiceDefinition>[] {
   return [
     { id: 'name', label: 'Service', render: (service) => <span>{displayPath(service.name)}</span> },
-    { id: 'project', label: 'Project', render: (service) => <span>{displayPath(service.projectName)}</span> },
+    {
+      id: 'project',
+      label: 'Project',
+      render: (service) => (
+        <span className="service-project-cell">
+          <span>{displayPath(service.projectName)}</span>
+          {service.relativeCwd && (
+            <code className="muted service-cwd-inline"> / {displayPath(service.relativeCwd)}</code>
+          )}
+        </span>
+      ),
+    },
     {
       id: 'command',
       label: 'Command',
@@ -315,32 +328,23 @@ function buildServiceColumns({
       ),
     },
     {
-      id: 'cwd',
-      label: 'Folder',
-      render: (service) => <code>{service.relativeCwd ? displayPath(service.relativeCwd) : '.'}</code>,
-    },
-    {
-      id: 'approval',
-      label: 'Approval',
-      render: (service) => {
-        const meta = approvalStatusMeta[service.approvalStatus];
-        return <StatusIndicator label={meta.label} tone={meta.tone} />;
-      },
-    },
-    {
       id: 'state',
       label: 'State',
       render: (service) => {
         const latestRun = runsByService.get(service.id)?.[0];
         const badge = formatRunStateBadge(latestRun);
         const healthBadge = formatServiceHealthBadge(service, latestRun);
-        if (!healthBadge) {
+        const approvalMeta = service.approvalStatus !== 'approved'
+          ? approvalStatusMeta[service.approvalStatus]
+          : null;
+        if (!healthBadge && !approvalMeta) {
           return <StatusIndicator label={badge.label} tone={badge.tone} />;
         }
         return (
           <div className="service-state-cell">
             <StatusIndicator label={badge.label} tone={badge.tone} />
-            <StatusIndicator label={healthBadge.label} tone={healthBadge.tone} />
+            {healthBadge && <StatusIndicator label={healthBadge.label} tone={healthBadge.tone} />}
+            {approvalMeta && <StatusIndicator label={approvalMeta.label} tone={approvalMeta.tone} />}
           </div>
         );
       },
@@ -369,15 +373,35 @@ function buildServiceColumns({
 }
 
 const socketColumns: readonly DataColumn<PortEntry>[] = [
-  { id: 'port', label: 'Port', render: ({ row }) => <span className="tabular">Port {row.localPort}</span> },
-  { id: 'scope', label: 'Project / Scope', render: ({ row, projectName, reason }) => (
-    <><span>{projectName ?? ownerLabel[row.ownerScope]}</span>
-      {reason && <span className="socket-reason muted" title={reason}>{reason}</span>}</>
-  ) },
+  {
+    id: 'port',
+    label: 'Port',
+    render: ({ row }) => (
+      <span className="socket-port-cell">
+        <span className="tabular">Port {row.localPort}</span>
+        <span className="socket-proto muted">{row.protocol.toUpperCase()}</span>
+      </span>
+    ),
+  },
   { id: 'process', label: 'Process', render: ({ process }) => process?.processName ?? 'Unavailable' },
-  { id: 'protocol', label: 'Protocol', render: ({ row }) => row.protocol.toUpperCase() },
-  { id: 'reach', label: 'Reachability', render: ({ row }) => reach(row) },
-  { id: 'address', label: 'Address', render: ({ row }) => <code className="tabular">{row.localAddress}</code> },
+  {
+    id: 'scope',
+    label: 'Project / Scope',
+    render: ({ row, projectName, reason }) => (
+      <><span>{projectName ?? ownerLabel[row.ownerScope]}</span>
+        {reason && <span className="socket-reason muted" title={reason}>{reason}</span>}</>
+    ),
+  },
+  {
+    id: 'exposure',
+    label: 'Exposure',
+    render: ({ row }) => (
+      <span className="socket-exposure-cell">
+        <span>{reach(row)}</span>
+        <code className="socket-addr muted tabular">{row.localAddress}</code>
+      </span>
+    ),
+  },
 ];
 
 const SocketGroup = memo(function SocketGroup({ label, rows, open, empty, selectedId, onSelect }: {
@@ -1137,12 +1161,14 @@ function ServiceInspector({
             <dd>{service.envPreview.passedNames.length} passed · {service.envPreview.filteredCount} filtered (values never shown; .env files not read)</dd>
           </dl>
 
-          <section className="service-env-section" aria-label="Passed environment variable names">
-            <h3>Environment variable names passed</h3>
-            <div className="service-env-names selectable">
-              <code>{service.envPreview.passedNames.length ? service.envPreview.passedNames.join(', ') : '(none)'}</code>
+          <details className="service-env-section inspector-disclosure" aria-label="Passed environment variable names">
+            <summary>Environment variable names passed ({service.envPreview.passedNames.length})</summary>
+            <div className="inspector-disclosure-body">
+              <div className="service-env-names selectable">
+                <code>{service.envPreview.passedNames.length ? service.envPreview.passedNames.join(', ') : '(none)'}</code>
+              </div>
             </div>
-          </section>
+          </details>
 
           <section className="service-env-section" aria-label="Recent runs">
             <h3>Recent runs</h3>
@@ -1538,6 +1564,7 @@ export function ServicesScreen({
   selectedFormProjectId,
   onSelectFormProject,
   formScripts,
+  initialSurface,
   initialMode,
   mutationPending = false,
   mutationFeedback,
@@ -1566,6 +1593,7 @@ export function ServicesScreen({
   selectedFormProjectId?: string;
   onSelectFormProject?: (projectId: string) => void;
   formScripts?: ProjectScriptsState;
+  initialSurface?: ServicesSurfaceTab;
   initialMode?: ServicesInspectorMode | null;
   mutationPending?: boolean;
   mutationFeedback?: string;
@@ -1579,12 +1607,14 @@ export function ServicesScreen({
   onForceStopService?: (runId: string) => Promise<ForceStopResult>;
   onClearFeedback?: () => void;
 }) {
-  const [mode, setMode] = useState<ServicesInspectorMode | null | undefined>(initialMode);
-  const [inspectorClosed, setInspectorClosed] = useState(false);
+  const defaultSurface: ServicesSurfaceTab =
+    initialSurface ?? (initialMode?.kind === 'socket' || Boolean(search.trim()) || !services ? 'ports' : 'owned');
+  const [surface, setSurface] = useState<ServicesSurfaceTab>(defaultSurface);
+  const [serviceFilter, setServiceFilter] = useState('');
+  const [mode, setMode] = useState<ServicesInspectorMode | null>(initialMode ?? null);
   const [pausedLogByRun, setPausedLogByRun] = useState<Record<string, boolean>>({});
   const [inspectorFocusRequest, setInspectorFocusRequest] = useState<'edit' | 'inspector' | null>(null);
   const region = useRef<HTMLDivElement>(null);
-  const listenersHeadingId = useId();
   const addButton = useRef<HTMLButtonElement>(null);
   const returnFocusToAdd = useRef(false);
 
@@ -1602,6 +1632,19 @@ export function ServicesScreen({
   const supervisorAvailable = runs?.data?.supervisorAvailable ?? true;
   const supervisorIssue = runs?.data?.supervisorIssue ?? null;
   const runsByService = useMemo(() => groupRunsByService(runs?.data?.runs), [runs?.data?.runs]);
+  const filteredServices = useMemo(() => {
+    if (!ownedServices) return undefined;
+    const needle = serviceFilter.trim().toLowerCase();
+    if (!needle) return ownedServices;
+    return ownedServices.filter((service) =>
+      [
+        service.name,
+        service.projectName,
+        formatCommandPreview(service.executable, service.args),
+        service.relativeCwd,
+      ].some((field) => field?.toLowerCase().includes(needle)),
+    );
+  }, [ownedServices, serviceFilter]);
   const serviceColumns = useMemo(
     () => buildServiceColumns({
       runsByService,
@@ -1627,14 +1670,7 @@ export function ServicesScreen({
   ), [listeners, query, valid, port, processes, projects, registryFailed, attributionActive]);
   const matches = projectPorts.length + myOther.length + system.length;
 
-  const defaultSocket = projectPorts[0] ?? myOther[0] ?? system[0];
-  const activeMode: ServicesInspectorMode | null = inspectorClosed ? null : (
-    mode !== undefined ? mode : (
-      ownedServices?.length
-        ? { kind: 'service', serviceId: ownedServices[0].id }
-        : defaultSocket ? { kind: 'socket', socketId: defaultSocket.row.id } : null
-    )
-  );
+  const activeMode: ServicesInspectorMode | null = mode;
 
   const selectedService = activeMode?.kind === 'service' || activeMode?.kind === 'edit'
     ? ownedServices?.find((item) => item.id === activeMode.serviceId)
@@ -1642,21 +1678,30 @@ export function ServicesScreen({
   const selectedSocket = activeMode?.kind === 'socket'
     ? (projectPorts.find(({ row }) => row.id === activeMode.socketId)
       ?? myOther.find(({ row }) => row.id === activeMode.socketId)
-      ?? system.find(({ row }) => row.id === activeMode.socketId)
-      ?? defaultSocket)
+      ?? system.find(({ row }) => row.id === activeMode.socketId))
     : undefined;
 
   const selectedServiceId = activeMode?.kind === 'service' ? selectedService?.id ?? '' : '';
   const selectedSocketId = activeMode?.kind === 'socket' ? selectedSocket?.row.id ?? '' : '';
 
+  const handleSelectSurface = useCallback((next: ServicesSurfaceTab) => {
+    setSurface(next);
+    setMode((previous) => {
+      if (!previous) return null;
+      if (next === 'owned' && previous.kind === 'socket') return null;
+      if (next === 'ports' && previous.kind !== 'socket') return null;
+      return previous;
+    });
+  }, []);
+
   const chooseService = useCallback((id: string) => {
     returnFocusToAdd.current = false;
     onClearFeedback?.();
+    setSurface('owned');
     setMode((previous) => {
       const keepTab = previous?.kind === 'service' ? previous.tab : undefined;
       return { kind: 'service', serviceId: id, tab: keepTab };
     });
-    setInspectorClosed(false);
   }, [onClearFeedback]);
 
   const selectedServiceRuns = selectedService ? runsByService.get(selectedService.id) : undefined;
@@ -1700,8 +1745,8 @@ export function ServicesScreen({
   const chooseSocket = useCallback((id: string) => {
     returnFocusToAdd.current = false;
     onClearFeedback?.();
+    setSurface('ports');
     setMode({ kind: 'socket', socketId: id });
-    setInspectorClosed(false);
   }, [onClearFeedback]);
 
   const openCreateForm = useCallback(() => {
@@ -1709,8 +1754,8 @@ export function ServicesScreen({
     onClearFeedback?.();
     const defaultProjectId = selectedFormProjectId || projectChoices[0]?.id || '';
     if (defaultProjectId && !selectedFormProjectId) onSelectFormProject?.(defaultProjectId);
+    setSurface('owned');
     setMode({ kind: 'create', projectId: defaultProjectId });
-    setInspectorClosed(false);
   }, [onClearFeedback, onSelectFormProject, projectChoices, selectedFormProjectId]);
 
   const active = endpoints.active;
@@ -1725,12 +1770,23 @@ export function ServicesScreen({
   const matchCount = matches === 1 ? '1 matching socket' : matches + ' matching sockets';
   const listenerBadge = query ? (valid && (matches > 0 || complete) ? matchCount : undefined)
     : shown ? listenerCount : undefined;
-  const serviceCount = ownedServices?.length
-    ? (ownedServices.length === 1 ? '1 service' : `${ownedServices.length} services`)
-    : undefined;
-  const badge = serviceCount && listenerBadge
-    ? `${serviceCount} · ${listenerBadge}`
-    : listenerBadge ?? serviceCount;
+  const activeRunCount = useMemo(() => {
+    if (!ownedServices?.length) return 0;
+    let count = 0;
+    for (const service of ownedServices) {
+      const latestRun = runsByService.get(service.id)?.[0];
+      if (latestRun && isActiveRunState(latestRun.state)) count += 1;
+    }
+    return count;
+  }, [ownedServices, runsByService]);
+  const toolbarBadge = services && activeRunCount > 0 ? `${activeRunCount} active` : undefined;
+  const serviceTabs = useMemo(
+    () => [
+      { id: 'owned' as const, label: 'Owned services', count: ownedServices?.length },
+      { id: 'ports' as const, label: 'Listening ports', count: shown ? listeners.length : undefined },
+    ],
+    [listeners.length, ownedServices?.length, shown],
+  );
 
   const warning = listener.warning ?? attribution.warning;
   const invalidPort = Boolean(query && !valid);
@@ -1743,7 +1799,7 @@ export function ServicesScreen({
       setMode({ kind: 'service', serviceId: selectedService.id });
       return;
     }
-    setInspectorClosed(true);
+    setMode(null);
     if (returnFocusToAdd.current) {
       returnFocusToAdd.current = false;
       addButton.current?.focus();
@@ -1847,8 +1903,7 @@ export function ServicesScreen({
       onDelete={(serviceId) => {
         void onDeleteService?.(serviceId).then((result) => {
           if (result.outcome === 'deleted') {
-            setMode(undefined);
-            setInspectorClosed(true);
+            setMode(null);
           }
         });
       }}
@@ -1874,82 +1929,140 @@ export function ServicesScreen({
         }
       }}
     >
-      <ToolbarSlot title="Services" badge={badge}>
+      <ToolbarSlot title="Services" badge={toolbarBadge}>
         <button ref={addButton} type="button" className="button primary-button" onClick={openCreateForm}>
           <Plus size={15} aria-hidden="true" /> Add service
         </button>
         <RefreshButton label="Refresh services" aria-disabled={!active && !services} onRefresh={refresh} />
       </ToolbarSlot>
 
-      <FilterBar search={{
-        id: 'port-search',
-        label: 'Find a port',
-        inputMode: 'numeric',
-        placeholder: 'Port 3000…',
-        'aria-invalid': invalidPort || undefined,
-        'aria-describedby': query ? 'port-search-status' : undefined,
-        value: search,
-        onValueChange: (value) => onSearch?.(value),
-      }}
-        status={<span id="port-search-status" className="sr-only" role="status">{query && searchFeedback}</span>}
-        trailing={
-          <div className="services-feeds">
-            <StatusIndicator label={listener.label} tone={listener.tone} />
-            <StatusIndicator label={attribution.label} tone={attribution.tone} />
-            <ScopeInfo endpoints={endpoints} owners={owners} />
-          </div>
-        } />
+      {services && (
+        <ViewTabs
+          label="Services views"
+          tabs={serviceTabs}
+          activeTab={surface}
+          onSelect={handleSelectSurface}
+        />
+      )}
 
-      <div className="services-sampling">
-        <div className="services-notice" title={notice}>
-          {notice ? <CapabilityBanner title={notice} tone={warning ? (listener.warning ? listener.tone : attribution.tone) : 'warning'} />
-            : <p className="muted tabular">Processes <SampleTime time={owners.latest?.sampledAt} /></p>}
-        </div>
-        <p className="services-time muted tabular">Listeners <SampleTime time={shown?.sampledAt ?? endpoints.latest?.sampledAt} /></p>
-      </div>
-
-      <div className="services-panes">
-        <SplitPane inspector={inspectorNode}>
-            <div className="services-groups" role="region" aria-label="Owned services and listening socket groups" tabIndex={0}
-              ref={region} onKeyDown={navigateTableRows}>
-              {services && (
-                <details className="services-group services-owned-group" open>
-                  <summary>Owned services <span className="muted tabular">({ownedServices?.length ?? 0})</span></summary>
-                  {!supervisorAvailable && (
-                    <div className="service-supervisor-banner">
-                      <CapabilityBanner title={supervisorIssue ?? 'Service supervisor is unavailable.'} tone="warning" />
-                    </div>
-                  )}
-                  {runs?.error && (
-                    <p className="services-empty service-form-error" role="alert">{runs.error}</p>
-                  )}
-                  {!(activeMode?.kind === 'service' && selectedService) && !(activeMode?.kind === 'create' || (activeMode?.kind === 'edit' && selectedService)) && (
-                    <>
-                      {mutationFeedback && <p className="services-empty service-form-feedback" role="status">{mutationFeedback}</p>}
-                      {mutationError && <p className="services-empty service-form-error" role="alert">{mutationError}</p>}
-                    </>
-                  )}
-                  {services.isPending && !ownedServices ? (
-                    <p className="services-empty muted" role="status">Loading service definitions…</p>
-                  ) : services.error && !ownedServices ? (
-                    <div className="services-empty">
-                      <p className="service-form-error" role="alert">{services.error}</p>
-                      {services.onRetry && (
-                        <button type="button" className="button secondary-button" onClick={services.onRetry}>Try again</button>
-                      )}
-                    </div>
-                  ) : ownedServices && ownedServices.length > 0 ? (
-                    <DataTable label="Owned services" columns={serviceColumns} rows={ownedServices}
+      {surface === 'owned' ? (
+        <>
+          <FilterBar
+            search={{
+              id: 'service-search',
+              label: 'Filter owned services',
+              placeholder: 'Filter by service, project, or command…',
+              value: serviceFilter,
+              onValueChange: setServiceFilter,
+            }}
+            status={
+              serviceFilter.trim() && ownedServices && filteredServices ? (
+                <span className="filter-bar-count muted tabular">
+                  {filteredServices.length === 1 ? '1 matching service' : `${filteredServices.length} matching services`}
+                </span>
+              ) : undefined
+            }
+          />
+          <div className="services-panes">
+            <SplitPane inspector={inspectorNode}>
+              <div
+                className="services-owned-pane"
+                role="region"
+                aria-label="Owned services"
+                tabIndex={0}
+                ref={region}
+                onKeyDown={navigateTableRows}
+              >
+                {!supervisorAvailable && (
+                  <div className="service-supervisor-banner">
+                    <CapabilityBanner title={supervisorIssue ?? 'Service supervisor is unavailable.'} tone="warning" />
+                  </div>
+                )}
+                {runs?.error && (
+                  <p className="services-empty service-form-error" role="alert">{runs.error}</p>
+                )}
+                {!(activeMode?.kind === 'service' && selectedService) && !(activeMode?.kind === 'create' || (activeMode?.kind === 'edit' && selectedService)) && (
+                  <>
+                    {mutationFeedback && <p className="services-empty service-form-feedback" role="status">{mutationFeedback}</p>}
+                    {mutationError && <p className="services-empty service-form-error" role="alert">{mutationError}</p>}
+                  </>
+                )}
+                {services?.isPending && !ownedServices ? (
+                  <p className="services-empty muted" role="status">Loading service definitions…</p>
+                ) : services?.error && !ownedServices ? (
+                  <div className="services-empty">
+                    <p className="service-form-error" role="alert">{services.error}</p>
+                    {services.onRetry && (
+                      <button type="button" className="button secondary-button" onClick={services.onRetry}>Try again</button>
+                    )}
+                  </div>
+                ) : ownedServices && ownedServices.length > 0 ? (
+                  filteredServices && filteredServices.length > 0 ? (
+                    <DataTable
+                      label="Owned services"
+                      columns={serviceColumns}
+                      rows={filteredServices}
                       getRowId={(service) => service.id}
-                      selection={{ id: selectedServiceId, onSelect: chooseService }} />
+                      selection={{ id: selectedServiceId, onSelect: chooseService }}
+                    />
                   ) : (
-                    <p className="services-empty muted">No service definitions yet. Click Add service to define a project command.</p>
-                  )}
-                </details>
-              )}
+                    <p className="services-empty muted" role="status">No matching services</p>
+                  )
+                ) : (
+                  <p className="services-empty muted">No service definitions yet. Click Add service to define a project command.</p>
+                )}
+              </div>
+            </SplitPane>
+          </div>
+        </>
+      ) : (
+        <>
+          <FilterBar
+            search={{
+              id: 'port-search',
+              label: 'Find a port',
+              inputMode: 'numeric',
+              placeholder: 'Port 3000…',
+              'aria-invalid': invalidPort || undefined,
+              'aria-describedby': query ? 'port-search-status' : undefined,
+              value: search,
+              onValueChange: (value) => onSearch?.(value),
+            }}
+            status={
+              <>
+                <span id="port-search-status" className="sr-only" role="status">{query && searchFeedback}</span>
+                {listenerBadge && (!query || valid) && (
+                  <span className="filter-bar-count muted tabular">{listenerBadge}</span>
+                )}
+              </>
+            }
+            trailing={
+              <div className="services-feeds">
+                <StatusIndicator label={listener.label} tone={listener.tone} />
+                <StatusIndicator label={attribution.label} tone={attribution.tone} />
+                <ScopeInfo endpoints={endpoints} owners={owners} />
+              </div>
+            }
+          />
 
-              <section className="services-listeners" aria-labelledby={listenersHeadingId}>
-                <h2 id={listenersHeadingId}>Listening ports</h2>
+          {notice && (
+            <CapabilityBanner
+              title={notice}
+              detail={warning && shown?.sampledAt ? `Last verified sample: ${shown.sampledAt.slice(0, 19).replace('T', ' ')} UTC` : undefined}
+              tone={warning ? (listener.warning ? listener.tone : attribution.tone) : 'warning'}
+            />
+          )}
+
+          <div className="services-panes">
+            <SplitPane inspector={inspectorNode}>
+              <div
+                className="services-groups services-listeners"
+                role="region"
+                aria-label="Listening socket groups"
+                tabIndex={0}
+                ref={region}
+                onKeyDown={navigateTableRows}
+              >
                 {query && matches === 0 ? (
                   <p className="services-empty muted">{valid && complete ? 'No listening sockets on that port' : 'No verified matches to display'}</p>
                 ) : (
@@ -1964,10 +2077,11 @@ export function ServicesScreen({
                       selectedId={selectedSocketId} onSelect={chooseSocket} empty="No matching system or other-user ports" />
                   </>
                 )}
-              </section>
+              </div>
+            </SplitPane>
           </div>
-        </SplitPane>
-      </div>
+        </>
+      )}
     </section>
   );
 }

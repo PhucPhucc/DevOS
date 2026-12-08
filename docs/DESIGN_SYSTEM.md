@@ -46,7 +46,7 @@ Use a fixed `height: 100vh` shell with `overflow: hidden`. The shell has four re
 
 | Region | Size and behavior |
 |---|---|
-| Sidebar | 200px wide. Collapse to a 52px icon rail below 760px with accessible labels. |
+| Sidebar | 200px wide with subtle uppercase section headers (`Workbench`, `Host & Runtime`, `Automation`) and `Settings` pinned to the bottom. Collapse to a 52px icon rail with 1px section dividers below 760px and accessible labels. |
 | Contextual Top Bar | 44px high. Hold the current view title and its toolbar actions with vertical padding. |
 | Workspace Canvas | Fill the available area edge to edge. Use independently scrolling panes for data and avoid a centered `max-width` layout. |
 | Status Bar | 26px high at the bottom. Reserve space for status and timestamp changes. |
@@ -55,10 +55,11 @@ Expose routes for implemented modules. Keep Containers, Linux, and Profiles out 
 
 ## Components
 
-Shared UI primitives in `src/components/ui/` include `CapabilityBanner`, `DataTable`, `EmptyState`, `ErrorState`, `FilterBar`, `LogViewer`, `RefreshButton`, `SearchInput`, `SplitPane` (`InspectorPane`), `StatusIndicator`, and `StorageStatus`, paired with workbench shell slots in `src/app/` (`CommandPalette`, `StatusBar`, and `ToolbarSlot`).
+Shared UI primitives in `src/components/ui/` include `CapabilityBanner`, `DataTable`, `EmptyState`, `ErrorState`, `FilterBar`, `LogViewer`, `RefreshButton`, `SearchInput`, `SplitPane` (`InspectorPane`), `StatusIndicator`, `StorageStatus`, and `ViewTabs`, paired with workbench shell slots in `src/app/` (`CommandPalette`, `StatusBar`, and `ToolbarSlot`).
 
 - `SplitPane` divides the canvas into independently scrolling panes.
-- `InspectorPane` shows the selected row's details and actions.
+- `InspectorPane` shows the selected row's details and actions and stays closed until explicit row selection or creation.
+- `ViewTabs` gives multi-surface views (`Services`, `Containers`, `Linux`/`Windows`) one consistent WAI-ARIA tab strip with optional item counts and a trailing status slot.
 - `CommandPalette` (`Ctrl+K`) groups keyboard-accessible navigation, quick actions, and cached projects.
 - `ToolbarSlot` gives the active view a stable position for toolbar actions.
 - `FilterBar` gives Workspace and Services a shared search layout with room for accessible status and trailing controls.

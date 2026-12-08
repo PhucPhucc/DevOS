@@ -72,7 +72,7 @@ export function LinuxDotfiles({ visible, backups, onCreated, refreshRef, onPendi
       closePreview();
     }
   }}>
-    <div className="linux-views" role="group" aria-label="Dotfile actions">
+    <div className="dotfile-actions-bar" role="group" aria-label="Dotfile actions">
       <select className="button secondary-button" aria-label="Dotfile" value={target} disabled={pending}
         onChange={(event) => {
           setTarget(event.currentTarget.value === 'foot' ? 'foot' : 'niri');

@@ -209,6 +209,16 @@ test('navigation preserves Containers and includes Linux before Settings', () =>
     'Profiles (Ctrl+7)',
     'Settings (Ctrl+8)',
   ]);
+  expect(routes.map((r) => r.section)).toEqual([
+    'Workbench',
+    'Workbench',
+    'Workbench',
+    'Host & Runtime',
+    'Host & Runtime',
+    'Host & Runtime',
+    'Automation',
+    undefined,
+  ]);
 });
 
 test('disabled integration shows opt-in state without listing containers', () => {
@@ -225,15 +235,25 @@ test('disabled integration shows opt-in state without listing containers', () =>
 });
 
 test('renders Compose groups, linked workspace project, standalone group, and secret-free inspector', () => {
+  const closedInspectorHtml = render({ selectedContainerId: null });
+  expect(closedInspectorHtml).not.toContain('class="inspector-pane"');
+  expect(closedInspectorHtml).not.toContain('class="services-sampling"');
+  expect(closedInspectorHtml).not.toContain('<th scope="col" data-column="status">');
+
   const html = render();
-  expect(html.indexOf('class="filter-bar"')).toBeGreaterThan(-1);
-  expect(html.indexOf('class="filter-bar"')).toBeLessThan(html.indexOf('class="services-sampling"'));
-  expect(html).toContain('Docker 28.1.0 · System socket');
+  expect(html.indexOf('class="view-tabs"')).toBeGreaterThan(-1);
+  expect(html.indexOf('class="view-tabs"')).toBeLessThan(html.indexOf('class="filter-bar"'));
+  expect(html.indexOf('Docker 28.1.0 · System socket')).toBeLessThan(html.indexOf('class="filter-bar"'));
+  expect(html).not.toContain('class="services-sampling"');
+  expect(html).not.toContain('<th scope="col" data-column="status">');
+  expect(html).toContain('<dt>Status</dt><dd>Up 2 hours (healthy)</dd>');
   expect(html).toContain('Compose · web-stack (1)');
   expect(html).toContain('Standalone containers (1)');
   expect(html).toContain('Open web-stack in Workspace');
   expect(html).toContain('/workspace?project=proj-1');
   expect(html).toContain('127.0.0.1:3000→3000/tcp');
+  expect(html).toContain('<details class="service-env-section inspector-disclosure" aria-label="Environment names">');
+  expect(html).not.toContain('<details class="service-env-section inspector-disclosure" aria-label="Environment names" open=""');
   expect(html).toContain('Values are never exposed (2 sensitive variables filtered)');
   expect(html).toContain('NODE_ENV, PORT');
   expect(html).toContain('[REDACTED]');

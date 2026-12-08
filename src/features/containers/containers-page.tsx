@@ -17,6 +17,7 @@ import { LogViewer, type LogStreamFilter, type LogViewerState } from '../../comp
 import { RefreshButton } from '../../components/ui/refresh-button';
 import { InspectorPane, SplitPane } from '../../components/ui/split-pane';
 import { StatusIndicator } from '../../components/ui/status-indicator';
+import { ViewTabs } from '../../components/ui/view-tabs';
 import {
   containerAction,
   type AdapterStatus,
@@ -329,13 +330,10 @@ export function ContainersPage() {
   const dockerEnabled = Boolean(settings.data?.dockerEnabled);
   const shown = inventory.lastUsable ?? inventory.latest;
   const activeContainerId = useMemo(() => {
-    if (!dockerEnabled || inspectorClosed || !shown || shown.containers.length === 0) {
+    if (!dockerEnabled || inspectorClosed || !shown || !selectedId) {
       return null;
     }
-    if (selectedId && shown.containers.some((c) => c.id === selectedId)) {
-      return selectedId;
-    }
-    return shown.containers[0].id;
+    return shown.containers.some((c) => c.id === selectedId) ? selectedId : null;
   }, [dockerEnabled, inspectorClosed, selectedId, shown]);
 
   const detailQuery = useContainerDetail(activeContainerId, dockerEnabled && Boolean(activeContainerId));
@@ -418,6 +416,7 @@ export function ContainersPage() {
         setActionNotice(null);
       }}
       onCloseInspector={() => {
+        setSelectedId(null);
         setInspectorClosed(true);
         setLogsPaused(false);
       }}
@@ -621,11 +620,6 @@ export function ContainersScreen({
         render: (row) => <span className="tabular">{formatPortSummary(row.ports)}</span>,
       },
       {
-        id: 'status',
-        label: 'Status',
-        render: (row) => <span className="muted">{row.statusText}</span>,
-      },
-      {
         id: 'action',
         label: 'Action',
         render: (row) => {
@@ -741,12 +735,28 @@ export function ContainersScreen({
     [dismissInspector, selectedSummary],
   );
 
-  const countBadge =
-    dockerEnabled && shownSnapshot ? `${shownSnapshot.containers.length} total` : undefined;
+  const containerTabs = useMemo(
+    () =>
+      shownSnapshot
+        ? tabLabels.map((item) => ({
+            id: item.id,
+            label: item.label,
+            count:
+              item.id === 'containers'
+                ? shownSnapshot.containers.length
+                : item.id === 'images'
+                  ? shownSnapshot.images.length
+                  : item.id === 'networks'
+                    ? shownSnapshot.networks.length
+                    : shownSnapshot.volumes.length,
+          }))
+        : [],
+    [shownSnapshot],
+  );
 
   return (
     <div className="containers-workbench" onKeyDown={onWorkbenchKeyDown}>
-      <ToolbarSlot title="Containers" badge={countBadge}>
+      <ToolbarSlot title="Containers">
         <RefreshButton
           disabled={!dockerEnabled}
           onRefresh={() => onRefresh?.()}
@@ -784,70 +794,55 @@ export function ContainersScreen({
       ) : (
         <div className="containers-panes">
           {shownSnapshot && (
-            <FilterBar
-              search={{
-                label: 'Filter containers, images, networks, or volumes',
-                placeholder: 'Filter name, image, port, or Compose project…',
-                value: search,
-                onValueChange: setSearch,
-              }}
-              status={
-                needle ? (
-                  <span className="muted tabular">
-                    {tab === 'containers'
-                      ? `${filteredContainers.length} containers`
-                      : tab === 'images'
-                        ? `${filteredImages.length} images`
-                        : tab === 'networks'
-                          ? `${filteredNetworks.length} networks`
-                          : `${filteredVolumes.length} volumes`}
-                  </span>
-                ) : null
-              }
-              trailing={
-                <div
-                  className="segmented-control container-tabs"
-                  role="tablist"
-                  aria-label="Docker inventory sections"
-                >
-                  {tabLabels.map((item) => {
-                    const count =
-                      item.id === 'containers'
-                        ? shownSnapshot.containers.length
-                        : item.id === 'images'
-                          ? shownSnapshot.images.length
-                          : item.id === 'networks'
-                            ? shownSnapshot.networks.length
-                            : shownSnapshot.volumes.length;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={tab === item.id}
-                        className="container-tab-button"
-                        onClick={() => setTab(item.id)}
-                      >
-                        {item.label} ({count})
-                      </button>
-                    );
-                  })}
-                </div>
-              }
-            />
+            <>
+              <ViewTabs
+                label="Docker inventory sections"
+                tabs={containerTabs}
+                activeTab={tab}
+                onSelect={setTab}
+                trailing={<StatusIndicator tone={statusSummary.tone} label={statusSummary.label} />}
+              />
+              <FilterBar
+                search={{
+                  label: 'Filter containers, images, networks, or volumes',
+                  placeholder: 'Filter name, image, port, or Compose project…',
+                  value: search,
+                  onValueChange: setSearch,
+                }}
+                status={
+                  needle ? (
+                    <span className="filter-bar-count muted tabular">
+                      {tab === 'containers'
+                        ? `${filteredContainers.length} containers`
+                        : tab === 'images'
+                          ? `${filteredImages.length} images`
+                          : tab === 'networks'
+                            ? `${filteredNetworks.length} networks`
+                            : `${filteredVolumes.length} volumes`}
+                    </span>
+                  ) : null
+                }
+              />
+            </>
           )}
 
-          <div className="services-sampling">
-            <div className="services-feeds">
+          {!shownSnapshot && !latestBanner && !inventory.failure && (
+            <div className="containers-checking" role="status">
               <StatusIndicator tone={statusSummary.tone} label={statusSummary.label} />
             </div>
-            <p className="services-notice muted" role="status">
-              {statusSummary.warning ?? 'Read-only Docker inventory · Compose grouped by labels'}
-            </p>
-            <span className="services-time muted tabular">
-              <SampleTime time={shownSnapshot?.sampledAt ?? inventory.latest?.sampledAt} />
-            </span>
-          </div>
+          )}
+
+          {statusSummary.warning && !latestBanner && (
+            <CapabilityBanner
+              title={statusSummary.warning}
+              detail={
+                shownSnapshot
+                  ? `Last verified sample: ${shownSnapshot.sampledAt.slice(0, 19).replace('T', ' ')} UTC`
+                  : undefined
+              }
+              tone={statusSummary.tone === 'danger' ? 'danger' : 'warning'}
+            />
+          )}
 
           {latestBanner && (
             <CapabilityBanner
@@ -1531,18 +1526,20 @@ function ContainerInspector({
             )}
           </section>
 
-          <section className="service-env-section" aria-label="Environment names">
-            <h3>Environment names ({info.envPreview.visibleNames.length})</h3>
-            <p className="muted">
-              Values are never exposed ({info.envPreview.redactedCount} sensitive variable
-              {info.envPreview.redactedCount === 1 ? '' : 's'} filtered).
-            </p>
-            {info.envPreview.visibleNames.length > 0 && (
-              <div className="service-env-names selectable">
-                {info.envPreview.visibleNames.join(', ')}
-              </div>
-            )}
-          </section>
+          <details className="service-env-section inspector-disclosure" aria-label="Environment names">
+            <summary>Environment names ({info.envPreview.visibleNames.length})</summary>
+            <div className="inspector-disclosure-body">
+              <p className="muted">
+                Values are never exposed ({info.envPreview.redactedCount} sensitive variable
+                {info.envPreview.redactedCount === 1 ? '' : 's'} filtered).
+              </p>
+              {info.envPreview.visibleNames.length > 0 && (
+                <div className="service-env-names selectable">
+                  {info.envPreview.visibleNames.join(', ')}
+                </div>
+              )}
+            </div>
+          </details>
         </>
       )}
         </div>

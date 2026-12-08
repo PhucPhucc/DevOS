@@ -411,6 +411,9 @@ test('Windows Host Control page hides empty Dotfiles tab and shows read-only Dot
     </QueryClientProvider>,
   );
   expect(withoutBackups).toContain('<h1 tabindex="-1">Windows</h1>');
+  expect(withoutBackups).toContain('role="tablist"');
+  expect(withoutBackups).toContain('class="view-tabs"');
+  expect(withoutBackups).not.toContain('class="linux-views"');
   expect(withoutBackups).toContain('>Services</button>');
   expect(withoutBackups).not.toContain('>Units</button>');
   expect(withoutBackups).not.toContain('Dotfiles');
@@ -441,4 +444,14 @@ test('Windows Host Control page hides empty Dotfiles tab and shows read-only Dot
   expect(portableView).toContain('Read-only portable Linux dotfile backup metadata');
   expect(portableView).not.toContain('Preview restore');
   expect(portableView).not.toContain('Create backup');
+
+  const dotfileClient = new QueryClient();
+  const dotfilesActionBarHtml = renderToStaticMarkup(
+    <QueryClientProvider client={dotfileClient}>
+      <LinuxDotfiles visible onCreated={async () => {}} />
+    </QueryClientProvider>,
+  );
+  expect(dotfilesActionBarHtml).toContain('class="dotfile-actions-bar"');
+  expect(dotfilesActionBarHtml).not.toContain('class="linux-views"');
+  dotfileClient.clear();
 });

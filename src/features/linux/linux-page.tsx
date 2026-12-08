@@ -8,6 +8,7 @@ import { EmptyState } from '../../components/ui/empty-state';
 import { ErrorState } from '../../components/ui/error-state';
 import { FilterBar } from '../../components/ui/filter-bar';
 import { RefreshButton } from '../../components/ui/refresh-button';
+import { ViewTabs, type ViewTabItem } from '../../components/ui/view-tabs';
 import { getOsInfo, linuxOsQueryKey, listConfigBackups, listPackages, listUnits, userUnitAction, type ConfigBackup, type InstalledPackage, type OsInfo, type PackageInventory, type PackageReading, type PackageSource, type UnitInventory, type UnitScope, type UserUnitActionRequest, type UserUnitActionResult, type WindowsFeatureState, type WslStatus } from '../../ipc/linux';
 import type { IpcError } from '../../ipc/settings';
 import { InventoryPages, SampleTime, inventoryPageSize, issueLabels } from './inventory-display';
@@ -101,6 +102,17 @@ export function LinuxPage() {
   });
   const hasPortableBackups = Boolean(backups.data && backups.data.length > 0);
   const activeView: keyof typeof loading = isWindows && view === 'dotfiles' && !hasPortableBackups ? 'overview' : view;
+  const viewTabs = useMemo(() => {
+    const items: ViewTabItem<keyof typeof loading>[] = [
+      { id: 'overview', label: 'Overview' },
+      { id: 'packages', label: 'Packages' },
+      { id: 'units', label: isWindows ? 'Services' : 'Units' },
+    ];
+    if (!isWindows || hasPortableBackups) {
+      items.push({ id: 'dotfiles', label: isWindows ? 'Dotfile backups' : 'Dotfiles' });
+    }
+    return items;
+  }, [hasPortableBackups, isWindows]);
   const units = scope === 'user' ? userUnits : systemUnits;
   const active = { overview: os, packages, units, dotfiles: backups }[activeView];
   const loadingMessage = activeView === 'units' && isWindows ? 'Reading Windows services…' : loading[activeView];
@@ -123,18 +135,12 @@ export function LinuxPage() {
           : active.refetch({ cancelRefetch: false })}
           aria-disabled={!visible || active.isFetching || (!isWindows && activeView === 'units' && scope === 'user' && unitAction.isPending) || (!isWindows && activeView === 'dotfiles' && dotfilesPending)} />
       </ToolbarSlot>
-      <div className="linux-views" role="group" aria-label={isWindows ? 'Windows views' : 'Linux views'}>
-        <button type="button" className="button secondary-button" aria-pressed={activeView === 'overview'}
-          onClick={() => selectView('overview')}>Overview</button>
-        <button type="button" className="button secondary-button" aria-pressed={activeView === 'packages'}
-          onClick={() => selectView('packages')}>Packages</button>
-        <button type="button" className="button secondary-button" aria-pressed={activeView === 'units'}
-          onClick={() => selectView('units')}>{isWindows ? 'Services' : 'Units'}</button>
-        {(!isWindows || hasPortableBackups) && (
-          <button type="button" className="button secondary-button" aria-pressed={activeView === 'dotfiles'}
-            onClick={() => selectView('dotfiles')}>{isWindows ? 'Dotfile backups' : 'Dotfiles'}</button>
-        )}
-      </div>
+      <ViewTabs
+        label={isWindows ? 'Windows views' : 'Linux views'}
+        tabs={viewTabs}
+        activeTab={activeView}
+        onSelect={selectView}
+      />
       {active.isError && (active.data ? (
         <CapabilityBanner title="Stale" tone="warning"
           detail={`${active.error.message} Showing the last available sample.`} />

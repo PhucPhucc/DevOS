@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { Fragment, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useRouter, useRouterState } from '@tanstack/react-router';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
@@ -109,12 +109,16 @@ function ShellLayout() {
             {routes.map((route, index) => {
               const label = resolveRouteLabel(route, platform);
               const Icon = route.icon;
+              const showSection = Boolean(route.section) && (index === 0 || routes[index - 1].section !== route.section);
               return (
-                <Link key={route.to} to={route.to} className={`nav-link${route.to === '/settings' ? ' settings-link' : ''}`}
-                  activeOptions={{ exact: true }} title={formatNavShortcutTitle(label, index)} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
-                  <Icon size={16} aria-hidden="true" />
-                  <span className="nav-label">{label}</span>
-                </Link>
+                <Fragment key={route.to}>
+                  {showSection && <span className="nav-section-label" aria-hidden="true">{route.section}</span>}
+                  <Link to={route.to} className={`nav-link${route.to === '/settings' ? ' settings-link' : ''}`}
+                    activeOptions={{ exact: true }} title={formatNavShortcutTitle(label, index)} aria-label={label} aria-keyshortcuts={`Control+${index + 1}`}>
+                    <Icon size={16} aria-hidden="true" />
+                    <span className="nav-label">{label}</span>
+                  </Link>
+                </Fragment>
               );
             })}
           </nav>
