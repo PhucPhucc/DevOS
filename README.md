@@ -2,54 +2,101 @@
 
 Your development environment, under control.
 
-DevOS is a local-first Linux desktop application for developer workspaces and local system operations. The roadmap covers project discovery, Git status, localhost services, system monitoring, containers, Linux controls, and automation profiles.
+DevOS (`0.7.0`) is a local-first desktop workbench for developer projects, local services, containers, and host operations on **Linux (`x86_64`)** and **Windows 11 (`x64`)**. It runs offline as a regular user with no cloud account, no telemetry, and no root or elevated Administrator daemon.
 
-## Status
-The workbench opens to Overview with registered projects, listening socket counts, CPU and RAM, and settings storage readiness. Workspace supports manual folder registration, stable Btrfs and POSIX root-identity verification with legacy folder reverification, manifest detection by filename, unregistering projects, on-demand Git status, and native editor launch. Services combines read-only TCP and UDP socket attribution with natively approved owned service definitions, `pidfd` and per-run subreaper lifecycle control, bounded `1 MiB`/run in-memory logs, and active loopback HTTP(S) health checks. System monitors CPU, RAM, swap, load average, local storage capacity, whole-disk I/O, non-loopback network throughput, hardware thermal sensors, optional GPU telemetry, and demand-gated `/proc` process inventory with natively confirmed `PidFd`-verified single-process `SIGTERM`/`SIGKILL` signaling. Containers provides opt-in local Docker Engine inventory (`/run/docker.sock` with `ENOENT`-only rootless fallback), label-only Compose grouping with read-only Workspace correlation, secret-free inspection, natively confirmed container `start`/`stop`/`restart`, and bounded `1 MiB`/container in-memory logs. See [Overview](docs/modules/01-overview.md), [Workspace](docs/modules/02-workspace.md), [Services](docs/modules/03-services.md), [System](docs/modules/04-system.md), and [Containers](docs/modules/05-containers.md).
+## Features
 
-Phase 5 adds the Linux workbench with OS details, installed RPM and Flatpak packages, and User and System units. User services support confirmed start, stop, and restart. Dotfiles can preview, privately back up and restore selected Niri and Foot configuration files. [Linux Control Center](docs/modules/06-linux.md)
+DevOS organizes eight keyboard-accessible views (`Ctrl+1`–`Ctrl+8`) into sidebar sections alongside a `Ctrl+K` command palette, `/` search focus, and `Ctrl+R` refresh.
 
-Phase 6 adds Automation & Profiles with saved ordered profiles (up to 12 steps targeting approved DevOS services or systemd User services), live target previews, native GTK confirmation, sequential execution with cancellation of unclaimed steps, and quit-prompt coordination. [Automation & Profiles](docs/modules/07-automation.md)
+### Workbench
 
-The Phase 7 preview adds Debian/Ubuntu and Arch package inventory, native Linux packages, and workspace-aware polling on Niri. See the tested combinations in [Linux distribution adapters](docs/modules/08-integrations.md#verification).
+- **Overview (`Ctrl+1`)** — Summarizes registered projects, listening TCP/UDP socket counts, live CPU and RAM usage, and local SQLite storage readiness. [Overview](docs/modules/01-overview.md)
+- **Workspace (`Ctrl+2`)** — Manual folder registration through native dialogs, stable root-identity verification (Btrfs/POSIX on Linux; `ntfs:v1:`/`refs:v1:` on Windows) with legacy reverification, filename-only manifest detection, on-demand Git status in a confined read-only Gitoxide worker (Landlock on Linux; Job Object on Windows; `.env` excluded), and shell-free editor launch (GIO desktop ID on Linux; verified `.exe` on Windows). [Workspace](docs/modules/02-workspace.md)
+- **Services (`Ctrl+3`)** — Split into **Owned services** and **Listening ports** tabs with on-demand inspection. Combines read-only IPv4/IPv6 TCP and UDP listener attribution (linked to registered Workspace projects) with natively approved, shell-free owned services (`pidfd`/subreaper on Linux; Win32 Job Object + IOCP on Windows), bounded `1 MiB`/run in-memory logs, and loopback HTTP(S) health checks. [Services](docs/modules/03-services.md)
 
-The Phases 8–14 native Windows 11 x64 parity release adds the desktop shell (`DWMWA_CLOAKED`/`IsIconic` visibility pausing), Protected Owner-Only NTFS storage and Settings, Workspace project registration (`ntfs:v1:` / `refs:v1:` identity) with native Win32 dialogs, Job-Object-confined Gitoxide status, read-only Windows editor discovery with shell-free `.exe` launch, unprivileged host telemetry (CPU, RAM, Pagefile Swap, local Storage deduplicated by `VolumeSerialNumber`, `PhysicalDriveN` Disk I/O, `GetIfTable2` Network I/O), IPv4/IPv6 TCP/UDP listening ports with `TokenUser` SID ownership and NTFS Workspace attribution, demand-gated GPU telemetry (DXGI VRAM, PDH GPU Engine counters, optional pinned `System32\nvidia-smi.exe`), demand-gated Process Inventory and confirmed same-user signaling (`WM_CLOSE`/`TerminateProcess`, zero `PROCESS_VM_READ`), opt-in Docker Desktop named-pipe (`\\.\pipe\docker_engine`) Container Manager with confirmed lifecycle actions and streaming logs, 100% shell-free Job-Object + IOCP Owned Services with bounded in-memory logs and SChannel loopback HTTPS health checks, Automation & Profiles (`/profiles`) targeting approved Owned Services, an adaptive **Windows** (`Ctrl+6`) Host Control Center (Edition/OS build, Developer environment flags, 3-hive Registry `Uninstall` packages, read-only Windows SCM User/System services, and read-only portable dotfile backup metadata), and a standard-user NSIS installer, while returning truthful unavailable states for `loadAverage`, `thermals`, SCM service mutations, `systemd --user` execution, and Linux dotfile preview/backup/restore. See [Native Windows Preview](docs/modules/09-windows.md#verification).
+### Host & Runtime
 
-The [roadmap](docs/ROADMAP.md) defers bounded project discovery and favorites beyond Phase 1.
+- **System (`Ctrl+4`)** — Six tabs (**Overview**, **CPU & Memory**, **Network**, **Storage**, **GPU**, and **Processes**) with **Adaptive** (slows when unfocused, pauses when hidden or off-workspace) and **Continuous** sampling modes. Monitors CPU, RAM, swap/pagefile, local storage capacity, whole-disk I/O, non-loopback network throughput, optional GPU telemetry (demand-gated), and demand-gated process inventory with natively confirmed same-user single-process termination (`SIGTERM`/`SIGKILL` via `PidFd` on Linux; `WM_CLOSE`/`TerminateProcess` on Windows, protecting Owned Services and critical session/compositor processes). [System](docs/modules/04-system.md)
+- **Containers (`Ctrl+5`)** — Opt-in local Docker Engine integration (disabled by default in **Settings → Integrations**) over `/run/docker.sock` (with `ENOENT`-only rootless fallback) on Linux or `\\.\pipe\docker_engine` on Windows. Includes **Containers**, **Images**, **Networks**, and **Volumes** tabs, label-only Compose grouping correlated with Workspace projects, secret-free **Details**, natively confirmed `start`/`stop`/`restart`, and bounded `1 MiB`/container streaming **Logs**. [Containers](docs/modules/05-containers.md)
+- **Linux / Windows (`Ctrl+6`)** — Adaptive Host Control Center:
+  - **Linux**: OS identity, installed native packages (`rpm`, `dpkg`, or `pacman`) plus Flatpak (user and system), systemd User and System units (with confirmed start/stop/restart for eligible User services), and preview, private SHA-256 backup, and atomic restore for selected Niri and Foot configuration files. [Host Control Center](docs/modules/06-linux.md)
+  - **Windows**: OS edition/build and Developer environment flags (Developer Mode, Win32 long paths, WSL), 3-hive Registry `Uninstall` packages (`Current user`, `System (x64)`, `System (x86)`), read-only Windows SCM User/System services, and read-only portable dotfile backup metadata. [Windows Parity](docs/modules/09-windows.md)
 
-The Phase 0 optimized binary was smoke-tested offline on Fedora 44 x86_64 with nested Niri 26.04 on Wayland and WebKitGTK 2.54.2. GNOME Wayland was not tested.
+### Automation & Settings
+
+- **Profiles (`Ctrl+7`)** — Saved ordered profiles (up to 12 steps) targeting approved DevOS Owned Services (Linux and Windows) and systemd User services (Linux), with live target previews bound to SHA-256 preview tokens, native confirmation, sequential execution, cancellation of unclaimed steps, and quit-prompt coordination. [Automation & Profiles](docs/modules/07-automation.md)
+- **Settings (`Ctrl+8`)** — **Appearance** (`System` / `Reduced` motion), **Integrations** (Docker toggle), **Monitoring** (`Adaptive` / `Continuous` mode and four saved intervals), **Storage** readiness, and **Shortcuts** reference.
+
+## Platform support and boundaries
+
+| Area | Linux (`x86_64`) | Windows 11 (`x64`) |
+|---|---|---|
+| Shell & visibility pausing | Wayland/GTK + Niri workspace hint | Native Win32 + `DWMWA_CLOAKED` / `IsIconic` |
+| Private storage | Owner-only XDG SQLite (`0700`/`0600`) | Protected Owner-Only NTFS DACL SQLite |
+| Workspace, Git & editor launch | Btrfs/POSIX identity, Landlock Gitoxide, GIO | `ntfs:v1:`/`refs:v1:`, Job-Object Gitoxide, `.exe` |
+| Owned services & health checks | `pidfd` + subreaper, `1 MiB` logs, HTTP(S) | Job Object + IOCP, `1 MiB` logs, SChannel HTTP(S) |
+| Listening ports & attribution | `/proc` TCP/UDP + Workspace correlation | `GetExtendedTcp/UdpTable` + SID/NTFS attribution |
+| System telemetry & GPU | CPU, RAM, swap, load, storage, disk/net I/O, thermals, GPU (+ optional Intel companion) | CPU, RAM, pagefile, storage, disk/net I/O, DXGI/PDH GPU (+ optional `nvidia-smi.exe`) |
+| Process inventory & signaling | `/proc` + confirmed `PidFd` `SIGTERM`/`SIGKILL` | Toolhelp (`PROCESS_QUERY_LIMITED_INFORMATION`) + `WM_CLOSE`/`TerminateProcess` |
+| Containers (opt-in) | `/run/docker.sock` (+ rootless fallback) | `\\.\pipe\docker_engine` (pinned local named pipe) |
+| Host Control Center (`Ctrl+6`) | OS, RPM/`dpkg`/`pacman`/Flatpak, systemd units (User actions), Niri/Foot dotfiles | OS & Dev flags, 3-hive Registry packages, read-only SCM services, read-only portable backup metadata |
+| Automation & Profiles (`Ctrl+7`) | Approved Owned Services + systemd User units | Approved Owned Services (`systemd --user` steps truthfully `UNAVAILABLE`) |
+
+- **Truthful unavailable states on Windows**: `loadAverage`, hardware `thermals`, Windows SCM service mutations, `systemd --user` profile execution, and Linux dotfile preview/backup/restore return explicit unavailable states rather than simulated data.
+- **Out of scope / deferred**: Bounded project auto-discovery, Workspace favorites, Podman parity, macOS, cloud sync, and external app integrations. See [Roadmap](docs/ROADMAP.md).
+- **Verified combinations**: Linux packages and sessions are recorded in [Linux distribution adapters](docs/modules/08-integrations.md#verification) and [Changelog](docs/CHANGELOG.md); Windows 11 x64 verification is recorded in [Windows verification](docs/modules/09-windows.md#verification).
+
+## Security model
+
+- **Unprivileged only**: DevOS refuses to run as `root` on Linux or as an elevated Administrator token on Windows.
+- **Scoped IPC & strict CSP**: The main webview is limited to 52 typed Tauri 2 commands with no remote content, no generic renderer-to-shell bridge, and separate development and production Content Security Policies.
+- **Shell-free execution & native confirmation**: Service launches, editor launches, container lifecycle actions, process termination, unit actions, dotfile restores, and profile runs use shell-free argument arrays and native OS dialogs (GTK on Linux; plain-text `TaskDialogIndirect` on Windows).
+- **Privacy by default**: `.env` files are excluded from Git status, container environment values and CLI secrets are scrubbed from inspection and logs, recognized credentials are masked in dotfile previews, and SQLite databases are restricted to the current user.
+
+See [Security](docs/SECURITY.md) and [Permissions](docs/PERMISSIONS.md) for full details.
 
 ## Development and build
 
-DevOS uses Tauri 2, Rust, React, Vite, TypeScript, Bun, and SQLite through SQLx. Install stable Rust with rustfmt and Clippy, Bun, and the [Tauri Fedora prerequisites](https://v2.tauri.app/start/prerequisites/). Verify the native headers with `pkg-config --modversion webkit2gtk-4.1 gtk+-3.0`.
+DevOS is built with **Tauri 2**, **Rust** (edition 2024), **SQLx** (bundled SQLite), **React 19**, **Vite 8**, **TypeScript 5.9**, **Tailwind CSS v4**, **TanStack Router & Query**, and **Bun**.
 
-From the repository root, install the locked frontend dependencies and launch the development app as a regular user.
+### Prerequisites
+
+- **Common**: Stable Rust with `rustfmt` and `clippy`, and [Bun](https://bun.sh/).
+- **Linux**: [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/). Verify native headers with `pkg-config --modversion webkit2gtk-4.1 gtk+-3.0`.
+- **Windows 11 (`x64`)**: Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, Windows 10/11 SDK, WebView2 Runtime, and NSIS (for installer packaging).
+
+### Run and build locally
+
+From the repository root, install the locked frontend dependencies and launch the development app as a regular user:
 
 ```sh
 bun install --frozen-lockfile
 bun run tauri:dev
 ```
 
-The development app uses the `.dev` identifier and Vite at `127.0.0.1:1420`. Build and launch the production binary with embedded assets using these commands.
+The development build uses the `io.github.phucphucc.devos.dev` identifier and serves Vite strictly on `127.0.0.1:1420`. Build and launch the standalone production binary with embedded assets:
 
 ```sh
 bun run tauri build --no-bundle
-./src-tauri/target/release/devos
+./src-tauri/target/release/devos      # Linux
+.\src-tauri\target\release\devos.exe  # Windows
 ```
 
-Run frontend checks from the repository root. Run the Cargo checks from `src-tauri/` after building the frontend assets.
+### Quality gates
+
+Run frontend checks from the repository root, then run the Rust workspace checks from `src-tauri/` after building frontend assets:
 
 ```sh
 bun run lint
 bun run typecheck
 bun run test
 bun run build
-(cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
+(cd src-tauri && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test)
 ```
 
-## Linux preview packages
+## Linux packages (`0.7.0`)
 
-Build a package as a regular user with the locked Bun and Cargo dependencies.
+Build native `x86_64` packages as a regular user with locked Bun and Cargo dependencies:
 
 ```sh
 bun run package:linux deb
@@ -58,9 +105,11 @@ bun run package:linux arch
 bun run package:linux release
 ```
 
-Use an x86_64 build environment with the target distro's Tauri prerequisites. Build the Debian-family package on the oldest supported runtime. The RPM build requires `rpmbuild` and the Arch build uses `makepkg` (or rootless `podman` fallback on non-Arch hosts). Packages are written under `src-tauri/target/release/bundle/`, and `release` stages the three archives with `SHA256SUMS` under `src-tauri/target/release/bundle/release-0.7.0/`.
+Use an `x86_64` environment with the target distro's Tauri prerequisites (build `.deb` on the oldest supported runtime). `rpm` requires `rpmbuild` and `arch` uses `makepkg` (or rootless `podman` fallback on non-Arch hosts). Each build verifies that the release binary embeds the Linux production CSP (`connect-src ipc:;`) with no development origins or `.dev` identifier.
 
-Verify an archive against its supplied SHA-256 before installing it. Run one of the following on the matching distro, then open **DevOS** from the desktop menu as your regular user.
+`release` stages all three archives and `SHA256SUMS` under `src-tauri/target/release/bundle/release-0.7.0/` (optionally signing the RPM and generating `SHA256SUMS.asc` when `DEVOS_GPG_KEY_ID` is set).
+
+Verify an archive against `SHA256SUMS` before installing, then launch **DevOS** from your desktop menu as a regular user:
 
 ```sh
 sudo apt install ./DevOS_0.7.0_amd64.deb
@@ -68,22 +117,30 @@ sudo dnf install ./DevOS-0.7.0-1.x86_64.rpm
 sudo pacman -U ./devos-0.7.0-1-x86_64.pkg.tar.zst
 ```
 
-Remove the application with `sudo apt remove dev-os`, `sudo dnf remove dev-os`, or `sudo pacman -R devos`, respectively. DevOS keeps user data under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.phucphucc.devos/`. See the [Phase 7 verification notes](docs/modules/08-integrations.md#verification) for tested distro and desktop combinations.
+Remove DevOS with `sudo apt remove dev-os`, `sudo dnf remove dev-os`, or `sudo pacman -R devos`. User data is preserved under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.phucphucc.devos/`.
 
-For Intel `i915` engine load and GPU power on systems that restrict performance counters, install the optional companion with a DevOS build that includes S3.2 support. [Install, enroll, and revoke Intel GPU access](docs/modules/04-system.md#install-the-optional-intel-gpu-companion)
+For Intel `i915` GPU engine load and power on systems that restrict performance counters, optional companion packages can be built via `bun run package:linux intel-gpu-deb|intel-gpu-rpm|intel-gpu-arch`. See [Install, enroll, and revoke Intel GPU access](docs/modules/04-system.md#install-the-optional-intel-gpu-companion).
 
-## Windows preview installer
+## Windows installer (`0.7.0`)
 
-On Windows 11 x64 with Rust (`x86_64-pc-windows-msvc`), Bun, Visual Studio C++ Build Tools, Windows 10/11 SDK, WebView2 Runtime, and NSIS installed, build the standard-user NSIS installer without Administrator elevation:
+On Windows 11 (`x64`), build the standard-user NSIS installer without Administrator elevation:
 
 ```powershell
 bun install --frozen-lockfile
 bun run package:windows
 ```
 
-The script writes `src-tauri/target/release/bundle/nsis/DevOS_0.7.0_x64-setup.exe` (`currentUser` install mode), stages it alongside `DevOS_0.7.0_x64-setup.exe.sha256` and `SHA256SUMS` under `src-tauri/target/release/bundle/release-0.7.0/`, and prints its SHA-256 checksum. Run the installer as a standard user; DevOS installs under `%LOCALAPPDATA%\DevOS\` and stores private SQLite data under `%LOCALAPPDATA%\io.github.phucphucc.devos\storage\` with a Protected Owner-Only NTFS DACL. Uninstalling removes the application binary while leaving user data intact. See [Native Windows Preview](docs/modules/09-windows.md#verification).
+`scripts/package-windows.ps1` builds the `currentUser` NSIS installer (`src-tauri/target/release/bundle/nsis/DevOS_0.7.0_x64-setup.exe`) with an embedded silent WebView2 bootstrapper (`embedBootstrapper`), verifies the embedded Windows production CSP (`connect-src ipc: http://ipc.localhost;`) and clean WinSxS application manifest, stages the installer with `DevOS_0.7.0_x64-setup.exe.sha256` into `src-tauri/target/release/bundle/release-0.7.0/`, and merges its checksum into `SHA256SUMS`.
+
+Run the installer as a standard user. DevOS installs under `%LOCALAPPDATA%\DevOS\` and stores private SQLite data under `%LOCALAPPDATA%\io.github.phucphucc.devos\storage\` with a Protected Owner-Only NTFS DACL. Uninstalling removes the application binary while leaving user data intact. See [Windows verification](docs/modules/09-windows.md#verification).
 
 ## Documentation
-Start with [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Database](docs/DATABASE.md), [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md). Module specifications live in `docs/modules/`.
+
+- **Project & planning**: [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Changelog](docs/CHANGELOG.md)
+- **Architecture & UI**: [Architecture](docs/ARCHITECTURE.md), [Design system](docs/DESIGN_SYSTEM.md), [Desktop UI guidelines](docs/DESKTOP_UI_GUIDELINES.md), [Database](docs/DATABASE.md)
+- **Security & platform**: [Security](docs/SECURITY.md), [Permissions](docs/PERMISSIONS.md), [Linux integration](docs/LINUX_INTEGRATION.md), [Process management](docs/PROCESS_MANAGEMENT.md)
+- **Module specifications**: `docs/modules/` ([00 Foundation](docs/modules/00-foundation.md) through [09 Windows](docs/modules/09-windows.md))
+
+## License
 
 DevOS is closed-source freeware (`LicenseRef-DevOS-Freeware`). Release binaries are distributed through a separate public repository.
