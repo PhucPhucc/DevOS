@@ -6,8 +6,8 @@
     }
   },
   "bundle": {
-    "shortDescription": "Local desktop workbench for developer projects and services (Windows Preview)",
-    "longDescription": "Register workspaces, inspect Git status, and launch editors from a local-first desktop workbench.",
+    "shortDescription": "Local desktop workbench for developer projects, services, and system operations",
+    "longDescription": "Register workspaces, supervise local developer services, inspect ports, containers, and host telemetry from a local-first desktop workbench.",
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "windows": {
       "webviewInstallMode": {

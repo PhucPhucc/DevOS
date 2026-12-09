@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+- Synchronized version `0.7.0` and release bundle metadata (`publisher = PhucPhucc`, `license = LicenseRef-DevOS-Freeware`, Debian explicit `libc6 (>= 2.39)` dependency alongside `libwebkit2gtk-4.1-0` and `libgtk-3-0`, and Windows `0.7.0` bundle descriptions without preview wording) across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src-tauri/tauri.windows.conf.json`, and `packaging/arch/PKGBUILD`.
+- Updated `scripts/package-linux.sh` (adding release binary CSP/dev-origin verification, rootless Podman `makepkg` fallback for `arch`, and `release` staging with `SHA256SUMS` and optional GPG signing) and `scripts/package-windows.ps1` (enforcing exact `DevOS_<version>_x64-setup.exe` matching and staging into `release-<version>` with `.sha256` and merged `SHA256SUMS`). Added scaffold regression assertions in `tests/scaffold.test.ts`.
+- Verified quality gates on Fedora 44 x86_64: `bun run lint`, `bun run typecheck`, `159` frontend Bun tests (`28,785` assertions across 11 files), `bun run build` (`1,930` Vite modules), `cargo fmt --all -- --check`, `cargo clippy --all-targets --offline -- -D warnings` (`0` warnings), and `297` passed / `7` ignored Rust workspace tests.
+- Built and verified the three `0.7.0` Linux x86_64 packages staged under `src-tauri/target/release/bundle/release-0.7.0/` (`sha256sum --check SHA256SUMS` passed; release binary verified for embedded `connect-src ipc:;` and zero dev-origin strings):
+  - `DevOS-0.7.0-1.x86_64.rpm` (`10,561,017` bytes, SHA-256 `48080d403f12323e68813c3e0345a5233d68d880f9bdeb8c05b9f891fc019df0`)
+  - `DevOS_0.7.0_amd64.deb` (`10,555,918` bytes, SHA-256 `d15c0d6717aaf1befaad71e92d1693eeb8c766936bb9c606201f77882b39da38`)
+  - `devos-0.7.0-1-x86_64.pkg.tar.zst` (`9,637,069` bytes, SHA-256 `a519b0ce97e9e905cbc5c1574d3f1de85aea913b4169976d101ce5c662a08308`)
+- Windows `DevOS_0.7.0_x64-setup.exe` configuration and staging pipeline are prepared; run `bun run package:windows` on Windows 11 x64 to build and merge the Windows installer into `release-0.7.0`.
+
 ## 0.6.1 Linux preview
 
 - Added the DevOS wordmark to the README and shipped the new icon in the app sidebar and Linux launchers.

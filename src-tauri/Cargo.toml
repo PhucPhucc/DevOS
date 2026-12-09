@@ -1,7 +1,11 @@
 [package]
 name = "devos"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
+authors = ["PhucPhucc"]
+description = "Local-first desktop workbench for developer projects, services, and host operations"
+license = "LicenseRef-DevOS-Freeware"
+publish = false
 
 [workspace]
 members = ["crates/intel-gpu-perf"]

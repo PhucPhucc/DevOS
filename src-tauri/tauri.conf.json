@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DevOS",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "identifier": "io.github.phucphucc.devos",
   "build": {
     "beforeBuildCommand": "bun run build",
@@ -30,9 +30,17 @@
   },
   "bundle": {
     "active": false,
+    "publisher": "PhucPhucc",
+    "copyright": "Copyright (c) 2026 PhucPhucc",
+    "license": "LicenseRef-DevOS-Freeware",
     "shortDescription": "Local Linux desktop workbench for developer projects and services",
     "longDescription": "Register workspaces, inspect local system activity, and manage developer services from a Linux desktop application.",
     "category": "DeveloperTool",
-    "icon": ["icons/icon.png"]
+    "icon": ["icons/icon.png"],
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libc6 (>= 2.39)"]
+      }
+    }
   }
 }

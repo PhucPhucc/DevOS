@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import packageJson from '../package.json';
 import productionConfig from '../src-tauri/tauri.conf.json';
 import windowsConfig from '../src-tauri/tauri.windows.conf.json';
 import developmentConfig from '../src-tauri/tauri.dev.conf.json';
@@ -143,4 +144,29 @@ test('production HTML build references no external network origins when built', 
   if (!(await htmlFile.exists())) return;
   const html = await htmlFile.text();
   expect(html).not.toMatch(/\bhttps?:\/\//i);
+});
+
+test('release metadata, bundle license, and packaging scripts stay synchronized for 0.7.0', async () => {
+  const cargoToml = await Bun.file(new URL('../src-tauri/Cargo.toml', import.meta.url)).text();
+  const pkgbuild = await Bun.file(new URL('../packaging/arch/PKGBUILD', import.meta.url)).text();
+  const winScript = await Bun.file(new URL('../scripts/package-windows.ps1', import.meta.url)).text();
+
+  const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+  const archVersion = pkgbuild.match(/^pkgver=([^\r\n]+)/m)?.[1];
+
+  expect(packageJson.version).toBe('0.7.0');
+  expect(productionConfig.version).toBe('0.7.0');
+  expect(cargoVersion).toBe('0.7.0');
+  expect(archVersion).toBe('0.7.0');
+  expect(productionConfig.bundle.publisher).toBe('PhucPhucc');
+  expect(productionConfig.bundle.publisher).not.toBe('github');
+  expect(productionConfig.bundle.license).toBe('LicenseRef-DevOS-Freeware');
+  expect(productionConfig.bundle.linux.deb.depends).toEqual([
+    'libwebkit2gtk-4.1-0',
+    'libgtk-3-0',
+    'libc6 (>= 2.39)',
+  ]);
+  expect(windowsConfig.bundle.shortDescription).not.toContain('(Windows Preview)');
+  expect(winScript).toContain('DevOS_${version}_x64-setup.exe');
+  expect(winScript).toContain('release-$version');
 });

@@ -1,8 +1,9 @@
 pkgname=devos
-pkgver=0.6.1
+pkgver=0.7.0
 pkgrel=1
 pkgdesc='Local Linux desktop workbench for developer projects and services'
 arch=('x86_64')
+license=('LicenseRef-DevOS-Freeware')
 depends=('gtk3' 'webkit2gtk-4.1')
 options=('!strip' '!debug')
 source=('devos' 'devos.desktop' 'devos.png')

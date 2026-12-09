@@ -11,7 +11,15 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) 
 }
 
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
-    [Console]::Error.WriteLine('DevOS Windows preview packaging requires an x86_64 (AMD64) environment.')
+    [Console]::Error.WriteLine('DevOS Windows release packaging requires an x86_64 (AMD64) environment.')
+    exit 1
+}
+
+$packageJsonPath = Join-Path $repoRoot 'package.json'
+$packageJson = Get-Content -LiteralPath $packageJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$version = [string]$packageJson.version
+if ($version -notmatch '^\d+\.\d+\.\d+$') {
+    [Console]::Error.WriteLine("Invalid package.json version '$version'.")
     exit 1
 }
 
@@ -116,14 +124,14 @@ try {
 }
 
 $nsisDir = Join-Path $env:CARGO_TARGET_DIR 'release\bundle\nsis'
-$installer = Get-ChildItem -LiteralPath $nsisDir -Filter '*_x64-setup.exe' -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTimeUtc -Descending |
-    Select-Object -First 1
+$installerName = "DevOS_${version}_x64-setup.exe"
+$installerPath = Join-Path $nsisDir $installerName
 
-if (-not $installer) {
-    [Console]::Error.WriteLine("NSIS installer was not produced under $nsisDir.")
+if (-not (Test-Path -LiteralPath $installerPath)) {
+    [Console]::Error.WriteLine("Expected NSIS installer was not produced at $installerPath.")
     exit 1
 }
+$installer = Get-Item -LiteralPath $installerPath
 
 $exePath = Join-Path $env:CARGO_TARGET_DIR 'release\devos.exe'
 if (-not (Test-Path -LiteralPath $exePath)) {
@@ -157,6 +165,28 @@ if (Test-Path -LiteralPath $nsiPath) {
 }
 
 $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-Write-Output ("Installer: " + $installer.FullName)
+$releaseDir = Join-Path $env:CARGO_TARGET_DIR "release\bundle\release-$version"
+New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+$stagedInstaller = Join-Path $releaseDir $installerName
+Copy-Item -LiteralPath $installer.FullName -Destination $stagedInstaller -Force
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$shaLine = "$hash  $installerName"
+[System.IO.File]::WriteAllText((Join-Path $releaseDir "$installerName.sha256"), ($shaLine + "`n"), $utf8NoBom)
+
+$sumsPath = Join-Path $releaseDir 'SHA256SUMS'
+$existingLines = @()
+if (Test-Path -LiteralPath $sumsPath) {
+    $existingLines = Get-Content -LiteralPath $sumsPath -Encoding UTF8 | Where-Object {
+        $trimmed = $_.Trim()
+        $trimmed -ne '' -and ($trimmed -notmatch '_x64-setup\.exe$')
+    }
+}
+$allLines = @($existingLines) + @($shaLine)
+[System.IO.File]::WriteAllText($sumsPath, (($allLines -join "`n") + "`n"), $utf8NoBom)
+
+Write-Output ("Release Dir: " + $releaseDir)
+Write-Output ("Installer: " + $stagedInstaller)
 Write-Output ("Size: " + $installer.Length + " bytes")
 Write-Output ("SHA-256: " + $hash)
