@@ -1043,7 +1043,7 @@ mod tests {
             fs::set_permissions(&stubborn_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
             let clean_bin = bin_dir.join("clean.sh");
-            fs::write(&clean_bin, "#!/bin/sh\nexec sleep 5\n").unwrap();
+            fs::write(&clean_bin, "#!/bin/sh\nPATH=/usr/bin:/bin exec sleep 5\n").unwrap();
             fs::set_permissions(&clean_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
             let store = SettingsRepository::open(&app_data).await.unwrap();
@@ -1381,7 +1381,7 @@ mod tests {
             fs::create_dir(&bin_dir).unwrap();
 
             let sleep_bin = bin_dir.join("hold.sh");
-            fs::write(&sleep_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+            fs::write(&sleep_bin, "#!/bin/sh\nPATH=/usr/bin:/bin exec sleep 30\n").unwrap();
             fs::set_permissions(&sleep_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
             let store = SettingsRepository::open(&app_data).await.unwrap();

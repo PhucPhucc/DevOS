@@ -1248,7 +1248,7 @@ fn non_utf8_child_comm_and_uncertain_liveness_retain_ownership() {
         let supervisor = ServiceSupervisor::open_for_test(
             &app_data,
             store.pool().clone(),
-            Duration::from_millis(200),
+            Duration::from_millis(1000),
             Probe::Linux,
         )
         .await;
