@@ -134,6 +134,23 @@ bun run package:windows
 
 Run the installer as a standard user. DevOS installs under `%LOCALAPPDATA%\DevOS\` and stores private SQLite data under `%LOCALAPPDATA%\io.github.phucphucc.devos\storage\` with a Protected Owner-Only NTFS DACL. Uninstalling removes the application binary while leaving user data intact. See [Windows verification](docs/modules/09-windows.md#verification).
 
+## CI/CD and releases
+
+GitHub Actions ([ci-release.yml](.github/workflows/ci-release.yml)) runs Linux (`ubuntu-24.04`) and Windows (`windows-latest`) quality gates on pull requests and pushes to `main`. When a push to `main` introduces a new synchronized `X.Y.Z` version whose `vX.Y.Z` git tag does not exist yet, the workflow automatically:
+
+1. Builds all four `x86_64` installers (`DevOS-<version>-1.x86_64.rpm`, `DevOS_<version>_amd64.deb`, `devos-<version>-1-x86_64.pkg.tar.zst`, and `DevOS_<version>_x64-setup.exe`).
+2. Verifies package metadata and creates a unified `SHA256SUMS`.
+3. Tags the tested commit as `v<version>` and publishes the official GitHub Release with release notes extracted from [Changelog](docs/CHANGELOG.md).
+
+To prepare a new release locally before pushing to `main`:
+
+```sh
+bun run version:bump <patch|minor|major|X.Y.Z>
+# Add a "## X.Y.Z" section to docs/CHANGELOG.md, commit, and push to main
+```
+
+You can also run the workflow manually via `workflow_dispatch` with `dry_run: true` to build and inspect all four installers without tagging or publishing.
+
 ## Documentation
 
 - **Project & planning**: [AGENTS.md](AGENTS.md), [Vision](docs/VISION.md), [PRD](docs/PRD.md), [Roadmap](docs/ROADMAP.md), [Changelog](docs/CHANGELOG.md)
@@ -143,4 +160,4 @@ Run the installer as a standard user. DevOS installs under `%LOCALAPPDATA%\DevOS
 
 ## License
 
-DevOS is closed-source freeware (`LicenseRef-DevOS-Freeware`). Release binaries are distributed through a separate public repository.
+DevOS is closed-source freeware (`LicenseRef-DevOS-Freeware`). Prebuilt release installers are published directly via GitHub Releases on this repository.

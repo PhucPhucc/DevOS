@@ -12,6 +12,8 @@
     "test": "bun test ./tests",
     "package:linux": "bash scripts/package-linux.sh",
     "package:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1",
+    "version:check": "bun scripts/version.ts check",
+    "version:bump": "bun scripts/version.ts bump",
     "tauri": "tauri",
     "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json"
   },

@@ -5,6 +5,12 @@ import windowsConfig from '../src-tauri/tauri.windows.conf.json';
 import developmentConfig from '../src-tauri/tauri.dev.conf.json';
 import capability from '../src-tauri/capabilities/devos-main.json';
 import viteConfig from '../vite.config';
+import {
+  SEMVER_RE,
+  extractCargoLockDevosVersion,
+  extractCargoTomlVersion,
+  extractPkgbuildVersion,
+} from '../scripts/version';
 
 test('Tauri uses the strict Vite loopback URL only in development', () => {
   expect(viteConfig.server?.host).toBe('127.0.0.1');
@@ -146,18 +152,21 @@ test('production HTML build references no external network origins when built', 
   expect(html).not.toMatch(/\bhttps?:\/\//i);
 });
 
-test('release metadata, bundle license, and packaging scripts stay synchronized for 0.7.0', async () => {
+test('release metadata, bundle license, and packaging scripts stay synchronized', async () => {
   const cargoToml = await Bun.file(new URL('../src-tauri/Cargo.toml', import.meta.url)).text();
+  const cargoLock = await Bun.file(new URL('../src-tauri/Cargo.lock', import.meta.url)).text();
   const pkgbuild = await Bun.file(new URL('../packaging/arch/PKGBUILD', import.meta.url)).text();
   const winScript = await Bun.file(new URL('../scripts/package-windows.ps1', import.meta.url)).text();
 
-  const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
-  const archVersion = pkgbuild.match(/^pkgver=([^\r\n]+)/m)?.[1];
+  const cargoVersion = extractCargoTomlVersion(cargoToml);
+  const cargoLockVersion = extractCargoLockDevosVersion(cargoLock);
+  const archVersion = extractPkgbuildVersion(pkgbuild);
 
-  expect(packageJson.version).toBe('0.7.0');
-  expect(productionConfig.version).toBe('0.7.0');
-  expect(cargoVersion).toBe('0.7.0');
-  expect(archVersion).toBe('0.7.0');
+  expect(packageJson.version).toMatch(SEMVER_RE);
+  expect(productionConfig.version).toBe(packageJson.version);
+  expect(cargoVersion).toBe(packageJson.version);
+  expect(cargoLockVersion).toBe(packageJson.version);
+  expect(archVersion).toBe(packageJson.version);
   expect(productionConfig.bundle.publisher).toBe('PhucPhucc');
   expect(productionConfig.bundle.publisher).not.toBe('github');
   expect(productionConfig.bundle.license).toBe('LicenseRef-DevOS-Freeware');

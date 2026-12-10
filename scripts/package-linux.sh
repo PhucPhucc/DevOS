@@ -123,8 +123,55 @@ build_arch() {
         su -s /bin/sh builder -c "cd /home/builder/pkg && PKGEXT=.pkg.tar.zst makepkg --force --nodeps"
         install -m 0644 "/home/builder/pkg/$PKG_NAME" "/out/$PKG_NAME"
       '
+  elif command -v docker >/dev/null 2>&1; then
+    local arch_image="${DEVOS_ARCH_IMAGE:-}"
+    if [[ -z "$arch_image" ]]; then
+      for candidate in docker.io/library/archlinux:base-devel archlinux:base-devel docker.io/library/archlinux:latest archlinux:latest; do
+        if docker image inspect "$candidate" >/dev/null 2>&1; then
+          arch_image="$candidate"
+          break
+        fi
+      done
+      arch_image="${arch_image:-docker.io/library/archlinux:base-devel}"
+    fi
+
+    if ! docker image inspect "$arch_image" >/dev/null 2>&1; then
+      docker pull "$arch_image"
+    fi
+
+    local has_makepkg=0
+    if docker run --rm --network=none "$arch_image" sh -c 'command -v makepkg >/dev/null 2>&1' 2>/dev/null; then
+      has_makepkg=1
+    fi
+
+    local -a net_args=()
+    local install_cmd=""
+    if [[ "$has_makepkg" == "1" ]]; then
+      net_args+=(--network=none)
+    else
+      install_cmd="pacman -Sy --noconfirm --needed base-devel && "
+    fi
+
+    docker run --rm "${net_args[@]}" \
+      -v "$stage:/work:ro" \
+      -v "$pkgdest:/out" \
+      -e "DEVOS_PACKAGER=$packager" \
+      -e "PKG_NAME=$pkg_name" \
+      -e "HOST_UID=$(id -u)" \
+      -e "HOST_GID=$(id -g)" \
+      "$arch_image" \
+      sh -eu -c "${install_cmd}"'
+        useradd -m builder
+        mkdir -p /home/builder/pkg
+        cp -a /work/. /home/builder/pkg/
+        printf "PACKAGER=\"%s\"\n" "$DEVOS_PACKAGER" > /home/builder/.makepkg.conf
+        chown -R builder:builder /home/builder/pkg /home/builder/.makepkg.conf
+        su -s /bin/sh builder -c "cd /home/builder/pkg && PKGEXT=.pkg.tar.zst makepkg --force --nodeps"
+        install -m 0644 "/home/builder/pkg/$PKG_NAME" "/out/$PKG_NAME"
+        chown "$HOST_UID:$HOST_GID" "/out/$PKG_NAME"
+      '
   else
-    printf 'Neither makepkg nor podman was found to build the Arch package.\n' >&2
+    printf 'Neither makepkg, podman, nor docker was found to build the Arch package.\n' >&2
     exit 1
   fi
 
