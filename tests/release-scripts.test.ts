@@ -142,6 +142,8 @@ describe('CI/CD workflow and Linux packaging script contracts', () => {
     expect(workflow).toContain('contents: read');
     expect(workflow).toContain('contents: write');
     expect(workflow).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+    expect(workflow).not.toMatch(/^\s+GITHUB_[A-Z0-9_]+:/m);
+    expect(workflow).toContain('TARGET_REF: ${{ github.ref }}');
     expect(workflow).toContain('bun scripts/version.ts check');
     expect(workflow).toContain('DEVOS_ALLOW_ELEVATED_BUILD: "1"');
     expect(workflow).toContain('DevOS-${VERSION}-1.x86_64.rpm');

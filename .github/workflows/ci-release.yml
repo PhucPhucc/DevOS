@@ -50,7 +50,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          GITHUB_REF_NAME: ${{ github.ref }}
+          TARGET_REF: ${{ github.ref }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
@@ -74,7 +74,7 @@ jobs:
             if [[ "$DRY_RUN" != "true" && "$TAG_EXISTS" == "false" ]]; then
               SHOULD_PUBLISH="true"
             fi
-          elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME" == "refs/heads/main" ]]; then
+          elif [[ "$EVENT_NAME" == "push" && "$TARGET_REF" == "refs/heads/main" ]]; then
             if [[ "$TAG_EXISTS" == "false" ]]; then
               SHOULD_BUILD="true"
               SHOULD_PUBLISH="true"
