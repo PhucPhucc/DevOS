@@ -151,6 +151,9 @@ describe('CI/CD workflow and Linux packaging script contracts', () => {
     expect(workflow).toContain('devos-${VERSION}-1-x86_64.pkg.tar.zst');
     expect(workflow).toContain('DevOS_${VERSION}_x64-setup.exe');
     expect(workflow).toContain('sha256sum --check SHA256SUMS');
+    expect(workflow).toContain('gh release view "$TAG" --json isDraft');
+    expect(workflow).toContain('gh release upload "$TAG" --clobber');
+    expect(workflow).toContain('gh release edit "$TAG" --draft=false --latest');
     expect(workflow).toContain('gh "${gh_args[@]}"');
   });
 

@@ -34,6 +34,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       tag_exists: ${{ steps.meta.outputs.tag_exists }}
+      release_exists: ${{ steps.meta.outputs.release_exists }}
       should_build: ${{ steps.meta.outputs.should_build }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
@@ -45,10 +46,11 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Verify synchronized version & tag status
+      - name: Verify synchronized version & release status
         id: meta
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           TARGET_REF: ${{ github.ref }}
           DRY_RUN: ${{ inputs.dry_run }}
@@ -67,15 +69,21 @@ jobs:
             TAG_EXISTS="false"
           fi
 
+          if gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
+            RELEASE_EXISTS="true"
+          else
+            RELEASE_EXISTS="false"
+          fi
+
           SHOULD_BUILD="false"
           SHOULD_PUBLISH="false"
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             SHOULD_BUILD="true"
-            if [[ "$DRY_RUN" != "true" && "$TAG_EXISTS" == "false" ]]; then
+            if [[ "$DRY_RUN" != "true" && "$RELEASE_EXISTS" == "false" ]]; then
               SHOULD_PUBLISH="true"
             fi
           elif [[ "$EVENT_NAME" == "push" && "$TARGET_REF" == "refs/heads/main" ]]; then
-            if [[ "$TAG_EXISTS" == "false" ]]; then
+            if [[ "$RELEASE_EXISTS" == "false" ]]; then
               SHOULD_BUILD="true"
               SHOULD_PUBLISH="true"
             fi
@@ -85,6 +93,7 @@ jobs:
             echo "version=${VERSION}"
             echo "tag=${TAG}"
             echo "tag_exists=${TAG_EXISTS}"
+            echo "release_exists=${RELEASE_EXISTS}"
             echo "should_build=${SHOULD_BUILD}"
             echo "should_publish=${SHOULD_PUBLISH}"
           } >> "$GITHUB_OUTPUT"
@@ -93,6 +102,7 @@ jobs:
             echo "### Release Detection"
             echo "- **Version**: \`${VERSION}\`"
             echo "- **Tag**: \`${TAG}\` (exists on origin: \`${TAG_EXISTS}\`)"
+            echo "- **Published release exists**: \`${RELEASE_EXISTS}\`"
             echo "- **Build 4 installers**: \`${SHOULD_BUILD}\`"
             echo "- **Publish tag & release**: \`${SHOULD_PUBLISH}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -376,15 +386,16 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Re-check tag idempotency
+      - name: Re-check published release idempotency
         id: recheck
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.detect-release.outputs.tag }}
         run: |
           set -euo pipefail
-          if [[ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]]; then
+          if gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Tag \`${TAG}\` already exists on origin; skipping tag and release creation." >> "$GITHUB_STEP_SUMMARY"
+            echo "Published release \`${TAG}\` already exists; skipping tag and release creation." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -439,41 +450,74 @@ jobs:
           set -euo pipefail
           bun scripts/release-notes.ts "$VERSION" --out release-notes.md --github-output "$GITHUB_OUTPUT"
 
-      - name: Create and push annotated git tag
-        if: steps.recheck.outputs.skip != 'true'
-        env:
-          VERSION: ${{ needs.detect-release.outputs.version }}
-          TAG: ${{ needs.detect-release.outputs.tag }}
-          TARGET_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" "$TARGET_SHA" -m "DevOS ${VERSION}"
-          git push origin "refs/tags/${TAG}"
-
-      - name: Publish GitHub Release
+      - name: Create tag & publish GitHub Release
         if: steps.recheck.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.detect-release.outputs.version }}
           TAG: ${{ needs.detect-release.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
           HAS_CHANGELOG: ${{ steps.notes.outputs.has_changelog }}
         run: |
           set -euo pipefail
+
+          # Recover cleanly if a previous failed run left an orphan tag without any GitHub Release.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]]; then
+              echo "Removing orphan tag ${TAG} with no associated GitHub Release..."
+              git push origin ":refs/tags/${TAG}"
+              sleep 2
+            fi
+          fi
+
           gh_args=(
             release create "$TAG"
+            --target "$TARGET_SHA"
             --title "DevOS ${TAG}"
             --notes-file release-notes.md
-            --latest
+            --draft
           )
           if [[ "$HAS_CHANGELOG" != "true" ]]; then
             gh_args+=(--generate-notes)
           fi
 
-          gh "${gh_args[@]}" \
-            "release-assets/DevOS-${VERSION}-1.x86_64.rpm" \
-            "release-assets/DevOS_${VERSION}_amd64.deb" \
-            "release-assets/devos-${VERSION}-1-x86_64.pkg.tar.zst" \
-            "release-assets/DevOS_${VERSION}_x64-setup.exe" \
-            "release-assets/SHA256SUMS"
+          for attempt in 1 2 3 4; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            if gh "${gh_args[@]}"; then
+              break
+            fi
+            if [[ "$attempt" -eq 4 ]]; then
+              echo "Failed to create draft release ${TAG} after 4 attempts." >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          for attempt in 1 2 3 4; do
+            if gh release upload "$TAG" --clobber \
+              "release-assets/DevOS-${VERSION}-1.x86_64.rpm" \
+              "release-assets/DevOS_${VERSION}_amd64.deb" \
+              "release-assets/devos-${VERSION}-1-x86_64.pkg.tar.zst" \
+              "release-assets/DevOS_${VERSION}_x64-setup.exe" \
+              "release-assets/SHA256SUMS"; then
+              break
+            fi
+            if [[ "$attempt" -eq 4 ]]; then
+              echo "Failed to upload release assets for ${TAG} after 4 attempts." >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          for attempt in 1 2 3 4; do
+            if gh release edit "$TAG" --draft=false --latest; then
+              break
+            fi
+            if [[ "$attempt" -eq 4 ]]; then
+              echo "Failed to publish release ${TAG} after 4 attempts." >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
