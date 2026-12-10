@@ -153,4 +153,10 @@ describe('CI/CD workflow and Linux packaging script contracts', () => {
     expect(workflow).toContain('sha256sum --check SHA256SUMS');
     expect(workflow).toContain('gh "${gh_args[@]}"');
   });
+
+  test('package-windows.ps1 computes SHA-256 via .NET without relying on Get-FileHash', async () => {
+    const script = await Bun.file(new URL('../scripts/package-windows.ps1', import.meta.url)).text();
+    expect(script).toContain('[System.Security.Cryptography.SHA256]::Create()');
+    expect(script).not.toContain('Get-FileHash');
+  });
 });

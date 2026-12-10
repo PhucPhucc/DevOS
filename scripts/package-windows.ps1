@@ -164,7 +164,18 @@ if (Test-Path -LiteralPath $nsiPath) {
     }
 }
 
-$hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $stream = [System.IO.File]::OpenRead($installer.FullName)
+    try {
+        $hashBytes = $sha256.ComputeHash($stream)
+    } finally {
+        $stream.Dispose()
+    }
+} finally {
+    $sha256.Dispose()
+}
+$hash = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
 $releaseDir = Join-Path $env:CARGO_TARGET_DIR "release\bundle\release-$version"
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
