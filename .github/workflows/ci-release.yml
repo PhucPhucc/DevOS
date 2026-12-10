@@ -155,7 +155,8 @@ jobs:
           set -euo pipefail
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+          # Sequential execution avoids CPU/SQLite//proc contention across real-process supervisor tests on shared CI runners.
+          cargo test --workspace --locked -- --test-threads=1
 
   check-windows:
     name: Quality gates (Windows x64)

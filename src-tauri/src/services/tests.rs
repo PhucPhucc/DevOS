@@ -2034,7 +2034,7 @@ fn post_exec_sqlite_failure_retains_ownership_across_signal_failure_and_outlivin
         let supervisor = ServiceSupervisor::open_for_test(
             &app_data,
             store.pool().clone(),
-            Duration::from_millis(250),
+            Duration::from_millis(1000),
             Probe::Linux,
         )
         .await;
